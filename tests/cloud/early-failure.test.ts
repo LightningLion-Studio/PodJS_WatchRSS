@@ -7,6 +7,8 @@ import {recordFailureDiagnostic} from '../../src/cloud/record-diagnostic';
 import {CloudForegroundExecution,CLOUD_SYNC_BUDGET_MILLIS} from '../../src/cloud/execution';
 import {WatchCloudScheduler} from '../../src/cloud/scheduler';
 import {CloudManualHandoff,MANUAL_INTENT_KEY} from '../../src/cloud/manual-handoff';
+import {SyncV2Http} from '../../src/sync-v2/http';
+import {accountIdFromUserId} from '../../src/sync-v2/signing';
 import {enabled,crypto} from './k2-crypto';
 import {fixture} from './service-fixture';
 const settle=async()=>{for(let i=0;i<50;i++)await Promise.resolve();};
@@ -60,6 +62,20 @@ test('sync v2 diagnostics keep allowlisted body errors and redact arbitrary mess
  expect(JSON.parse(recordFailureDiagnostic(Error(code))).code).toBe(code);
  expect(JSON.parse(recordFailureDiagnostic(Error(code+' '+secret))).code).toBe('unclassified');
  expect(recordFailureDiagnostic(Object.assign(Error(secret),{code}))).not.toContain(secret);
+});
+test('sync v2 temporary server failures retain the HTTP status and redact the response details',async()=>{
+ const userId='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+ const scope={repoId:'01'.repeat(16),libraryEpoch:'1',contentGeneration:'2'};
+ const response={error:{code:'temporarily_unavailable',retryable:true,retryAfterMillis:1000,details:{message:secret}}};
+ const transport={request:async()=>({status:503,headers:{},body:new TextEncoder().encode(JSON.stringify(response))})};
+ const pin={accountId:accountIdFromUserId(userId),assertBootstrap:async()=>({})} as NonNullable<SyncV2Http['servicePin']>;
+ const http=new SyncV2Http(transport,'http://127.0.0.1:18999',scope,async()=>({userId,scope,accessToken:'synthetic',legacyDeviceId:'synthetic'}),true,pin);
+ const error=await http.capabilities().catch(error=>error);
+ expect(error).toMatchObject({code:'temporarily_unavailable',status:503,retryable:true,retryAfterMillis:1000});
+ expect(cloudFormatFailure(error)).toBe('server');
+ const report=recordFailureDiagnostic(error);
+ expect(JSON.parse(report)).toMatchObject({code:'temporarily_unavailable',status:503});
+ expect(report).not.toContain(secret);
 });
 test('foreground suspension and exhausted budget before session open have fixed codes and never open an account',async()=>{
  for(const suspended of [true,false]){const events:any[]=[],execution=new CloudForegroundExecution(!suspended);let now=0,opened=0;

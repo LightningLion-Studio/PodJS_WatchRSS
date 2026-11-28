@@ -39,6 +39,7 @@ export interface CloudFormatHttpMetric {
 export interface CloudFormatSyncMetric {
  event:'format-sync';outcome:'complete'|'deferred'|'failed'|'superseded';
  category:CloudFormatFailure;durationMillis:number;
+ status?:number;
  cleanupCode?:string;stage?:CloudSyncFailureStage;code?:string;method?:string;recordCode?:string;recordStage?:import('./record-diagnostic').RecordFailureStage;
 }
 

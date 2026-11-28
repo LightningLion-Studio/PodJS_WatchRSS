@@ -64,7 +64,13 @@ export class SyncV2Http {
   if(!reads&&!queries&&!(writes&&(this.indexWrite||this.contentWrite)))throw Error('feature_disabled');if(route==='/objects/reserve'&&(body?.channel==='content'?!this.contentWrite:body?.channel!=='control'||!this.indexWrite))throw Error('feature_disabled');if(route==='/recipe-refs'&&!this.contentWrite)throw Error('feature_disabled');if(['/devices/signing-key','/state-refs','/refs/cas','/account/publish'].includes(route)&&!this.indexWrite)throw Error('feature_disabled');
   const r=await this.send(method,path,body);if(r.body.length>1048576)throw Error('object_too_large');const value=parseNetwork(r.body);
   if(r.status>=300&&r.status<400)throw new SyncV2Error('transport_error');
-  if(r.status>=400){if(value?.error?.code==='upgrade_required'||r.status===426&&value?.error?.code!=='unsupported_feature')throw new SyncV2Error('upgrade_required');const e=value?.error;exact(value,['error']);exact(e,['code','retryable','retryAfterMillis','details']);if(typeof e.code!=='string'||!/^[a-z][a-z0-9_]{0,63}$/.test(e.code)||typeof e.retryable!=='boolean'||!e.details||Object.getPrototypeOf(e.details)!==Object.prototype)throw Error('invalid_schema');if(e.retryAfterMillis!==null)uint(e.retryAfterMillis);throw new SyncV2Error(e.code,e.retryable,e.retryAfterMillis,e.details);}
+  if(r.status>=400){
+   if(value?.error?.code==='upgrade_required'||r.status===426&&value?.error?.code!=='unsupported_feature')throw Object.assign(new SyncV2Error('upgrade_required'),{status:r.status});
+   const e=value?.error;exact(value,['error']);exact(e,['code','retryable','retryAfterMillis','details']);
+   if(typeof e.code!=='string'||!/^[a-z][a-z0-9_]{0,63}$/.test(e.code)||typeof e.retryable!=='boolean'||!e.details||Object.getPrototypeOf(e.details)!==Object.prototype)throw Error('invalid_schema');
+   if(e.retryAfterMillis!==null)uint(e.retryAfterMillis);
+   throw Object.assign(new SyncV2Error(e.code,e.retryable,e.retryAfterMillis,e.details),{status:r.status});
+  }
   if(value.version!==2)throw new SyncV2Error('upgrade_required');sameScope(value.scope,this.scope);return value;
  }
  async capabilities(){const v=await this.json('GET','/capabilities');if(v.minVersion!==2||v.maxVersion!==2)throw new SyncV2Error('upgrade_required');exact(v,['version','scope','minVersion','maxVersion','features','maxPartBytes','historyDays','flags','receiptKeyId','receiptSigningPublicKey']);exact(v.flags,['read','indexWrite','contentWrite','relay','gc','historyRestore']);if(Object.values(v.flags).some(x=>typeof x!=='boolean')||v.maxPartBytes!==65536||v.historyDays!==7)throw Error('invalid_schema');await this.requestGuard?.();await this.servicePin!.capabilities(v,this.readOnlyLocal);this.flags={...v.flags};return v;}
