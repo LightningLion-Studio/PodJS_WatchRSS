@@ -44,10 +44,13 @@ test('native account apply preserves public RSS fetch times and repairs zero clo
   const undated=Number((await row('undated')).fetched_at);
   expect(undated).toBeGreaterThan(0);
 
-  await apply([value('local',200),imported,withoutTime],()=>f.db.execute('UPDATE articles SET fetched_at=550 WHERE id=1'));
+  const title='Escaped ["], title\n📚';
+  await apply([{...value('local',200),title},imported,withoutTime],()=>f.db.execute('UPDATE articles SET fetched_at=550 WHERE id=1'));
   const retained=await row('local');
   expect(retained).toMatchObject({id:1,fetched_at:550});
-  expect(JSON.parse(String(retained.materialized_json))[7]).toBe(550);
+  const witness=JSON.parse(String(retained.materialized_json));
+  expect(witness[1]).toBe(title);
+  expect(witness[7]).toBe(550);
   expect((await row('undated')).fetched_at).toBe(undated);
   await apply([value('local',0),imported,withoutTime]);
   expect((await row('local')).fetched_at).toBe(550);

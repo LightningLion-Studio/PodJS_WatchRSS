@@ -5,6 +5,8 @@ import {ContentSha256} from '@podjs/framework/content-sha256';
 
 import {BOOK_MAX_CHAPTERS,validateBook,validateBookReading,validateBookShape,type BookReading,type BookState} from '../../books/protocol';
 import {libraryRevision} from '../revision';
+import {cancellableSql} from '../../core/sql-cancellation';
+import {bookStateObject,parseStoredBookState} from '../../books/stored-state';
 import {D} from './digests';
 import {bookDescription,bookObject,BOOK_SEGMENT_BYTES,validateBookPlan} from './book-plan';
 import {bookPackageProof,sameBookPackage,type BookPackageProof} from './book-state';
@@ -14,7 +16,7 @@ import {importBookPackage,type BinaryBookFiles} from './book-import';
 import type {BinaryStore,Job,ReceiptBoundary} from './store';
 import type {BoundLocalTransferIntake} from '../../sync-v2/local-transfer-intake';
 import type {SourceRecord} from '../../sync-v2/store';
-import {CHUNK_BYTES,HARD_LIMITS,fail,hash,utf8,type Kind,type Limits,type ObjectDescriptor} from './wire';
+import {CHUNK_BYTES,HARD_LIMITS,ResumeError,fail,hash,utf8,type Kind,type Limits,type ObjectDescriptor} from './wire';
 
 export interface FrozenBookFile {path:string;offset:number}
 const sourcePath=(scope:string,id:string,bookId:string,purpose:string)=>'library-binary/spool/'+D('wrss.library-binary.v2/book-source',[scope,id,bookId,purpose])+'.bin';
@@ -93,34 +95,33 @@ export class BinaryBooks {
    }finally{await this.files.remove(temp).catch(()=>{});}
   };
   const checkLocal=async(kind:'bookState'|'bookReading',bytes:number,pieces:()=>AsyncIterable<string>)=>{
-   if(bytes>BOOK_METADATA_BODY_BYTES){this.excluded(kind,'body');return false;}
+   if(bytes>BOOK_METADATA_BODY_BYTES){this.excluded(kind,'body');return;}
    const reader=pieces()[Symbol.asyncIterator]();
    try{
-    await this.metadataDocument(async()=>{
+    return await this.metadataDocument(async()=>{
      const next=await reader.next();this.work();
      return {text:next.done?'':next.value,eof:!!next.done,invalidUtf8:false};
     });
-    return true;
    }catch(error){
-    if(!(error instanceof BookMetadataRejected))throw error;
-    this.excluded(kind,error.limit);return false;
+    if(error instanceof BookMetadataRejected){this.excluded(kind,error.limit);return;}
+    if(kind!=='bookState'||!(error instanceof ResumeError)||error.code!=='BUSINESS_REJECTED')throw error;
    }finally{await reader.return?.();}
   };
   try{
    let after='';
    for(;;){
-    const [state]=await this.store.db.query(`SELECT book_id,chapter_count,fingerprint,json_extract(state_json,'$.lifecycle') AS lifecycle,json_extract(state_json,'$.deleted') AS deleted,
-     length(state_json) AS chars,length(CAST(state_json AS BLOB)) AS bytes FROM sync_books WHERE book_id>? ORDER BY book_id LIMIT 1`,[after]);
+    const [state]=await this.store.db.query(`SELECT book_id,chapter_count,fingerprint,length(state_json) AS chars,length(CAST(state_json AS BLOB)) AS bytes FROM sync_books WHERE book_id>? ORDER BY book_id LIMIT 1`,[after]);
     if(!state)break;
     const bookId=after=String(state.book_id),path=target(bookId,'state'),meta={bookId};
     const pieces=()=>bookSqlText(this.store.db,'SELECT state_json AS value FROM sync_books WHERE book_id=?',[bookId],Number(state.chars));
-    if(!await checkLocal('bookState',Number(state.bytes),pieces))continue;
+    const metadata=bookStateObject(await checkLocal('bookState',Number(state.bytes),pieces));
+    if(!metadata)continue;
     const stateObject=bookObject('bookState',bookId,meta,[],await saveJson(path,Number(state.bytes),pieces()),limits);
     add(stateObject,{path,offset:0});
-    if(!state.deleted&&send.has('bookPackageSegment')&&send.has('bookPackageCommit')){
+    if(!metadata.deleted&&send.has('bookPackageSegment')&&send.has('bookPackageCommit')){
      const pkg=await books.package(bookId);
      const local=pkg&&bookPackageProof({bookId,fingerprint:String(state.fingerprint),chapterCount:Number(state.chapter_count),
-      lifecycle:state.lifecycle==null?undefined:JSON.parse(String(state.lifecycle))},pkg);
+      lifecycle:bookStateObject(metadata.lifecycle) as BookState['lifecycle']},pkg);
      if(pkg&&local&&!sameBookPackage(local,peerPackages?.get(bookId))){
       if(pkg.size<1||pkg.size>limits.maxPackageBytes||limits.maxObjectBytes<Math.min(BOOK_SEGMENT_BYTES,pkg.size))fail('LIMIT_EXCEEDED');
       const output=target(bookId,'package');
@@ -159,7 +160,7 @@ export class BinaryBooks {
        if(bytes+2>readingLimit){last=Number(row.chapter_index);this.excluded('bookReading','body');continue;}
        if(size+bytes+separator>readingLimit)break;
        last=Number(row.chapter_index);
-       if(!await checkLocal('bookReading',bytes,()=>rowPieces(row)))continue;
+       if(await checkLocal('bookReading',bytes,()=>rowPieces(row))===undefined)continue;
        size+=bytes+separator;read.push(row);
       }
       if(!read.length)continue;
@@ -290,14 +291,15 @@ export class BinaryBooks {
    return;
   }
   const m=book.metadata;
-  const [staged]=await this.store.db.query(`SELECT json_extract(state_json,'$.bookId') AS bookId,
-   json_extract(state_json,'$.fingerprint') AS fingerprint,json_extract(state_json,'$.chapterCount') AS chapterCount,
-   json_extract(state_json,'$.instanceId') AS instanceId,json_extract(state_json,'$.deleted') AS deleted,
-   json_extract(state_json,'$.lifecycle') AS lifecycle FROM library_binary_book_states WHERE scope=? AND job_id=? AND book_id=?`,[...key,id]);
-  if(!staged)fail('JOURNAL_CORRUPT');
+  const db=cancellableSql(this.store.db,boundary.check);
+  const [staged]=await db.query(`SELECT CASE WHEN typeof(state_json)='text' AND length(CAST(state_json AS BLOB))<=32768 THEN state_json END AS state_json
+   FROM library_binary_book_states WHERE scope=? AND job_id=? AND book_id=?`,[...key,id]);
+  const value=parseStoredBookState(staged?.state_json);
+  if(!value||value.bookId!==id||typeof value.fingerprint!=='string'||typeof value.chapterCount!=='number'||!Number.isSafeInteger(value.chapterCount)||
+   value.chapterCount<1||value.chapterCount>BOOK_MAX_CHAPTERS||(value.instanceId!=null&&typeof value.instanceId!=='string')||(value.lifecycle!=null&&!bookStateObject(value.lifecycle)))fail('JOURNAL_CORRUPT');
   const state:Pick<BookState,'bookId'|'fingerprint'|'chapterCount'|'deleted'|'instanceId'|'lifecycle'>={
-   bookId:String(staged.bookId),fingerprint:String(staged.fingerprint),chapterCount:Number(staged.chapterCount),deleted:!!staged.deleted,
-   instanceId:staged.instanceId===null?undefined:String(staged.instanceId),lifecycle:staged.lifecycle===null?undefined:JSON.parse(String(staged.lifecycle)),
+   bookId:value.bookId,fingerprint:value.fingerprint,chapterCount:value.chapterCount,deleted:!!value.deleted,
+   instanceId:value.instanceId??undefined,lifecycle:bookStateObject(value.lifecycle) as BookState['lifecycle'],
   };
   if(state.fingerprint!==m.fingerprint||state.deleted)fail('BUSINESS_REJECTED');
   const stagedKey=stagingKey(job,d.objectId),combined='books/part-b2-'+stagedKey+'.bin',published=finalPath(id,m.packageSha256);

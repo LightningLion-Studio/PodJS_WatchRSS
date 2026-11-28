@@ -44,3 +44,44 @@ test('suspending a legacy directory slice closes registration without caching a 
   f.db.query=query;await f.store.registerLocal();expect((await f.store.manifests())[0]?.bookId).toBe(vector.bookId);
  }finally{f.sql.close();}
 });
+
+test('reading merge keeps legacy chapter tombstones distinct from lifecycle books',async()=>{
+ const f=await bookFixture();
+ try{
+  const cases:[string,boolean,boolean][]=[
+   ['{broken',true,true],
+   ['null',true,true],
+   ['{"deleted":false,"deletedChapters":[1,"2",null]}',false,true],
+   ['{"deleted":0,"deletedChapters":[2]}',true,false],
+   ['{"deleted":true}',false,false],
+   ['{"deleted":1,"lifecycle":[]}',false,false],
+   ['{"deleted":true,"lifecycle":"old"}',false,false],
+   ['{"deleted":true,"lifecycle":{}}',true,true],
+  ];
+  const input:BookReading[]=[];
+  for(const [i,[raw]] of cases.entries()){
+   const id=(i+1).toString(16).repeat(64);
+   await f.db.execute('INSERT INTO sync_books(book_id,fingerprint,chapter_count,state_json) VALUES(?,?,?,?)',[id,state.fingerprint,2,raw]);
+   for(const chapterIndex of [1,2])input.push({bookId:id,chapterIndex,isRead:false,readingProgress:0,readingPositionBytes:0,
+    readingPositionContentHash:'',readingPositionChangedAt:0,sourceDeviceId:'phone',favoriteSaved:true,favoriteChangedAt:200,favoriteSortOrder:1,
+    watchLaterSaved:true,watchLaterChangedAt:200,watchLaterSortOrder:1});
+  }
+  await f.store.mergeReadingBatch(input,{capture:false});
+  expect((await f.store.readingStates(false)).map(r=>[r.favoriteSaved,r.watchLaterSaved])).toEqual(
+   cases.flatMap(([,one,two])=>[[one,one],[two,two]]));
+ }finally{f.sql.close();}
+});
+
+test('snapshot titles survived in legacy JSON and still detect local renames',async()=>{
+ const f=await bookFixture();
+ try{
+  await seedChapters(f,source,vector.chapters);
+  await f.store.registerLocal([state]);
+  const [{id}]=await f.db.query('SELECT id FROM channels WHERE url=?',[source]);
+  await f.db.execute('UPDATE sync_book_display SET projection=? WHERE book_id=?',[JSON.stringify([{key:'c:'+id,title:'Book'}]),state.bookId]);
+  expect(await f.db.query('SELECT * FROM sync_book_display_titles')).toEqual([]);
+  await f.db.execute('UPDATE channels SET title=? WHERE id=?',['本地“标题”',id]);
+  expect((await f.store.manifests())[0]?.title).toBe('本地“标题”');
+  expect(await f.db.query('SELECT title FROM sync_book_display_titles WHERE book_id=?',[state.bookId])).toEqual([{title:'本地“标题”'}]);
+ }finally{f.sql.close();}
+});

@@ -80,3 +80,20 @@ test('v1 book replay rechecks rollback protection before confirming a previously
   expect((await f.store.package(f.state.bookId))?.sha256).toBe(f.info.sha256);
  }finally{f.sql.close();}
 });
+
+test('legacy package pulls tolerate malformed and null metadata and respect deletion flags',async()=>{
+ const f=await setup();
+ try{
+  await f.store.merge(f.state);
+  for(let i=0;i<f.body(0).chunkCount;i++)await f.action.apply(f.body(i));
+  const request={...f.request('pull'),bookId:f.state.bookId,chunkIndex:0};
+  for(const raw of ['{broken','null','{"deleted":null}','{"deleted":false}','{"deleted":0}']){
+   await f.db.execute('UPDATE sync_books SET state_json=? WHERE book_id=?',[raw,f.state.bookId]);
+   expect((await f.action.apply(request)).dataBase64).toBe(f.body(0).dataBase64);
+  }
+  for(const raw of ['{"deleted":true}','{"deleted":1}']){
+   await f.db.execute('UPDATE sync_books SET state_json=? WHERE book_id=?',[raw,f.state.bookId]);
+   await expect(f.action.apply(request)).rejects.toThrow('book_request_invalid');
+  }
+ }finally{f.sql.close();}
+});

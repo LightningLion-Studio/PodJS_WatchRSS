@@ -10,6 +10,7 @@ import {BinaryByteTransport} from '../../src/sync/library-binary/transport';
 import {BinaryBooks} from '../../src/sync/library-binary/books';
 import {LibraryBinaryConnection} from '../../src/sync/library-binary/coordinator';
 import {ReceiveIndex} from '../../src/sync/library-binary/receive-index';
+import {readSyncSqlText} from '../../src/sync/sql-text';
 import {pagedBookBoundary} from '../../src/sync/library-binary/book-metadata';
 import {bookFileWork} from '../../src/sync/library-binary/book-import';
 import type {Job} from '../../src/sync/library-binary/store';
@@ -178,6 +179,8 @@ test('book FileRefs survive reconnect and two segments commit with the existing 
   await expect(repository.cloudBookWitness(book.state.bookId,{...book.state,instanceId:'f'.repeat(32)})).rejects.toThrow('body_revision_changed');
   await expect(repository.cloudBookWitness(book.state.bookId,{...book.state,lifecycle:{generation:1,operationId:'e'.repeat(32),startedAt:1}})).rejects.toThrow('body_revision_changed');
   expect(await f.db.query('SELECT chapter_index FROM sync_book_chapters')).toEqual([{chapter_index:1}]);
+  expect(await f.db.query('SELECT title FROM channels WHERE url=?',[book.state.sourceUrl])).toEqual([{title:book.state.title}]);
+  expect(await f.db.query('SELECT title FROM sync_book_display_titles WHERE book_id=?',[book.state.bookId])).toEqual([{title:book.state.title}]);
   expect((await repository.books!.readingStates(false))[0]).toMatchObject({readingPositionChangedAt:21,favoriteSaved:true});
   await peer.operation('complete',{objectCount:book.objects.length,receiptsRoot:receiptsRoot(book.objects.map(d=>receipts.get(d.objectId)!)),ackToInclusive:0});
   await peer.session.pair.close();
@@ -600,7 +603,8 @@ for(const kind of ['bookState','bookReading'] as const)test(kind+' applies the b
   const job={scope:'test',jobId:'boundary-book',description:{selection:{limits:HARD_LIMITS}}} as Job;
   await books.apply(job,descriptor,path,{before:[],after:outcome=>[{sql:'INSERT INTO metadata_receipt VALUES(?)',params:[outcome]}]});
   const table=isState?'sync_books':'sync_book_reading',field=isState?'title':'readingPositionContentHash';
-  expect(await f.db.query(`SELECT length(CAST(json_extract(state_json,'$.${field}') AS BLOB)) AS size FROM ${table}`)).toEqual([{size:FIELD_BYTES}]);
+  const stored=await readSyncSqlText(f.db,`SELECT state_json AS value FROM ${table} WHERE book_id=?`,[id]);
+  expect(Buffer.byteLength(JSON.parse(stored!)[field])).toBe(FIELD_BYTES);
   expect(await f.db.query('SELECT outcome FROM metadata_receipt')).toEqual([{outcome:'merged'}]);
   expect(await f.db.query('SELECT count(*) AS n FROM library_binary_book_text')).toEqual([{n:0}]);
   const descriptors:ObjectDescriptor[]=[];
@@ -775,3 +779,75 @@ test('a durable book receipt replays after pending native DATA settles',async()=
   await peer.session.pair.close();await peer.session.running.catch(()=>{});
  }finally{await f.dispose();}
 },10000);
+
+test('binary freeze handles damaged states, deletion flags and lifecycle package proofs',async()=>{
+ const f=await binaryRuntime({fileRefs:true});
+ try{
+  const {files,repository}=await attachBinaryBooks(f);
+  await f.store.initialize();
+  const sample=await sampleBook(f,files,512),state=sample.state;
+  await repository.books!.merge(state);
+  await f.db.execute('UPDATE sync_books SET registration_complete=1,package_path=?,package_sha256=?,package_bytes=? WHERE book_id=?',
+   [sample.path,sample.info.sha256,sample.info.size,state.bookId]);
+  const lifecycle={generation:1,operationId:'e'.repeat(32),startedAt:1};
+  const peer=new Map([[state.bookId,bookPackageProof({...state,lifecycle},sample.info)]]);
+  const books=new BinaryBooks(f.store,async()=>repository.books,files,f.chunks,()=>{});
+  const cases:[string,string[]][]=[
+   ['{invalid',[]],
+   ['null',[]],
+   [JSON.stringify({...state,deleted:true}),['bookState']],
+   [JSON.stringify({...state,deleted:1}),['bookState']],
+   [JSON.stringify({...state,deleted:0,lifecycle}),['bookState']],
+   [JSON.stringify({...state,deleted:false,lifecycle:[]}),['bookState','bookPackageSegment','bookPackageCommit']],
+  ];
+  for(const [i,[raw,expected]] of cases.entries()){
+   await f.db.execute('UPDATE sync_books SET state_json=? WHERE book_id=?',[raw,state.bookId]);
+   const kinds:string[]=[];
+   await books.freeze('test','variant-'+i,HARD_LIMITS,new Set(BOOK_KINDS),d=>kinds.push(d.kind),async()=>{},peer);
+   expect(kinds).toEqual(expected);
+  }
+ }finally{await f.dispose();}
+});
+
+test('binary commit rejects malformed staged book metadata and recognizes numeric deletion flags',async()=>{
+ const f=await binaryRuntime({fileRefs:true});
+ try{
+  const {files,repository}=await attachBinaryBooks(f);
+  await f.store.initialize();
+  const sample=await sampleBook(f,files,512),state=sample.state;
+  const job={scope:'test',jobId:'broken-stage',description:{selection:{limits:HARD_LIMITS}}} as Job;
+  const books=new BinaryBooks(f.store,async()=>repository.books,files,f.chunks,()=>{});
+  const apply=()=>books.apply(job,sample.commit,'',{before:[],after:()=>[]});
+  await expect(apply()).rejects.toThrow('JOURNAL_CORRUPT');
+  for(const [raw,code] of [
+   ['{invalid','JOURNAL_CORRUPT'],['null','JOURNAL_CORRUPT'],
+   [JSON.stringify({...state,padding:'x'.repeat(32768)}),'JOURNAL_CORRUPT'],
+   [JSON.stringify({...state,lifecycle:[]}), 'JOURNAL_CORRUPT'],
+   [JSON.stringify({...state,deleted:1}),'BUSINESS_REJECTED'],
+  ]){
+   await f.db.execute('INSERT OR REPLACE INTO library_binary_book_states VALUES(?,?,?,?)',[job.scope,job.jobId,state.bookId,raw]);
+   await expect(apply()).rejects.toThrow(code!);
+  }
+ }finally{await f.dispose();}
+});
+
+test('binary state batches 100,000 chapter tombstones within the atomic receipt request limit',async()=>{
+ const f=await binaryRuntime({fileRefs:true});
+ try{
+  const {files,repository}=await attachBinaryBooks(f);
+  await f.store.initialize();
+  const sample=await sampleBook(f,files,512);
+  const state={...sample.state,chapterCount:100000,deletedChapters:Array.from({length:100000},(_,i)=>i+1),deletionClock:30};
+  await f.db.execute('CREATE TABLE chapter_deletion_receipt(outcome TEXT)');
+  const key=['test','large-deletion','deletion-object'],transaction=f.db.transaction;
+  f.db.transaction=async statements=>{
+   expect(Buffer.byteLength(JSON.stringify(statements))).toBeLessThan(512*1024);
+   await transaction(statements);
+  };
+  const boundary=pagedBookBoundary(f.db,key,{before:[],after:outcome=>[{sql:'INSERT INTO chapter_deletion_receipt VALUES(?)',params:[outcome]}]});
+  await repository.books!.mergeBinaryState(state,boundary,{sql:'SELECT 1'});
+  expect(await f.db.query('SELECT count(*) AS n,min(chapter_index) AS first,max(chapter_index) AS last FROM sync_book_delete_members')).toEqual([{n:100000,first:1,last:100000}]);
+  expect(await f.db.query('SELECT outcome FROM chapter_deletion_receipt')).toEqual([{outcome:'merged'}]);
+  expect(await f.db.query('SELECT count(*) AS n FROM library_binary_book_text')).toEqual([{n:0}]);
+ }finally{await f.dispose();}
+},60000);

@@ -23,6 +23,7 @@ import type {StreamedBookChapter} from '../sync/library-binary/book-import';
 import type {ReceiptBoundary} from '../sync/library-binary/store';
 import {sameBookJson} from '../sync/library-binary/book-metadata';
 import type {BookFiles,BookFileInfo} from './files';
+import {bookStateObject,readStoredBookState} from './stored-state';
 type Row=Record<string,unknown>;type Statement={sql:string;params?:SqlParams};
 const str=(v:unknown)=>String(v??''),num=(v:unknown)=>Number(v??0);
 export interface BookStorePorts {sha256:BookHash;files:BookFiles;text:ArticleReceiveFiles;stableId(url:string):Promise<string>;deviceId():Promise<string>;now?:()=>number;warn?(code:string):void;profile?(stage:string,ms:number):void;diagnostic?:RepositoryDiagnostic}
@@ -115,24 +116,59 @@ export class SqlBookStore {
     ...this.displayReceiptStatements(next.bookId),received,...boundary.after(outcome)]);
   });
  }
- /** The display projection advances in the same transaction as remote title changes. */
+ /** Keep the snapshot in SQLite so installation can record the actual surviving
+  * titles in the same transaction. Older snapshots still hold a JSON array. */
  private displayReceiptStatements(id:string):Statement[]{
   return [
-   {sql:`INSERT INTO sync_book_display(book_id,projection) VALUES(?,(SELECT COALESCE(json_group_array(json_object('key',key,'title',title)),'[]') FROM
-    (SELECT DISTINCT CASE WHEN m.channel_url='https://watchrss.local/import-content' THEN 'a:'||a.id ELSE 'c:'||c.id END AS key,
-    CASE WHEN m.channel_url='https://watchrss.local/import-content' THEN a.title ELSE c.title END AS title
-    FROM sync_book_aliases m JOIN articles a ON a.id=m.item_id JOIN channels c ON c.id=a.channel_id WHERE m.book_id=? ORDER BY key)))
-    ON CONFLICT(book_id) DO UPDATE SET projection=excluded.projection`,params:[id,id]},
+   {sql:"INSERT INTO sync_book_display(book_id,projection) VALUES(?,'[]') ON CONFLICT(book_id) DO UPDATE SET projection=excluded.projection",params:[id]},
+   {sql:`INSERT INTO sync_book_display_titles(book_id,key,title) SELECT ?,key,title FROM (${this.displayProjectionSql()})`,params:[id,id]},
    {sql:'DELETE FROM sync_book_display_dirty WHERE book_id=?',params:[id]},
   ];
  }
  private async mergeValue(remote:BookState,check?:SqlCancellationCheck):Promise<number>{await validateBook(remote,this.ports.sha256);return this.guarded(async revision=>{const previous=await this.record(remote.bookId),old=previous?this.state(previous):undefined,next=mergeBook(old,remote);let changed=0;if(!old||canonical(old)!==canonical(next)){await cancellableSql(this.db,check).transaction([revisionGuard(revision),this.statement(next),...(next.lifecycle?[this.lifecycleStatement(next)]:[]),...(old&&compareLifecycleTokens(next.lifecycle,old.lifecycle)>0?[{sql:'DELETE FROM sync_book_delete_members WHERE book_id=?',params:[next.bookId]},{sql:'UPDATE sync_books SET registration_complete=0 WHERE book_id=?',params:[next.bookId]}]:[]),{sql:"UPDATE channels SET title=? WHERE title IS NOT ? AND url!='https://watchrss.local/import-content' AND url IN(SELECT channel_url FROM sync_book_aliases WHERE book_id=?)",params:[next.title,next.title,next.bookId]},{sql:"UPDATE articles SET title=? WHERE title IS NOT ? AND id IN(SELECT item_id FROM sync_book_aliases WHERE book_id=? AND channel_url='https://watchrss.local/import-content')",params:[next.title,next.title,next.bookId]}]);changed++;await this.rememberDisplay(next.bookId,check);}return changed+await this.applyDeletions(next,check);});}
- private async displayProjection(id:string){return this.rows(`SELECT DISTINCT CASE WHEN m.channel_url='https://watchrss.local/import-content' THEN 'a:'||a.id ELSE 'c:'||c.id END AS key,CASE WHEN m.channel_url='https://watchrss.local/import-content' THEN a.title ELSE c.title END AS title FROM sync_book_aliases m JOIN articles a ON a.id=m.item_id JOIN channels c ON c.id=a.channel_id WHERE m.book_id=? ORDER BY key`,[id]);}
- private async rememberDisplay(id:string,check?:SqlCancellationCheck){await this.guarded(async revision=>{const dirty=(await this.db.query('SELECT revision FROM sync_book_display_dirty WHERE book_id=?',[id]))[0],projection=canonical(await this.displayProjection(id));await cancellableSql(this.db,check).transaction([revisionGuard(revision),{sql:'INSERT INTO sync_book_display(book_id,projection) VALUES(?,?) ON CONFLICT(book_id) DO UPDATE SET projection=excluded.projection WHERE projection IS NOT excluded.projection',params:[id,projection]},...(dirty?[{sql:'DELETE FROM sync_book_display_dirty WHERE book_id=? AND revision=?',params:[id,dirty.revision]}]:[])]);});}
- private async captureDisplay(check?:SqlCancellationCheck){for(const row of await this.rows('SELECT b.book_id,b.state_json,d.projection FROM sync_books b JOIN sync_book_display_dirty x ON x.book_id=b.book_id LEFT JOIN sync_book_display d ON d.book_id=b.book_id WHERE b.registration_complete=1 ORDER BY b.book_id')){const id=str(row.book_id),now=await this.displayProjection(id),previous=row.projection?JSON.parse(str(row.projection)) as Row[]:undefined;const edits=previous?now.filter(n=>previous.some(o=>o.key===n.key&&o.title!==n.title)):[];if(edits.length){const old=this.state(row),title=str(edits[edits.length-1]!.title);await this.merge({...old,title,updatedAt:Math.max((this.ports.now??Date.now)(),old.updatedAt+1),sourceDeviceId:await this.ports.deviceId()},check);}else await this.rememberDisplay(id,check);}}
+ private displayProjectionSql(){return `SELECT DISTINCT CASE WHEN m.channel_url='https://watchrss.local/import-content' THEN 'a:'||a.id ELSE 'c:'||c.id END AS key,CASE WHEN m.channel_url='https://watchrss.local/import-content' THEN a.title ELSE c.title END AS title FROM sync_book_aliases m JOIN articles a ON a.id=m.item_id JOIN channels c ON c.id=a.channel_id WHERE m.book_id=?`;}
+ private async rememberDisplay(id:string,check?:SqlCancellationCheck){
+  await this.guarded(revision=>cancellableSql(this.db,check).transaction([revisionGuard(revision),...this.displayReceiptStatements(id)]));
+ }
+ private async captureDisplay(check?:SqlCancellationCheck){
+  const dirty=await this.rows(`SELECT b.book_id, d.projection='[]' AS relational FROM sync_books b
+   JOIN sync_book_display_dirty x ON x.book_id=b.book_id LEFT JOIN sync_book_display d ON d.book_id=b.book_id
+   WHERE b.registration_complete=1 ORDER BY b.book_id`);
+  for(const row of dirty){
+   const id=str(row.book_id);
+   let edit:Row|undefined;
+   if(row.relational){
+    [edit]=await this.db.query(`SELECT n.title FROM (${this.displayProjectionSql()}) n JOIN sync_book_display_titles p
+     ON p.book_id=? AND p.key=n.key WHERE p.title IS NOT n.title ORDER BY n.key DESC LIMIT 1`,[id,id]);
+   }else{
+    const projection=await readSyncSqlText(this.db,'SELECT projection AS value FROM sync_book_display WHERE book_id=?',[id]);
+    const previous=projection?JSON.parse(projection) as Row[]:[];
+    if(previous.length){
+     const titles=new Map(previous.map(r=>[r.key,r.title]));
+     const now=await this.rows(this.displayProjectionSql()+' ORDER BY key',[id]);
+     for(const r of now)if(titles.has(r.key)&&titles.get(r.key)!==r.title)edit=r;
+    }
+   }
+   if(edit){
+    const stored=await this.record(id);
+    if(!stored)continue;
+    const old=this.state(stored);
+    await this.merge({...old,title:str(edit.title),updatedAt:Math.max((this.ports.now??Date.now)(),old.updatedAt+1),sourceDeviceId:await this.ports.deviceId()},check);
+   }else await this.rememberDisplay(id,check);
+  }
+ }
  private async deletionStatements(s:BookState,boundary?:ReceiptBoundary):Promise<{members:Statement[];effects:Statement[]}>{if(!s.deleted&&!s.deletedChapters.length)return {members:[],effects:[]};const memberStatements:Statement[]=[];
-  if(boundary&&s.deletedChapters.length)memberStatements.push({sql:"INSERT OR IGNORE INTO sync_book_delete_members(book_id,chapter_index) SELECT b.book_id,c.value FROM sync_books b,json_each(b.state_json,'$.deletedChapters') c WHERE b.book_id=?",params:[s.bookId]});
-  else for(let at=0;at<s.deletedChapters.length;at+=400){const part=s.deletedChapters.slice(at,at+400);memberStatements.push({sql:'INSERT OR IGNORE INTO sync_book_delete_members(book_id,chapter_index) VALUES '+part.map(()=>'(?,?)').join(','),params:part.flatMap(i=>[s.bookId,i])});}
+  for(let at=0;at<s.deletedChapters.length;at+=400){
+   const part=s.deletedChapters.slice(at,at+400);
+   if(boundary){
+    // Each chapter index fits six digits. The paged boundary stages these
+    // strings instead of sending up to 100,000 bindings in the final request.
+    const packed=part.map(index=>String(index).padStart(6,'0')).join('');
+    memberStatements.push({sql:`WITH RECURSIVE indices(at) AS (VALUES(1) UNION ALL SELECT at+6 FROM indices WHERE at+6<=?)
+     INSERT OR IGNORE INTO sync_book_delete_members(book_id,chapter_index)
+     SELECT ?,CAST(substr(?,at,6) AS INTEGER) FROM indices`,params:[packed.length,s.bookId,packed]});
+   }else memberStatements.push({sql:'INSERT OR IGNORE INTO sync_book_delete_members(book_id,chapter_index) VALUES '+part.map(()=>'(?,?)').join(','),params:part.flatMap(i=>[s.bookId,i])});
+  }
   const selected='m.book_id=? AND (?=1 OR EXISTS(SELECT 1 FROM sync_book_delete_members d WHERE d.book_id=m.book_id AND d.chapter_index=m.chapter_index))',params=[s.bookId,s.deleted?1:0],clock=Math.max(1,s.deletionClock,s.deletedAt),source=s.sourceDeviceId||await this.ports.deviceId();
   const statements:Statement[]=[{sql:'UPDATE sync_book_context SET remote=1 WHERE id=1'},
    {sql:'INSERT INTO sync_article_deletions(article_id,url,changed_at,source_device_id,source_order) SELECT m.article_id,m.url,?,?,? FROM sync_book_aliases m WHERE '+selected+' AND m.wire_identity=1 ON CONFLICT(article_id) DO UPDATE SET changed_at=max(changed_at,excluded.changed_at),source_device_id=excluded.source_device_id,source_order=excluded.source_order',params:[clock,source,boundary?.sourceOrder?.(source)??deviceOrder(source),...params]},
@@ -234,20 +270,29 @@ export class SqlBookStore {
   for(let attempt=0;attempt<3;attempt++){const revision=options.expectedRevision??await libraryRevision(this.db);try{
    if(options.expectedRevision!==undefined&&await libraryRevision(this.db)!==revision)throw Error('book_reading_capture_changed');
    const boundary=options.boundary,ids=[...new Set(incoming.map(r=>r.bookId))];
-   const books=new Map((await this.rows(`SELECT book_id,chapter_count,json_extract(state_json,'$.deleted') AS deleted,
-    json_type(state_json,'$.lifecycle')='object' AS lifecycle FROM sync_books WHERE book_id IN (${ids.map(()=>'?').join(',')}) ORDER BY book_id`,ids)).map(row=>[str(row.book_id),row]));
+   const books=new Map((await this.rows(`SELECT book_id,chapter_count FROM sync_books WHERE book_id IN (${ids.map(()=>'?').join(',')}) ORDER BY book_id`,ids))
+    .map(row=>[str(row.book_id),{chapterCount:num(row.chapter_count),deleted:false,lifecycle:false}]));
    const clauses=incoming.map(()=>'(book_id=? AND chapter_index=?)').join(' OR ');
    const chapters=incoming.flatMap(r=>[r.bookId,r.chapterIndex]);
    const rows=await this.rows(`SELECT book_id,chapter_index,CASE WHEN length(CAST(state_json AS BLOB))<=32768 THEN state_json END AS state_json
     FROM sync_book_reading WHERE `+clauses+' ORDER BY book_id,chapter_index',chapters);
    const deleted=new Set<string>();
-   for(const book of books.values())if(!book.lifecycle&&!book.deleted){
-    const pending=incoming.filter(r=>r.bookId===book.book_id);
-    if(pending.length)for(const row of await this.db.query(`SELECT c.value AS chapter_index FROM sync_books b,json_each(b.state_json,'$.deletedChapters') c
-     WHERE b.book_id=? AND c.value IN (${pending.map(()=>'?').join(',')})`,[book.book_id,...pending.map(r=>r.chapterIndex)]))deleted.add(str(book.book_id)+':'+num(row.chapter_index));
+   for(const [id,book] of books){
+    const state=await readStoredBookState(db,id);
+    book.deleted=!!state?.deleted;
+    book.lifecycle=!!bookStateObject(state?.lifecycle);
+    if(!book.lifecycle&&!book.deleted){
+     const raw=state?.deletedChapters;
+     const values=Array.isArray(raw)?raw:raw==null?[]:typeof raw==='object'?Object.values(raw):[raw];
+     const pending=new Set(incoming.filter(r=>r.bookId===id).map(r=>r.chapterIndex));
+     for(const value of values){
+      const chapter=value===true?1:value;
+      if(typeof chapter==='number'&&pending.has(chapter))deleted.add(id+':'+chapter);
+     }
+    }
    }
    const before=new Map((await this.readReadingStates(rows)).map(state=>[state.bookId+':'+state.chapterIndex,state] as const)),merged=new Map(before);
-   for(const remote of incoming){const book=books.get(remote.bookId);if(book&&remote.chapterIndex>num(book.chapter_count))throw Error('book_chapter_out_of_range');const key=remote.bookId+':'+remote.chapterIndex,old=merged.get(key);if(!old&&!bookInteracted(remote))continue;const next=mergeBookReading(old,remote);if(book&&!book.lifecycle&&(book.deleted||deleted.has(key)))for(const p of ['favorite','watchLater'] as const)if(next[`${p}Saved`]!==undefined)next[`${p}Saved`]=false;merged.set(key,next);}
+   for(const remote of incoming){const book=books.get(remote.bookId);if(book&&remote.chapterIndex>book.chapterCount)throw Error('book_chapter_out_of_range');const key=remote.bookId+':'+remote.chapterIndex,old=merged.get(key);if(!old&&!bookInteracted(remote))continue;const next=mergeBookReading(old,remote);if(book&&!book.lifecycle&&(book.deleted||deleted.has(key)))for(const p of ['favorite','watchLater'] as const)if(next[`${p}Saved`]!==undefined)next[`${p}Saved`]=false;merged.set(key,next);}
    const statements:Statement[]=[],affected=new Map<string,number[]>();
    for(const [key,next]of merged){
     const previous=before.get(key);
@@ -461,10 +506,10 @@ export class SqlBookStore {
  private packageStatements(next:BookState,published:BookFileInfo,stagedSha:string,revision:number,binding:string|null,prefix:readonly Statement[]=[],suffix:readonly Statement[]=[],boundary?:ReceiptBoundary):Statement[]{
   const id=next.bookId;
   const key=[id,stagedSha],where='s.book_id=? AND s.package_sha256=?',join='FROM sync_book_stage s LEFT JOIN channels ch ON ch.url=s.channel_url LEFT JOIN articles a ON a.id=s.existing_item OR (s.existing_item IS NULL AND a.channel_id=ch.id AND a.dedup_key=s.wire_id)';
-  const channelTitle=boundary?"CASE WHEN s.channel_title='导入内容' THEN s.channel_title ELSE (SELECT json_extract(state_json,'$.title') FROM sync_books WHERE book_id=s.book_id) END":'s.channel_title';
+  const channelTitle=boundary?"CASE WHEN s.channel_title='导入内容' THEN s.channel_title ELSE ? END":'s.channel_title';
   const ss:Statement[]=[revisionGuard(revision),...prefix,this.statement(next,boundary?.json?.(next)),{sql:'UPDATE sync_book_context SET remote=1 WHERE id=1'},
    {sql:'DELETE FROM articles WHERE id IN(SELECT m.item_id FROM sync_book_aliases m JOIN sync_book_stage s ON s.book_id=m.book_id AND s.chapter_index=m.chapter_index WHERE '+where+' AND s.deleted=1)',params:key},
-   {sql:'INSERT OR IGNORE INTO channels(url,title,created_at,sort_order) SELECT DISTINCT s.channel_url,'+channelTitle+',1,-1 FROM sync_book_stage s WHERE '+where+' AND s.deleted=0',params:key},
+   {sql:'INSERT OR IGNORE INTO channels(url,title,created_at,sort_order) SELECT DISTINCT s.channel_url,'+channelTitle+',1,-1 FROM sync_book_stage s WHERE '+where+' AND s.deleted=0',params:boundary?[next.title,...key]:key},
    {sql:'INSERT OR IGNORE INTO source_preferences(channel_id,use_original_content,read_preset) SELECT DISTINCT ch.id,1,\'default\' FROM sync_book_stage s JOIN channels ch ON ch.url=s.channel_url WHERE '+where+' AND s.deleted=0',params:key},
    {sql:'INSERT OR IGNORE INTO articles(channel_id,title,description,content,link,guid,dedup_key,fetched_at) SELECT ch.id,s.title,\'\',s.content,s.url,s.wire_id,s.wire_id,1 FROM sync_book_stage s JOIN channels ch ON ch.url=s.channel_url WHERE '+where+' AND s.deleted=0 AND s.existing_item IS NULL',params:key},
    {sql:'INSERT OR IGNORE INTO article_sync_content(item_id,content_html,content_text,body_hash,body_bytes,chunk_size,chunk_hashes,content_bytes) SELECT a.id,s.html,s.text,\'\',0,0,\'[]\',0 '+join+' WHERE '+where+' AND s.deleted=0 AND a.id IS NOT NULL',params:key},

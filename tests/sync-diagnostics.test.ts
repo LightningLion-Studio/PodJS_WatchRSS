@@ -105,3 +105,31 @@ test('real refusal preserves pC8 reason and prefers sanitized local title',async
  await new LibrarySyncSession(connection,{deviceId:async()=> 'private-device'} as any,{history,diagnosticBookTitle:async key=>{reads++;expect(key).toBe(id);return 'Local\u202e Book';},filterRequest:()=>({success:false,errorCode:'book_manifest_invalid',reason:'manifest_identity_mismatch'})}).run();
  expect(reads).toBe(1);expect(history.last(1)[0]?.items[0]).toEqual({kind:'book',bookIdPrefix:id.slice(0,8),code:'book_manifest_invalid',title:'Local  Book',reason:'manifest_identity_mismatch'});
 });
+
+test('diagnostics page past deleted books and retain malformed metadata without loading unrelated packages',async()=>{
+ const {sql,reader}=library();
+ try{
+  sql.exec("ALTER TABLE channels ADD COLUMN url TEXT;ALTER TABLE channels ADD COLUMN title TEXT;ALTER TABLE articles ADD COLUMN link TEXT;ALTER TABLE articles ADD COLUMN title TEXT;CREATE TABLE sync_book_aliases(book_id TEXT,item_id INTEGER);INSERT INTO channels VALUES(1,'https://watchrss.local/import-content','Imports');INSERT INTO articles VALUES(1,1,'https://watchrss.local/import-content/txt/mapped','Mapped'),(2,1,'https://watchrss.local/import-content/txt/pending','Pending');");
+  const key=(i:number)=>i.toString(16).padStart(64,'0');
+  const insert=(i:number,value:unknown)=>{
+   sql.run('INSERT INTO sync_books VALUES(?,?,?,?,?,?,?)',[key(i),value as string,1,null,0,null,0]);
+   sql.run('INSERT INTO sync_book_aliases VALUES(?,1)',[key(i)]);
+  };
+  for(let i=1;i<=17;i++)insert(i,JSON.stringify({deleted:i%2?1:true,title:'Removed'}));
+  insert(18,'{invalid');
+  insert(19,null);
+  insert(20,JSON.stringify({deleted:0,title:'A\u0000B',padding:'😀'.repeat(10000)}));
+  insert(21,JSON.stringify({deleted:false,title:'😀'.repeat(600)}));
+  insert(22,JSON.stringify({deleted:'1',title:'Legacy text flag'}));
+  expect((await reader.summary()).books).toBe(6);
+  const page=await reader.books(undefined,{offset:1,limit:6});
+  expect(page.map(b=>[b.bookId,b.title,b.reasonCode])).toEqual([
+   [key(19),'','metadata_invalid'],
+   [key(20),'A','package_missing'],
+   [key(21),'😀'.repeat(128),'package_missing'],
+   [key(22),'Legacy text flag','package_missing'],
+   [null,'Pending','registration_pending'],
+  ]);
+  expect((await reader.books(undefined,{offset:5,limit:1}))[0]?.title).toBe('Pending');
+ }finally{sql.close();}
+});

@@ -6,6 +6,9 @@ export const BOOK_INSTALL_SCHEMA=[
 ];
 /** Reinstall lifecycle-aware triggers before any startup data migration. */
 export const BOOK_LIFECYCLE_SCHEMA=[
+ `CREATE TABLE IF NOT EXISTS sync_book_display_titles(book_id TEXT NOT NULL REFERENCES sync_book_display(book_id) ON DELETE CASCADE,key TEXT NOT NULL,title TEXT NOT NULL,PRIMARY KEY(book_id,key))`,
+ `CREATE TRIGGER IF NOT EXISTS sync_book_display_titles_reset AFTER UPDATE OF projection ON sync_book_display BEGIN
+  DELETE FROM sync_book_display_titles WHERE book_id=NEW.book_id;END`,
  `CREATE TABLE IF NOT EXISTS sync_book_lifecycle_clock(book_id TEXT PRIMARY KEY REFERENCES sync_books(book_id) ON DELETE CASCADE,started_at INTEGER NOT NULL)`,
  `DROP TRIGGER IF EXISTS sync_book_local_chapter_delete`,
  `CREATE TRIGGER IF NOT EXISTS sync_book_local_chapter_delete BEFORE DELETE ON articles WHEN (SELECT remote FROM sync_book_context WHERE id=1)=0 BEGIN
