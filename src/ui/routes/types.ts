@@ -76,6 +76,8 @@ export type RouteEntry = {
   /** One-shot authorization set only by the explicit log consent button; omitted from navigation snapshots. */
   logUploadConsent?: boolean;
   channelId?: string;
+  /** Derived from the selected channel URL for screen telemetry; not persisted. */
+  novelShelf?: boolean;
   biliRoute?: BiliRoute;
   douyinRoute?: DouyinRoute;
   douyinActionsOwner?: RouteEntry;

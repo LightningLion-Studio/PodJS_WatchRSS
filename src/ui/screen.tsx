@@ -16,6 +16,7 @@ import {douyinBench} from '../douyin/bench.ts';
 import {startExternalDebug} from '../debug/external-host.ts';
 import {traceServiceWork} from "@podjs/framework/service-trace";
 import {markFeedArticleRead} from "./reader-open-state.ts";
+import {novelBookSource} from '../reader/novel.ts';
 import {readerBodyState} from '../reader/body-state.ts';
 import {useMinuteClock} from './minute-clock.ts';
 import {ActivityLog} from '../logs/activity.ts';
@@ -858,6 +859,12 @@ export default function WatchRSS(props: {
           hasChannel:id=>channels().some(channel=>channel.id===id),article:id=>props.services.getArticle(id),
           canRestore:entry=>entry.page!=='reader-preview'||!!readerPreviewSession.state(),
         });
+        for(const entry of entries){
+          if(entry.page==='articles'&&entry.channelId){
+            const channel=channels().find(item=>item.id===entry.channelId);
+            entry.novelShelf=!!channel&&!!novelBookSource(channel.url);
+          }
+        }
         for(const entry of entries)await informationActivity.restore(entry);
         if(entries.some(entry=>entry.page==='notes'||entry.page==='note-detail'||entry.page==='note-actions'))await memoRepository.initialize();
         if(startupDisposed||effectiveStack()!==baseline)return;
@@ -1587,7 +1594,7 @@ export default function WatchRSS(props: {
     else {
       setFeedVisibleCount(12);
       setFeedHasMore(false);
-      setPage("articles", { channelId: channel.id });
+      setPage("articles", { channelId: channel.id, novelShelf: !!novelBookSource(channel.url) });
       await loadFeedArticles(channel.id, 12, true);
     }
   };
@@ -1678,7 +1685,7 @@ export default function WatchRSS(props: {
               openFeed={(channel) => {
                 setFeedVisibleCount(12);
                 setFeedHasMore(false);
-                setPage("articles", { channelId: channel.id });
+                setPage("articles", { channelId: channel.id, novelShelf: !!novelBookSource(channel.url) });
                 void loadFeedArticles(channel.id, 12, true);
               }}
               channelAction={channelAction}
