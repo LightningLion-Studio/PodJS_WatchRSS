@@ -120,6 +120,7 @@ export class SqlBookStore {
   * titles in the same transaction. Older snapshots still hold a JSON array. */
  private displayReceiptStatements(id:string):Statement[]{
   return [
+   {sql:'DELETE FROM sync_book_display_titles WHERE book_id=?',params:[id]},
    {sql:"INSERT INTO sync_book_display(book_id,projection) VALUES(?,'[]') ON CONFLICT(book_id) DO UPDATE SET projection=excluded.projection",params:[id]},
    {sql:`INSERT INTO sync_book_display_titles(book_id,key,title) SELECT ?,key,title FROM (${this.displayProjectionSql()})`,params:[id,id]},
    {sql:'DELETE FROM sync_book_display_dirty WHERE book_id=?',params:[id]},
