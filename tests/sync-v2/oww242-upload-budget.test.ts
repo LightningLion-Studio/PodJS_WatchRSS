@@ -47,7 +47,7 @@ test('six upload lanes drain on error and a reopened worker keeps verified PUTs'
   opened=await openApplicationSyncV2({...f.options,transport});
   expect(opened!.initialResult.completionError).toBeNull();
   expect(f.server.publishedBodies).toHaveLength(1);
-  expect(peak).toEqual({objects:6,refs:6});
+  expect(peak).toEqual({objects:6,refs:1});
   expect([...puts.values()].every(n=>n===1)).toBe(true);
  }finally{await opened?.close();f.db.close();}
 });
@@ -137,6 +137,40 @@ test('a budget yield retains the completed state-refs page',async()=>{
   await expect(opened!.sync()).resolves.toEqual({completionError:null});
   expect(refs.size).toBe(21);
   expect([...refs.values()].every(n=>n===1)).toBe(true);
+ }finally{await opened?.close();f.db.close();}
+});
+
+test('a 503 during state-refs registration resumes after the last accepted reference',async()=>{
+ const f=await fixture();
+ await addFolders(f.db,15);
+ const accepted=new Map<string,number>();
+ let active=0,peak=0,unavailable=true,opened:Awaited<ReturnType<typeof openApplicationSyncV2>>=null;
+ const transport={async request(r:Parameters<typeof f.options.transport.request>[0]){
+  if(pathOf(r.url)!=='/state-refs')return f.server.request(r);
+  peak=Math.max(peak,++active);
+  try{
+   await Bun.sleep(1);
+   if(accepted.size===3&&unavailable){
+    unavailable=false;
+    const error={code:'temporarily_unavailable',retryable:true,retryAfterMillis:1000,details:{}};
+    return {status:503,headers:{},body:new TextEncoder().encode(JSON.stringify({error}))};
+   }
+   const response=await f.server.request(r);
+   const id=parseCanonicalJson(r.body!).body.stateOid;
+   accepted.set(id,(accepted.get(id)??0)+1);
+   return response;
+  }finally{active--;}
+ }};
+ try{
+  await expect(openApplicationSyncV2({...f.options,transport})).rejects.toMatchObject({code:'temporarily_unavailable',status:503});
+  expect(f.server.publishedBodies).toHaveLength(0);
+  expect(accepted.size).toBe(3);
+  opened=await openApplicationSyncV2({...f.options,transport});
+  expect(opened!.initialResult.completionError).toBeNull();
+  expect(f.server.publishedBodies).toHaveLength(1);
+  expect(peak).toBe(1);
+  expect(accepted.size).toBe(16);
+  expect([...accepted.values()].every(n=>n===1)).toBe(true);
  }finally{await opened?.close();f.db.close();}
 });
 

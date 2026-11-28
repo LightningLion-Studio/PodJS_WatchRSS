@@ -409,19 +409,28 @@ export class WatchIndexPublisher {
     if(!page.length)break;
     const batch=page.map(item=>({item,refs:parseCanonicalJson(item.bytes)}))
      .filter(({refs})=>(refs?.body?.segmentOids?.length>0)===(phase===1));
-    await runConcurrent(batch,async({item,refs})=>{
-     await this.pending();checkBudget();await this.http.requestGuard?.();
-     const accepted=await this.http.json('POST','/state-refs',refs);
-     if(accepted.accepted!==true||accepted.parentOid!==refs.body.stateOid||
-        accepted.refsOid!==item.oid||accepted.totalBytes!==item.bytes.length)throw Error('invalid_schema');
-     this.options.indexObjects?.put(item.oid,item.bytes);
-    });
-    refsAfter=page.at(-1)!.oid;
-    if(this.options.shouldPauseUpload&&batch.length){
-     const {before}=await this.pending(),next=copy(before);
-     next.cloud.pendingPublish.stateRefsProgress={phase,after:refsAfter};
-     await this.store.publicationUpdate(before,next);
+    // State reference writes share a repository lock. Keep object transfers
+    // concurrent, and register references in cursor order so a partial page can resume.
+    let acceptedThrough:string|undefined;
+    try{
+     for(const {item,refs} of batch){
+      await this.pending();checkBudget();await this.http.requestGuard?.();
+      const accepted=await this.http.json('POST','/state-refs',refs);
+      if(accepted.accepted!==true||accepted.parentOid!==refs.body.stateOid||
+         accepted.refsOid!==item.oid||accepted.totalBytes!==item.bytes.length)throw Error('invalid_schema');
+      acceptedThrough=item.oid;
+      this.options.indexObjects?.put(item.oid,item.bytes);
+     }
+    }finally{
+     if(acceptedThrough!==undefined){
+      const {before,plan:current}=await this.pending();
+      if(current.requestId!==plan.requestId)throw Error('choice_stale');
+      const next=copy(before);
+      next.cloud.pendingPublish.stateRefsProgress={phase,after:acceptedThrough};
+      await this.store.publicationUpdate(before,next);
+     }
     }
+    refsAfter=page.at(-1)!.oid;
    }
   }
   await this.pending();checkBudget();let result;try{result=await this.http.publish(plan.request);}catch(error){
