@@ -68,7 +68,12 @@ export function watchSyncV2Product<Port>(options:SyncV2ProductOptions<Port>){
 
 /** Product actions share the existing v1 cloud writer lease. Snapshots can purge
  * expired recovery metadata, so they use the same lease as mutations. */
-export function leasedSyncV2Session<Port extends object>(session:SyncV2ProductSession<Port>,exclusive:<T>(work:()=>Promise<T>)=>Promise<T>):SyncV2ProductSession<Port>{
- const ui=new Proxy(session.ui,{get(target,key){const value=Reflect.get(target,key,target);if(typeof value!=='function')return value;if(key==='subscribe')return value.bind(target);return (...args:unknown[])=>exclusive(async()=>value.apply(target,args));}});
+export function leasedSyncV2Session<Port extends object>(session:SyncV2ProductSession<Port>,exclusive:<T>(work:()=>Promise<T>,localChoice?:boolean)=>Promise<T>):SyncV2ProductSession<Port>{
+ const ui=new Proxy(session.ui,{get(target,key){
+  const value=Reflect.get(target,key,target);
+  if(typeof value!=='function')return value;
+  if(key==='subscribe')return value.bind(target);
+  return (...args:unknown[])=>exclusive(async()=>value.apply(target,args),key==='openChoice'||key==='chooseCloud');
+ }});
  return {ui,initialResult:session.initialResult,sync:session.sync?()=>exclusive(()=>session.sync!()):undefined,close:()=>session.close()};
 }

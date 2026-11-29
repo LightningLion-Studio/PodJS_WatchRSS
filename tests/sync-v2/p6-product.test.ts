@@ -116,7 +116,18 @@ test('P6-6 product UI maps legacy clock_unknown without changing core errors',as
  const ui=new WatchSyncV2UiState({runtime:{pull:async()=>{throw Error('clock_unknown');},publish:async()=>{}},control:{} as any,projection:{} as any,productErrors:true});await expect(ui.syncNow()).rejects.toThrow('trusted_time_unavailable');
 });
 test('P6-6 near-backward verified checkpoints refresh age without moving trusted time backwards',()=>{let mono=0;const clock=new TrustedClock(()=>mono);clock.observe(1000000);mono=86400000;clock.observe(clock.now()!-1000);mono++;expect(clock.now()).not.toBeNull();});
-test('P6 product lease wrapper fences snapshots and mutations but keeps subscribe synchronous',async()=>{let acquired=0;const s=leasedSyncV2Session({ui:{snapshot:async()=>1,mutate:async()=>2,subscribe:()=>()=>{}},close:async()=>{}},async work=>{acquired++;return work();});expect(typeof s.ui.subscribe()).toBe('function');expect(acquired).toBe(0);expect(await s.ui.snapshot()).toBe(1);expect(await s.ui.mutate()).toBe(2);expect(acquired).toBe(2);});
+test('P6 product lease uses the foreground choice budget only for opening and keeping cloud',async()=>{
+ const budgets:boolean[]=[];
+ const s=leasedSyncV2Session({ui:{snapshot:async()=>1,chooseLocal:async()=>2,openChoice:async()=>3,chooseCloud:async()=>4,subscribe:()=>()=>{}},sync:async()=>({completionError:null}),close:async()=>{}},async(work,localChoice=false)=>{budgets.push(localChoice);return work();});
+ expect(typeof s.ui.subscribe()).toBe('function');
+ expect(budgets).toHaveLength(0);
+ expect(await s.ui.snapshot()).toBe(1);
+ expect(await s.ui.chooseLocal()).toBe(2);
+ expect(await s.ui.openChoice()).toBe(3);
+ expect(await s.ui.chooseCloud()).toBe(4);
+ await s.sync!();
+ expect(budgets).toEqual([false,false,true,true,false]);
+});
 
 test('P6-1 cloud index reads an older authenticated version and missing version preserves account/ACK',async()=>{
  const {p5Fixture,keys,approved}=await import('./p5-fixture'),{WatchCloudIndex}=await import('../../src/sync-v2/cloud-index');

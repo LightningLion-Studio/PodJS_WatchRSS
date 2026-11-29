@@ -9,7 +9,7 @@ import {CloudVisibility} from './visibility';
 import {CloudManualHandoff,manualEpochKey,sameManualIntent} from './manual-handoff';
 import {localTransferActivity} from '../sync/local-transfer';
 import {cloudAccountIdentity} from './identity';
-import {CloudForegroundExecution,CloudSyncBudget,cloudRunHost} from './execution';
+import {CloudForegroundExecution,CloudSyncBudget,CLOUD_SYNC_BUDGET_MILLIS,cloudRunHost} from './execution';
 import {bookFileWork} from '../sync/library-binary/book-import';
 import {NoteAssetFileIndex} from '../notes/asset-files';
 import {projectionSql} from '../sync-v2/host';
@@ -38,6 +38,7 @@ import config from '../../pod.config.json';
 import {followsV2Head,type CloudSyncResult} from './service';
 import type {WatchAccountIdentity} from '../account/store';
 let owner:ReturnType<typeof start>|undefined;let approvalPageActive=false;
+const CLOUD_CHOICE_BUDGET_MILLIS=15*60*1000;
 let nextAccountGeneration=0;
 const progressListeners=new Set<(snapshot:import('./sync-progress').SyncProgressSnapshot|undefined)=>void>();
 const approvalListeners=new Set<()=>void>(),approverListeners=new Set<()=>void>(),handoffListeners=new Set<()=>void>();
@@ -77,14 +78,16 @@ function start(){
   // 26.4 P6-10: off by default. Off => no keysReady hook, no v2 request, no UI port.
   let heldKeys=new Map<number,Uint8Array>(),v2Tail:Promise<unknown>=Promise.resolve(),v2Current:(()=>void)|undefined,v2Budget:CloudSyncBudget|undefined;
   const v2Guard={require(){guard.require();if(!v2Current)throw Error('feature_disabled');v2Current();}};
-  const v2Exclusive=<T>(work:()=>Promise<T>)=>{
+  const v2Exclusive=<T>(work:()=>Promise<T>,localChoice=false)=>{
    v2Writers++;
    headPoll?.update();
    const next=v2Tail.then(async()=>{
     const reading=headPoll?.drainRead();
     if(reading)await reading;
     guard.require();
-    const current=execution.begin(),budget=new CloudSyncBudget();
+    // A choice can scan both libraries and stage local recovery files.
+    // Network requests and automatic rounds retain their own existing limits.
+    const current=execution.begin(),budget=new CloudSyncBudget(undefined,localChoice?CLOUD_CHOICE_BUDGET_MILLIS:CLOUD_SYNC_BUDGET_MILLIS);
     if(!(await host<{acquired:boolean}>('cloud.acquire',{})).acquired)throw Error('cloud_account_busy');
     v2Budget=budget;v2Current=()=>{current();budget.check();};
     try {

@@ -15,6 +15,17 @@ test('missing QuickJS timers and contention have fixed codes without leaking exc
 test('cooperative budget expires at its boundary and remains expired after a clock reset',()=>{
  let now=0;const budget=new CloudSyncBudget(()=>now);now=CLOUD_SYNC_BUDGET_MILLIS-1;budget.check();now++;expect(budget.check).toThrow('cloud_sync_deadline_exceeded');now=0;expect(budget.check).toThrow('cloud_sync_deadline_exceeded');
 });
+test('a longer foreground deadline leaves the default round deadline unchanged',()=>{
+ let now=0;
+ const round=new CloudSyncBudget(()=>now),choice=new CloudSyncBudget(()=>now,3*CLOUD_SYNC_BUDGET_MILLIS);
+ now=CLOUD_SYNC_BUDGET_MILLIS;
+ expect(round.check).toThrow('cloud_sync_deadline_exceeded');
+ expect(choice.remainingMillis()).toBe(2*CLOUD_SYNC_BUDGET_MILLIS);
+ choice.check();
+ now*=3;
+ expect(choice.remainingMillis()).toBe(0);
+ expect(choice.check).toThrow('cloud_sync_deadline_exceeded');
+});
 test('records failure keeps its real lane category even when another snapshot requires an upgrade',async()=>{
  const f=await fixture(),events:any[]=[],records:any[]=[];await f.phone();Object.defineProperty(f.session.client,'requiredFeatures',{get:()=>['future.feature']});
  f.session.records=async()=>({pull:async()=>0,flushInteractions:async()=>{throw new ReferenceError('setTimeout is not defined');}}) as any;
