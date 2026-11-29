@@ -136,10 +136,19 @@ test('FIX1 committed book witness hashes once and invalidates same-size file rep
   for(let i=0;i<2;i++)expect(await repo.cloudBookWitness(book!.bookId,book!)).toEqual({size:file!.size,sha256:file!.sha256});
   expect(await f.db.query('SELECT count(*) n FROM local_article_deletions')).toEqual([{n:1}]);
   expect(hashes).toBe(1);
+  const recovery=await repo.cloudBookRecovery(book!);
+  const archive=await recovery!.open();
+  expect(await archive.read(0,file!.size)).toEqual(f.data.get(file!.path)!);
+  expect(hashes).toBe(1);
   const changed=f.data.get(file!.path)!.slice();changed[0]^=1;
   f.data.set(file!.path,changed);token='new inode or ctime';
   await expect(repo.cloudBookWitness(book!.bookId,book!)).rejects.toThrow('cloud_book_package_changed');
   expect(hashes).toBe(2);
+  await expect(recovery!.open()).rejects.toThrow('cloud_book_package_changed');
+  f.data.delete(file!.path);
+  await expect(repo.cloudBookRecovery(book!)).rejects.toThrow('cloud_book_package_changed');
+  const absent={...book!,bookId:'2'.repeat(64),sourceUrl:'https://watchrss.local/import-txt-novel/missing'};
+  expect(await repo.cloudBookRecovery(absent)).toBeUndefined();
  }finally{f.sql.close();}
 });
 

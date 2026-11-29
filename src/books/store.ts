@@ -82,6 +82,19 @@ export class SqlBookStore {
  async mapping(articleId:string,url?:string):Promise<BookMapping|undefined>{const rows=await this.rows('SELECT m.* FROM sync_book_aliases m JOIN sync_books b ON b.book_id=m.book_id WHERE (b.registration_complete=1 OR b.package_path IS NOT NULL AND EXISTS(SELECT 1 FROM sync_book_lifecycle_clock l WHERE l.book_id=b.book_id)) AND (m.article_id=? OR (? IS NOT NULL AND m.url=?)) ORDER BY m.book_id,m.chapter_index,m.article_id',[articleId,url??null,url??null]);const exact=rows.filter(r=>r.article_id===articleId),candidates=exact.length?exact:rows;if(new Set(candidates.map(r=>str(r.book_id)+':'+num(r.chapter_index))).size!==1)return;const row=candidates[0]!;return {bookId:str(row.book_id),chapterIndex:num(row.chapter_index),articleId:str(row.article_id),itemId:row.item_id==null?null:num(row.item_id),url:str(row.url)};}
 
  async package(id:string):Promise<BookFileInfo|undefined>{const r=(await this.db.query('SELECT package_path,package_sha256,package_bytes,registration_complete FROM sync_books WHERE book_id=?',[id]))[0];if(!r?.package_path||!r.package_sha256||num(r.registration_complete)!==1)return;const stat=await this.ports.files.stat(str(r.package_path));if(!stat.exists||stat.size!==num(r.package_bytes))return;return {path:str(r.package_path),size:stat.size,sha256:str(r.package_sha256)};}
+ /** Absence is safe only when no package or local chapter could be lost. */
+ async recoveryPackage(id:string,sourceUrl?:string|null){
+  const file=await this.package(id);if(file)return file;
+  const pending=await this.db.query(`SELECT 1 WHERE
+   EXISTS(SELECT 1 FROM sync_books WHERE book_id=? AND (package_path IS NOT NULL OR registration_complete=1))
+   OR EXISTS(SELECT 1 FROM sync_book_aliases m JOIN articles a ON a.id=m.item_id WHERE m.book_id=?)
+   OR EXISTS(SELECT 1 FROM sync_book_stage WHERE book_id=?)
+   OR EXISTS(SELECT 1 FROM sync_book_parts WHERE book_id=?)
+   OR EXISTS(SELECT 1 FROM articles a JOIN channels c ON c.id=a.channel_id
+    WHERE a.link=? OR (c.url=? AND c.url!='https://watchrss.local/import-content'))`,
+  [id,id,id,id,sourceUrl??null,sourceUrl??null]);
+  if(pending.length)throw Error('cloud_book_package_changed');
+ }
  async manifests(){const rows=await this.states(),out=[];for(const s of rows)out.push({...s,contentAvailable:!!await this.package(s.bookId)});return out;}
  private async guarded<T>(action:(revision:number)=>Promise<T>):Promise<T>{for(let attempt=0;attempt<3;attempt++){const revision=await libraryRevision(this.db);try{return await action(revision);}catch(error){if(await libraryRevision(this.db)===revision)throw error;}}throw Error('book_changed_repeatedly');}
  async merge(remote:BookState,check?:SqlCancellationCheck):Promise<number>{return this.work('book-state-merge',()=>this.mergeValue(remote,check));}

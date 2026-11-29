@@ -2,7 +2,7 @@ import {sha256Hex} from '@podjs/framework/crypto';
 import {BOOK_MAX_PACKAGE_BYTES} from '../books/protocol';
 import {exact,jsonBytes,parseCanonicalJson} from './protocol';
 import type {LegacyBodyArchive} from './legacy-body';
-import type {NativeArticleSource} from './recovery';
+import type {NativeBodySource} from './recovery';
 
 export type NativeArticleBody={contentHtml:string|null;contentText:string};
 
@@ -13,7 +13,7 @@ function bodyBytes(body:NativeArticleBody){
 }
 
 /** Keep only a hash and a reopening function until the recovery copy seals the body. */
-export function nativeArticleSource(body:NativeArticleBody,read:()=>Promise<NativeArticleBody|undefined>):NativeArticleSource{
+export function nativeArticleSource(body:NativeArticleBody,read:()=>Promise<NativeArticleBody|undefined>):NativeBodySource{
  const raw=bodyBytes(body),size=raw.length,sha256=sha256Hex(raw);
  return {size,sha256,async open(){
   const current=await read();if(!current)throw Error('body_revision_changed');

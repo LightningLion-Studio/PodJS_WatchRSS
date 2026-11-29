@@ -1,3 +1,4 @@
+import type {NativeBodySource} from '../sync-v2/recovery';
 import {compareLifecycleTokens} from '@podjs/framework/lifecycle-token';
 import type {FileCheckpoint} from '@podjs/framework/work-window';
 import type {PublicationDeadline} from '../cloud/publication-deadline';
@@ -145,9 +146,10 @@ export class SqlLibraryBodyRepository {
  }
 
  private readonly cloudBookProofs=new Map<string,{token:string;sha256:string;size:number}>();
- async cloudBookWitness(id:string,expected:Pick<BookState,'bookId'|'fingerprint'|'chapterCount'|'instanceId'|'lifecycle'>){
+ private async verifiedBookFile(id:string,expected:Pick<BookState,'bookId'|'fingerprint'|'chapterCount'|'instanceId'|'lifecycle'|'sourceUrl'>,recovery=false){
   const binding=()=>this.run(async()=>{
-   const file=await this.books?.package(id);if(!file)return;
+   if(recovery&&!this.books)throw Error('book_storage_unavailable');
+   const file=recovery?await this.books!.recoveryPackage(id,expected.sourceUrl):await this.books?.package(id);if(!file)return;
    const state=await this.books!.transferState(id);
    if(!state||state.deleted||state.bookId!==expected.bookId||state.fingerprint!==expected.fingerprint||state.chapterCount!==expected.chapterCount||state.instanceId!==expected.instanceId||compareLifecycleTokens(state.lifecycle,expected.lifecycle)!==0)throw Error('body_revision_changed');
    return file;
@@ -164,7 +166,24 @@ export class SqlLibraryBodyRepository {
    if(this.cloudBookProofs.size>=32)this.cloudBookProofs.delete(this.cloudBookProofs.keys().next().value!);
    this.cloudBookProofs.set(file.path,{token,sha256:actual.sha256,size:actual.size});
   }
-  return {sha256:actual.sha256,size:actual.size};
+  return file;
+ }
+ async cloudBookWitness(id:string,expected:Pick<BookState,'bookId'|'fingerprint'|'chapterCount'|'instanceId'|'lifecycle'>){
+  const file=await this.verifiedBookFile(id,expected);
+  return file&&{sha256:file.sha256,size:file.size};
+ }
+ async cloudBookRecovery(book:BookState):Promise<NativeBodySource|undefined>{
+  const current=()=>this.verifiedBookFile(book.bookId,book,true),file=await current();
+  if(!file)return;
+  return {size:file.size,sha256:file.sha256,open:async()=>{
+   const verified=await current();
+   if(verified?.path!==file.path||verified.sha256!==file.sha256||verified.size!==file.size)throw Error('body_revision_changed');
+   return {size:file.size,sha256:file.sha256,read:async(offset,length)=>{
+    const part=await this.ports.bookFiles!.read(file.path,offset,length);
+    if(part.size!==file.size||part.bytes.length!==length)throw Error('cloud_book_package_changed');
+    return part.bytes;
+   }};
+  }};
  }
  cloudBookPreview(id:string){return this.run(async()=>{
   await this.migrate();const file=await this.books?.package(id);if(!file)return;

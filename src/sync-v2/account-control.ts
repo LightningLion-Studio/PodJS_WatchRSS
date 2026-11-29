@@ -19,7 +19,7 @@ import {PAGE_BYTES,type WatchProjectionStore,type SourceRecord} from './store';
 import {recordFact,type RecordFact,type RecordFeed,type StatementFeed} from './record-feed';
 import type {WatchCloudIndex} from './cloud-index';
 import {PublicationLookupUnavailable,type WatchIndexPublisher,type BodyResolver} from './publisher';
-import type {WatchRecovery,ChoiceRecoveryValue,NativeArticleSource,RecoveryValue} from './recovery';
+import type {WatchRecovery,ChoiceRecoveryValue,NativeBodySource,RecoveryValue} from './recovery';
 import type {RecoveryRowWitness} from './business-closure';
 import type {SyncV2Http} from './http';
 import {parseNetwork} from './http';
@@ -29,7 +29,7 @@ import {carrierBodyRevision} from './body-channel-codec';
 const clone=<T>(v:T):T=>JSON.parse(canonical(v));
 type RecordRow={entityKey:string;rowSequence:string;candidate:any;manifest?:any;row?:any;verifiedCloud?:any;metadataOnly?:true;archivedBody?:true};
 type CachedChoiceRows={rowBasis:string;local:RecordRow[];cloud:RecordRow[]};
-type ChoiceVerification={requestId:string;rows:CachedChoiceRows;page:number;localAt:number;cloudAt:number;local:Record<string,RecoveryValue>;cloud:Record<string,RecoveryValue>;nativeArticles:Map<string,NativeArticleSource>};
+type ChoiceVerification={requestId:string;rows:CachedChoiceRows;page:number;localAt:number;cloudAt:number;local:Record<string,RecoveryValue>;cloud:Record<string,RecoveryValue>;nativeBodies:Map<string,NativeBodySource>};
 const choiceRowBasis=(s:SyncState)=>canonical([s.businessRevision??null,s.cloud?.current??null,s.cloud?.unopenableNotes??null]);
 const CHOICE_PAGE_ROWS=32;
 export class CloudChoiceYielded extends Error {constructor(){super('projection_preparing');}}
@@ -86,7 +86,7 @@ export class WatchAccountControl {
  async recoveryCopies(){await this.o.recovery.purgeRecovery(this.o.trustedNow());return (await this.o.store.readState()).recoveryCopies?.map(c=>({copyId:c.copyId,createdAtMillis:c.header.createdAtMillis,expiresAtMillis:c.header.expiresAtMillis}))??[];}
  async restoreRecovery(copyId:string){
   await this.gate('choice');await this.o.recovery.purgeRecovery(this.o.trustedNow());
-  return this.o.recovery.restoreAsEdits(copyId,async(delta,archive,articles)=>{
+  return this.o.recovery.restoreAsEdits(copyId,async(delta,archive,native)=>{
    const before=await this.o.store.readState(),rows=new Map((await this.local()).map(r=>[r.entityKey,r]));
    for(const change of delta.changes){
     if(change.kind==='remove'){rows.delete(change.id);continue;}
@@ -95,14 +95,17 @@ export class WatchAccountControl {
     rows.set(change.id,{entityKey:change.id,rowSequence:nextD64(before.localChangeRevision),candidate:candidates(identity.kind,identity.logicalId,change.id,value,undefined,this.o.store.segmentOptions())});
    }
    const effects=archive?await this.prepareArchivedChoice(delta.changes.map(c=>c.id),rows,archive):[];
-   const restoredArticles:Statement[]=[];
-   for(const [id,original] of articles??[]){
-    const article=rows.get(id)?.candidate;
-    if(article?.meta.kind!=='article'||!this.o.prepareArchivedArticle)throw Error('closure_incomplete');
-    restoredArticles.push(...await this.o.prepareArchivedArticle(fromWire('article',article.meta.payload,article.state.payload),original));
+   const nativeEffects:Statement[]=[];
+   for(const [id,original] of native??[]){
+    const candidate=rows.get(id)?.candidate;
+    if(candidate?.meta.kind==='book'&&Object.hasOwn(delta.bookBodies??{},id)&&this.o.prepareArchivedBook){
+     nativeEffects.push(...await this.o.prepareArchivedBook(fromWire('book',candidate.meta.payload,candidate.state.payload) as BookState,original));
+    }else if(candidate?.meta.kind==='article'&&Object.hasOwn(delta.articleBodies??{},id)&&this.o.prepareArchivedArticle){
+     nativeEffects.push(...await this.o.prepareArchivedArticle(fromWire('article',candidate.meta.payload,candidate.state.payload),original));
+    }else throw Error('closure_incomplete');
    }
    const records=this.records([...rows.values()]);
-   return this.prepareRecordPlan({...before,localChangeRevision:nextD64(before.localChangeRevision)},records,{effects,basis:before,after:restoredArticles});
+   return this.prepareRecordPlan({...before,localChangeRevision:nextD64(before.localChangeRevision)},records,{effects,basis:before,after:nativeEffects});
   });
  }
  private async prepareArchivedChoice(keys:readonly string[],rows:Map<string,RecordRow>,archive:LegacyBodyArchive){
@@ -435,7 +438,7 @@ export class WatchAccountControl {
   let localRows=rows?.local??await this.local();
   const cloudRows=rows?.cloud??await this.cloud(s);
   if(legacy)localRows=await this.legacyOverlay(localRows,legacy.entry,cloudRows);
-  const verification:ChoiceVerification=this.verifiedChoice??{requestId:intent.requestId,rows:{rowBasis,local:localRows,cloud:cloudRows},page:0,localAt:0,cloudAt:0,local:{},cloud:{},nativeArticles:new Map()};
+  const verification:ChoiceVerification=this.verifiedChoice??{requestId:intent.requestId,rows:{rowBasis,local:localRows,cloud:cloudRows},page:0,localAt:0,cloudAt:0,local:{},cloud:{},nativeBodies:new Map()};
   if(!intent.legacyKey){
    const current=await this.o.store.readStableState();checkCapture(current,capture);
    if(choiceRowBasis(current)!==rowBasis)throw Error('choice_stale');
@@ -450,7 +453,7 @@ export class WatchAccountControl {
    // the dirty basis. They still differ from the selected cloud snapshot.
    next.cloud.publicationHeld=retained.recheck;
   }
-  const {local,cloud,nativeArticles}=verification,selected=capturedKeys?new Set(capturedKeys):null;
+  const {local,cloud,nativeBodies}=verification,selected=capturedKeys?new Set(capturedKeys):null;
   const cloudByKey=new Map(cloudRows.map(row=>[row.entityKey,row]));
   const total=localRows.length+cloudRows.length;
   const report=()=>{
@@ -469,8 +472,8 @@ export class WatchAccountControl {
     if(this.o.choiceShouldYield?.())throw new CloudChoiceYielded();
     const r=localRows[verification.localAt]!;
     if(selected&&!selected.has(r.entityKey))continue;
-    const {nativeArticle,...value}=await this.recoveryRow(r,cloudByKey.get(r.entityKey),legacy?legacy.entry.bodyRefsByEntity?.[r.entityKey]??[]:undefined,s);
-    local[r.entityKey]=value;if(nativeArticle)nativeArticles.set(r.entityKey,nativeArticle);
+    const {nativeBody,...value}=await this.recoveryRow(r,cloudByKey.get(r.entityKey),legacy?legacy.entry.bodyRefsByEntity?.[r.entityKey]??[]:undefined,s);
+    local[r.entityKey]=value;if(nativeBody)nativeBodies.set(r.entityKey,nativeBody);
    }
    for(;verification.cloudAt<cloudEnd;verification.cloudAt++){
     const r=cloudRows[verification.cloudAt]!;
@@ -489,7 +492,7 @@ export class WatchAccountControl {
    if(this.o.choiceShouldYield?.())throw new CloudChoiceYielded();
    const incomingBody=legacy?.entry.transferBody as LegacyBodyRef|undefined;
    const requiredRecovery=retained?.localOnly.length?{keys:retained.localOnly,copyId:digest(['retain-unsent-notes',capture.accountOid,intent.requestId]).slice(0,32)}:undefined;
-   checkCapture(await this.o.store.readStableState(),capture);await this.o.recovery.applyCloud({capture,local,cloud,requiredRecovery,...(capturedKeys?{capturedKeys}:{}),...(incomingBody?{incomingBody}:{}),...(legacy?.entry.localTransfer&&!incomingBody?{incomingMetadata:true}:{}),explicitCloudChoice:true,next,statements,nativeArticles,releaseProjection});
+   checkCapture(await this.o.store.readStableState(),capture);await this.o.recovery.applyCloud({capture,local,cloud,requiredRecovery,...(capturedKeys?{capturedKeys}:{}),...(incomingBody?{incomingBody}:{}),...(legacy?.entry.localTransfer&&!incomingBody?{incomingMetadata:true}:{}),explicitCloudChoice:true,next,statements,nativeBodies,releaseProjection});
   }finally{await releaseProjection();}
   this.verifiedChoice=undefined;
   if(!intent.legacyKey)await this.flushApplied();await this.o.store.dropInactiveCloudRows(s.cloud.current.treeRoot);return {applied:!intent.legacyKey,commit:null,...(intent.legacyKey?{discarded:true}: {})};

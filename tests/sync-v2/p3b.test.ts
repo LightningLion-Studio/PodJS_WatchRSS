@@ -19,7 +19,7 @@ test('N07 a replaced native article remains recoverable without a transport reci
   f.recovery.ports.source=async(refs,changes,archived)=>{
    expect(refs).toEqual([]);expect(changes.map(change=>change.id)).toEqual([id]);expect(archived).toEqual(new Set([id]));return [];
   };
-  const copy=(await f.choice({[id]:local},{[id]:{...local,value:{...local.value,title:'Cloud'}}},{nativeArticles:new Map([[id,source]])}))!;
+  const copy=(await f.choice({[id]:local},{[id]:{...local,value:{...local.value,title:'Cloud'}}},{nativeBodies:new Map([[id,source]])}))!;
   expect((await f.projection.readState()).activeGeneration).toBe('cloud');
   const blocks=await f.db.query("SELECT body,live FROM syncv2_legacy_body WHERE scope=?",[binding+'#native-recovery']);
   expect(blocks.length).toBeGreaterThan(1);
@@ -34,12 +34,36 @@ test('N07 a replaced native article remains recoverable without a transport reci
  }finally{f.close();}
 });
 
+test('N07 preserves and restores native book bytes with the discarded book state',async()=>{
+ const f=await fixture();
+ try{
+  const value=vector('book-merge').cases[0].expected;
+  const local={kind:'book' as const,value,bodyRefs:[]};
+  const data=new Uint8Array(70002).fill(87),sha256=sha(data);
+  const source={size:data.length,sha256,open:async()=>({size:data.length,sha256,read:async(at:number,length:number)=>data.slice(at,at+length)})};
+  f.recovery.ports.source=async(refs,changes,archived)=>{
+   expect(refs).toEqual([]);expect(changes.map(change=>change.id)).toEqual([id]);expect(archived).toEqual(new Set([id]));return [];
+  };
+  const copy=(await f.choice({[id]:local},{},{nativeBodies:new Map([[id,source]])}))!;
+  expect((await f.recovery.read(copy)).bookBodies?.[id]).toMatchObject({size:data.length,sha256});
+  await f.recovery.restoreAsEdits(copy.copyId,async(delta,archive,books)=>{
+   expect(archive).toBeUndefined();
+   const restored=new Uint8Array(data.length);
+   await books!.get(id)!.read(async(part,at)=>{restored.set(part,at);});
+   expect(restored).toEqual(data);
+   return [];
+  });
+  expect((await f.recovery.purgeRecovery(now+SEVEN_DAYS)).purged).toBe(1);
+  expect(await f.db.query('SELECT owner FROM syncv2_legacy_body WHERE scope=?',[binding+'#native-recovery'])).toEqual([]);
+ }finally{f.close();}
+});
+
 test('N07 a native article change before archive staging leaves the cloud choice pending',async()=>{
  const f=await fixture();
  try{
   const source=nativeArticleSource({contentHtml:null,contentText:'old'},async()=>({contentHtml:null,contentText:'new'}));
   const local={kind:'article',value:{articleId:'rss',url:'https://synthetic.invalid/rss',title:'Local'},bodyRefs:[]};
-  await expect(f.choice({[id]:local},{},{nativeArticles:new Map([[id,source]])})).rejects.toThrow('body_revision_changed');
+  await expect(f.choice({[id]:local},{},{nativeBodies:new Map([[id,source]])})).rejects.toThrow('body_revision_changed');
   const state=await f.projection.readState();
   expect(state.hasUnsentEdits).toBe(true);expect(state.pendingChoice).not.toBeNull();expect(state.recoveryCopies??[]).toEqual([]);
   expect(await f.db.query('SELECT owner FROM syncv2_legacy_body WHERE scope=?',[binding+'#native-recovery'])).toEqual([]);
