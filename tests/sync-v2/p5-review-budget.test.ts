@@ -73,3 +73,39 @@ test('interrupted native write spool keeps authenticated pages when reopened',as
   expect(read).toEqual(ops);
  }finally{f.close();}
 });
+
+test('a warm cloud write window resumes its native statement producer at the saved position',async()=>{
+ const f=await p5Fixture();
+ try{
+  const {followPages}=await import('../../src/sync-v2/follow-pages');
+  const {canonical,digest}=await import('../../src/sync-v2/protocol');
+  const operations=Array.from({length:180},(_,i)=>({sql:'SELECT ?',params:[i]}));
+  const records={keys:[],facts:[],inputHash:digest('warm records'),read:async()=>[]};
+  let starts=0,visited=0,pausing=true,saved=false;
+  const build=async()=>{
+   starts++;
+   return {records,business:{async *run(){for(const op of operations){visited++;yield [op];}}}};
+  };
+  const transaction=f.db.transaction.bind(f.db);
+  f.db.transaction=async statements=>{
+   await transaction(statements);
+   if(pausing&&statements.some(s=>s.sql.startsWith('INSERT INTO syncv2_follow_pages')&&s.params?.[2]==='ops'))saved=true;
+  };
+  const continuation={};
+  const run=()=>followPages(f.db,cipherForFollow,canonical(followScope),'warm-write',digest('stable state'),build,()=>pausing&&saved,continuation);
+  await expect(run()).rejects.toThrow('projection_preparing');
+  expect(starts).toBe(1);
+  const firstVisited=visited;
+  expect(firstVisited).toBeGreaterThan(0);
+  expect(firstVisited).toBeLessThan(operations.length);
+  pausing=false;
+  const spool=await run();
+  expect(starts).toBe(1);
+  expect(visited).toBe(operations.length);
+  const actual=[];
+  for(let offset=0;offset<spool.operations;){
+   const page=await spool.statements(offset);actual.push(...page);offset+=page.length;
+  }
+  expect(actual).toEqual(operations);
+ }finally{f.close();}
+});

@@ -18,7 +18,7 @@ import {carrierBodyRevision} from './body-channel-codec';
 import {DiskIndexObjects,INDEX_OBJECT_SCHEMA} from './index-object-cache';
 import {ProjectionGate} from './gate';
 import {UNOPENABLE_NOTES_SCHEMA,unopenableNotesStatements} from './note-rows';
-import {followPages,FOLLOW_PAGES_SCHEMA,type FollowPages} from './follow-pages';
+import {followPages,FOLLOW_PAGES_SCHEMA,type FollowPages,type FollowSpool} from './follow-pages';
 import {arrayRecordFeed,arrayStatementFeed,feedPages,type RecordFeed,type StatementFeed} from './record-feed';
 import {installBusinessRevision,businessRevision,sameBusinessRevision,stopExistingProjection,revisionDelta,addRevision,type BusinessRevision} from './business-revision';
 import {publicationCurrent,queuedReadOnly,initialState,observeAccount,legacyInputRoute,captureChoice,checkCapture,choiceCurrent,type Account,type Capture,type SyncState} from './state';
@@ -133,8 +133,9 @@ export class WatchProjectionStore {
  /** Candidate options every builder (scan, follow, choice, recovery) must share. */
  segmentOptions(){return {noteSegments:this.options.noteSegments===true};}
  constructor(private readonly db:ProjectionSql,private readonly cipher:LocalCipher,readonly gate:ProjectionGate,private readonly scope:Scope,private readonly libraryId:string,private readonly key:Uint8Array,private readonly checkIdentity:()=>Promise<void>=async()=>{},readonly options:{noteSegments?:boolean;localIntake?:boolean}={}){
-  validateScope(scope);this.scope=Object.freeze({...scope});this.key=new Uint8Array(key);this.scopeKey=canonical(scope);this.stateJournal=new SqlStateJournal(this.db,this.cipher,this.scopeKey,(purpose,id)=>this.aad(purpose,id),canonical);this.cloudCache=new SqlAuthenticatedCache(this.db,this.cipher,this.scopeKey,this.key,canonical,this.cipher.blocks?{chunks:this.chunks('cloud-row'),inlineBytes:INLINE_VALUE_BYTES}:undefined);this.legacyBodies=new WatchLegacyBody(db,cipher,this.scopeKey);hexId(libraryId,32);if(key.length!==32)throw Error('authentication_required');this.gate.onClose(async()=>{this.verifiedCandidates.clear();this.key.fill(0);if(!this.options.localIntake)await stopExistingProjection(this.db);});
+  validateScope(scope);this.scope=Object.freeze({...scope});this.key=new Uint8Array(key);this.scopeKey=canonical(scope);this.stateJournal=new SqlStateJournal(this.db,this.cipher,this.scopeKey,(purpose,id)=>this.aad(purpose,id),canonical);this.cloudCache=new SqlAuthenticatedCache(this.db,this.cipher,this.scopeKey,this.key,canonical,this.cipher.blocks?{chunks:this.chunks('cloud-row'),inlineBytes:INLINE_VALUE_BYTES}:undefined);this.legacyBodies=new WatchLegacyBody(db,cipher,this.scopeKey);hexId(libraryId,32);if(key.length!==32)throw Error('authentication_required');this.gate.onClose(async()=>{this.verifiedCandidates.clear();this.followSpool.build=undefined;this.key.fill(0);if(!this.options.localIntake)await stopExistingProjection(this.db);});
  }
+ private readonly followSpool:FollowSpool={};
  entityKeyFor(kind:Kind,logicalId:string){this.gate.require();return entityKey(this.key,this.scope.repoId,kind,logicalId);}
  equivalentLegacy(){this.gate.require();return this.legacyAdapter??=new WatchEquivalentLegacy(this,this.db,this.cipher,this.scopeKey,(kind,key)=>this.aad(kind,key));}
  private chunks(kind:'candidate'|'cloud-row'|'edit-base'|'legacy'){return chunkedValues(this.db,this.cipher,this.scopeKey+'#'+kind);}
@@ -319,7 +320,7 @@ export class WatchProjectionStore {
   * while they are built, so preparation needs no extra pass). */
  inputHasher(){const h=new ContentSha256();return {add:(r:SourceRecord)=>updateSha256Parts(h,[jsonBytes(candidates(r.kind,r.logicalId,entityKey(this.key,this.scope.repoId,r.kind,r.logicalId),r.value,r.addedAtMillis,this.segmentOptions()))]),finish:()=>h.finish()};}
  async preparePagedProjection(before:SyncState,build:()=>Promise<{records:RecordFeed;business:StatementFeed}>,read:(keys:readonly string[])=>Promise<SourceRecord[]>,budget:{maxSteps?:number;maxMillis?:number;shouldYield?:()=>boolean}={},inputBinding='follow'){
-  const stateHash=digest(before),pages=await followPages(this.db,this.cipher,this.scopeKey,this.aad('follow-pages-v2',digest([stateHash,this.segmentOptions(),inputBinding])),stateHash,build,budget.shouldYield);
+  const stateHash=digest(before),pages=await followPages(this.db,this.cipher,this.scopeKey,this.aad('follow-pages-v2',digest([stateHash,this.segmentOptions(),inputBinding])),stateHash,build,budget.shouldYield,budget.shouldYield?this.followSpool:undefined);
   const records:RecordFeed={keys:[],facts:[],inputHash:pages.inputHash,read:async(at,n)=>read(await pages.keys(at,n))};
   return this.prepareAccountProjection(before,records,[],budget,pages);
  }

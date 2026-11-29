@@ -12,10 +12,16 @@ export const FOLLOW_PAGES_SCHEMA=[
  'CREATE TRIGGER IF NOT EXISTS wrss_follow_cleanup AFTER UPDATE OF state_version ON syncv2_state WHEN OLD.state_version!=NEW.state_version BEGIN DELETE FROM syncv2_follow_pages WHERE scope=OLD.scope; DELETE FROM syncv2_follow_slot WHERE scope=OLD.scope; END',
 ];
 type Summary={records:number;operations:number;guards:number;inputHash:string;businessHash:string};
+type SpoolBuild={
+ token:string;binding:string;records:RecordFeed;iterator:AsyncIterator<Statement[]>;
+ hash:ContentSha256;group:Statement[];at:number;done:boolean;
+ page:Statement[];size:number;operations:number;businessHash?:string;
+};
+export type FollowSpool={build?:SpoolBuild};
 // One encrypted spool per scope and plan binding. Each saved fragment can
 // survive a restart. The state CAS retires the spool with the finished plan.
 export async function followPages(db:ProjectionSql,cipher:LocalCipher,scope:string,aad:string,stateHash:string,
- build:()=>Promise<{records:RecordFeed;business:StatementFeed}>,shouldYield?:()=>boolean){
+ build:()=>Promise<{records:RecordFeed;business:StatementFeed}>,shouldYield?:()=>boolean,continuation?:FollowSpool){
  const binding=digest(aad);
  const slot=(await db.query('SELECT token,summary FROM syncv2_follow_slot WHERE scope=? AND binding=?',[scope,binding]))[0];
  let token=String(slot?.token??''),summary:Summary;
@@ -37,7 +43,10 @@ export async function followPages(db:ProjectionSql,cipher:LocalCipher,scope:stri
    }
   }
  };
- if(slot?.summary)summary=await cipher.open(address('summary',0,0),String(slot.summary));
+ if(slot?.summary){
+  if(continuation)continuation.build=undefined;
+  summary=await cipher.open(address('summary',0,0),String(slot.summary));
+ }
  else{
   if(!slot){
    token=String((await db.query('SELECT hex(randomblob(16)) AS token'))[0]!.token);
@@ -48,8 +57,12 @@ export async function followPages(db:ProjectionSql,cipher:LocalCipher,scope:stri
   const clear={sql:'DELETE FROM podjs_sql_cas_guard'};
   const saved=slot?await db.query('SELECT kind,MAX(start) AS start FROM syncv2_follow_pages WHERE scope=? AND token=? GROUP BY kind',[scope,token]):[];
   const savedThrough=new Map(saved.map(row=>[String(row.kind),Number(row.start)]));
+  let pause:Error|undefined;
   const check=(kind:string,offset:number)=>{
-   if(shouldYield?.())throw Object.assign(Error('projection_preparing'),{preparation:{phase:'spool-'+kind,offset}});
+   if(shouldYield?.()){
+    pause=Object.assign(Error('projection_preparing'),{preparation:{phase:'spool-'+kind,offset}});
+    throw pause;
+   }
   };
   const write=async(kind:string,start:number,rows:readonly unknown[])=>{
    check(kind,start);
@@ -72,22 +85,47 @@ export async function followPages(db:ProjectionSql,cipher:LocalCipher,scope:stri
     if(statements.length===4||at===raw.length)await db.transaction([guard,clear,...statements.splice(0)]);
    }
   };
-  const {records,business}=await build(),hash=new ContentSha256();
-  let operations=0,size=0,page:Statement[]=[];
-  const flush=async()=>{if(page.length){await write('ops',operations,page);operations+=page.length;page=[];size=0;}};
-  for await(const group of business.run())for(const op of group){
-   const serialized=JSON.stringify(op);updateSha256Parts(hash,[jsonBytes(serialized)]);
-   if(page.length>=64||size+serialized.length>16384)await flush();
-   size+=serialized.length;page.push(op);
+  let work=continuation?.build;
+  if(work?.token!==token||work.binding!==binding){
+   if(continuation)continuation.build=undefined;
+   const {records,business}=await build();
+   work={token,binding,records,iterator:business.run()[Symbol.asyncIterator](),hash:new ContentSha256(),group:[],at:0,done:false,page:[],size:0,operations:0};
+   if(continuation)continuation.build=work;
   }
-  await flush();const inputHash=records.inputHash,businessHash=hash.finish();
-  if(!inputHash)throw Error('sql_program_incomplete');
-  const id=digest(['account-apply-v4',stateHash,inputHash,businessHash]);
-  const guards=sqlExactSetGuards('syncv2_apply_keys',{scope,plan_id:id},'entity_key',records.keys);
-  for(let i=0;i<guards.length;i+=64)await write('guards',i,guards.slice(i,i+64));
-  for(let i=0;i<records.keys.length;i+=32)await write('keys',i,records.keys.slice(i,i+32));
-  summary={records:records.keys.length,operations,guards:guards.length,inputHash,businessHash};
-  await db.transaction([guard,clear,{sql:'UPDATE syncv2_follow_slot SET summary=? WHERE scope=? AND token=?',params:[await cipher.seal(address('summary',0,0),summary),scope,token]}]);
+  const active=work;
+  const flush=async()=>{
+   if(!active.page.length)return;
+   await write('ops',active.operations,active.page);
+   active.operations+=active.page.length;active.page=[];active.size=0;
+  };
+  try{
+   while(!active.done){
+    if(active.at===active.group.length){
+     check('ops',active.operations);
+     const step=await active.iterator.next();
+     if(step.done){active.done=true;break;}
+     active.group=step.value;active.at=0;
+     continue;
+    }
+    const op=active.group[active.at]!,serialized=JSON.stringify(op);
+    if(active.page.length>=64||active.size+serialized.length>16384)await flush();
+    updateSha256Parts(active.hash,[jsonBytes(serialized)]);
+    active.size+=serialized.length;active.page.push(op);active.at++;
+   }
+   await flush();
+   const {records,operations}=active,inputHash=records.inputHash,businessHash=active.businessHash??=active.hash.finish();
+   if(!inputHash)throw Error('sql_program_incomplete');
+   const id=digest(['account-apply-v4',stateHash,inputHash,businessHash]);
+   const guards=sqlExactSetGuards('syncv2_apply_keys',{scope,plan_id:id},'entity_key',records.keys);
+   for(let i=0;i<guards.length;i+=64)await write('guards',i,guards.slice(i,i+64));
+   for(let i=0;i<records.keys.length;i+=32)await write('keys',i,records.keys.slice(i,i+32));
+   summary={records:records.keys.length,operations,guards:guards.length,inputHash,businessHash};
+   await db.transaction([guard,clear,{sql:'UPDATE syncv2_follow_slot SET summary=? WHERE scope=? AND token=?',params:[await cipher.seal(address('summary',0,0),summary),scope,token]}]);
+   if(continuation)continuation.build=undefined;
+  }catch(error){
+   if(continuation&&error!==pause)continuation.build=undefined;
+   throw error;
+  }
  }
  const read=async<T>(kind:string,offset:number,limit:number,total:number):Promise<T[]>=>{
   if(offset===total)return [];
