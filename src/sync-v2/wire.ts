@@ -15,7 +15,7 @@ export function commitBody(b:any){
  exact(b.operation,['kind','rollbackTarget','resolvesGeneration']);const op=b.operation;
  if(op.kind==='normal'){if(op.rollbackTarget!==null||op.resolvesGeneration!==null)throw Error('invalid_schema');}
  else if(op.kind==='rollback'){oid(op.rollbackTarget,'commit');if(op.resolvesGeneration!==null||b.rollbackGeneration==='0')throw Error('invalid_schema');}
- else if(['resolve-local','resolve-merge'].includes(op.kind)){if(op.rollbackTarget!==null||checkD64(op.resolvesGeneration)==='0'||op.resolvesGeneration!==b.rollbackGeneration)throw Error('invalid_schema');}
+ else if(['resolve-local','resolve-merge'].includes(op.kind)){if(op.rollbackTarget!==null||checkD64(op.resolvesGeneration)!==b.rollbackGeneration)throw Error('invalid_schema');}
  else throw Error('invalid_schema');
 }
 export function indexRow(r:any){
