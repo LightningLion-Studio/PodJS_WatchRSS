@@ -98,14 +98,15 @@ export function CloudSyncScreen(props: {
     v2Revision();
     resultSequence();
     const request = ++v2Sequence;
-    if (!props.syncV2 || !props.active() || !bound()) return;
-    // The service already exposes the choice button. Leave the full preview
-    // read until the user opens it.
-    if (props.syncV2.choiceSummary && status()?.cloud?.v2Attention === 'choice_pending') {
-      setV2(undefined);
-      return;
-    }
-    void props.syncV2.snapshot().then(value => { if (request === v2Sequence) setV2(value); }, () => { if (request === v2Sequence) setV2(undefined); });
+    const port = props.syncV2;
+    if (!port || !props.active() || !bound()) return;
+    const read = async () => {
+      // Read the pending flag before loading the full notices. The service
+      // exposes the choice button after sync, including on a cold start.
+      if (port.choiceSummary && (await port.choiceSummary()).pending) return undefined;
+      if (request === v2Sequence) return port.snapshot();
+    };
+    void read().then(value => { if (request === v2Sequence) setV2(value); }, () => { if (request === v2Sequence) setV2(undefined); });
   });
   const [handoff, setHandoff] = createSignal(props.handoff?.state.phase ?? 'idle');
   if (props.handoff) onCleanup(props.handoff.subscribe(() => setHandoff(props.handoff!.state.phase)));
