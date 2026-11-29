@@ -493,6 +493,28 @@ test('a new service result refreshes the loaded account while secure storage is 
  expect(loads).toBe(1);
 });
 
+test('the choice screen retains the preview when its own open operation notifies subscribers',async()=>{
+ const {SyncV2Screen}=await import('../src/ui/SyncV2Screen');
+ let notify=()=>{},opens=0,closes=0;
+ const v2=historyPort({
+  choiceSummary:async()=>({enabled:true,pending:true,keepDiscardedLocalChanges7Days:true,ownDeviceId:null}),
+  subscribe:fn=>{notify=fn;return ()=>{notify=()=>{};};},
+  openChoice:async()=>{
+   if(++opens===1)notify();
+   return {local:[],cloud:[],more:{local:0,cloud:0},canMerge:false,reason:'missing_base'};
+  },
+  closeChoice:async()=>{closes++;},
+ });
+ const child=createRoot(stop=>{
+  stops.push(stop);
+  return SyncV2Screen({width:233,height:233,active:()=>true,target:()=> 'choice',port:v2,onDone(){},onError(){},ref(){}});
+ });
+ await settle();
+ expect(opens).toBe(1);
+ expect(closes).toBe(0);
+ expect(nodes(child).some(n=>n.props.accessibilityLabel==='保留云端')).toBe(true);
+});
+
 test('review Sync v2 history round trip and ordinary same-account credential rotation',async()=>{
  const {SyncV2Screen}=await import('../src/ui/SyncV2Screen');
  const {WatchAccountStore}=await import('../src/account/store');

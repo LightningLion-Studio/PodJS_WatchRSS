@@ -38,7 +38,10 @@ export function SyncV2Screen(props: {
   const checking = createMemo(() => busy() && checked() !== undefined);
   const [message, setMessage] = createSignal('');
   const [revision, setRevision] = createSignal(0);
-  onCleanup(props.port.subscribe(() => setRevision(v => v + 1)));
+  let openingChoice = false;
+  onCleanup(props.port.subscribe(() => {
+    if (!openingChoice) setRevision(v => v + 1);
+  }));
 
   const [armed, setArmed] = createSignal<string>();
   let disarm: HostOperation<void> | undefined;
@@ -67,7 +70,17 @@ export function SyncV2Screen(props: {
       if (request !== sequence) return;
       if (summary) setChoiceSummary(summary);
       else setState(value);
-      if (target === 'choice' && (summary?.pending ?? !!value?.choice) && !untrack(preview)) { const opened = await props.port.openChoice(); if (request === sequence) setPreview(opened); else void props.port.closeChoice(opened).catch(() => {}); }
+      if (target === 'choice' && (summary?.pending ?? !!value?.choice) && !openingChoice && !untrack(preview)) {
+        // Opening notifies subscribers before the proof reaches this screen.
+        openingChoice = true;
+        try {
+          const opened = await props.port.openChoice();
+          if (!disposed && props.active() && props.target() === target) setPreview(opened);
+          else void props.port.closeChoice(opened).catch(() => {});
+        } catch (reason) {
+          if (!disposed && props.active() && props.target() === target) setMessage(syncV2ErrorText(codeOf(reason)));
+        } finally { openingChoice = false; }
+      }
       if (target === 'history' && !untrack(history)) { const page = await props.port.history(null); if (request === sequence) setHistory(page); }
     };
     void read().catch(reason => { if (request === sequence) setMessage(syncV2ErrorText(codeOf(reason))); });
