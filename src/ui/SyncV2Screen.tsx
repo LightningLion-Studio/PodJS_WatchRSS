@@ -33,6 +33,8 @@ export function SyncV2Screen(props: {
   const [preview, setPreview] = createSignal<ChoicePreview>();
   const [history, setHistory] = createSignal<{items: SyncV2HistoryItem[]; pageToken: string | null}>();
   const [busy, setBusy] = createSignal(false);
+  const [checked, setChecked] = createSignal<{done:number;total:number}>();
+  const checking = createMemo(() => busy() && checked() !== undefined);
   const [message, setMessage] = createSignal('');
   const [revision, setRevision] = createSignal(0);
   onCleanup(props.port.subscribe(() => setRevision(v => v + 1)));
@@ -68,7 +70,7 @@ export function SyncV2Screen(props: {
 
   const run = (work: () => Promise<unknown>, done = false) => {
     if (busy() || !props.active()) return;
-    setBusy(true); setMessage('');
+    setBusy(true); setMessage(''); setChecked(undefined);
     void work().then(() => { if (!disposed) { setBusy(false); if (done) props.onDone(); else setRevision(v => v + 1); } },
       reason => { if (!disposed) { setBusy(false); setPreview(undefined); setMessage(syncV2ErrorText(codeOf(reason))); setRevision(v => v + 1); } });
   };
@@ -101,7 +103,11 @@ export function SyncV2Screen(props: {
     if (!p) { rows.push(centred('正在读取两边的修改', 1, 17, PHONE_PAGE.secondary)); return; }
     for (const option of choiceOptions(p, s.keepDiscardedLocalChanges7Days)) {
       const key = 'choose-' + option.key, isArmed = armed() === key;
-      const choose = () => run(() => option.key === 'cloud' ? props.port.chooseCloud(p) : option.key === 'local' ? props.port.chooseLocal(p) : props.port.chooseMerge(p), true);
+      const choose = () => run(() => option.key === 'cloud'
+        ? props.port.chooseCloud(p, undefined, value => {
+          if (!disposed) setChecked(previous => previous && previous.done > value.done ? previous : value);
+        })
+        : option.key === 'local' ? props.port.chooseLocal(p) : props.port.chooseMerge(p), true);
       rows.push(gap(12), pill(isArmed && option.confirm ? option.confirm : option.label, option.key === 'merge' ? option.enabled : false,
         option.confirm ? () => arm(key, choose) : choose, option.enabled, isArmed),
         gap(4), centred(option.consequence, 0, 14, option.enabled ? PHONE_PAGE.secondary : '#777777'));
@@ -118,6 +124,13 @@ export function SyncV2Screen(props: {
       {height: 26, bounds: centredBounds(inner(), titleWidth, 0, 26), render: () => <Text class="absolute inset-0 text-center" style={{fontSlot: 23, lineHeight: 26, textColor: PHONE_PAGE.foreground}}>{title}</Text>},
       gap(10),
     ];
+    if (target === 'choice' && checking()) {
+      const width = Math.min(inner(), DETAIL_WIDTH);
+      rows.push({height: 17, bounds: centredBounds(inner(), width, 0, 17), render: () =>
+        <Text class="absolute text-center" style={{insetL: (inner() - width) / 2, width, fontSlot: 1, lineHeight: 17, textColor: PHONE_PAGE.secondary}}>
+          {`已核对 ${checked()?.done ?? 0} / ${checked()?.total ?? 0} 项`}
+        </Text>}, gap(8));
+    }
     if (!s) rows.push(centred('正在读取', 1, 17, PHONE_PAGE.secondary));
     else if (!s.enabled) rows.push(centred('当前版本还不能使用此功能。', 1, 17, PHONE_PAGE.secondary));
     else if (target === 'choice') choiceRows(rows);

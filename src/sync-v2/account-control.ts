@@ -27,6 +27,7 @@ import type {BookState} from '../books/protocol';
 import {carrierBodyRevision} from './body-channel-codec';
 const clone=<T>(v:T):T=>JSON.parse(canonical(v));
 type RecordRow={entityKey:string;rowSequence:string;candidate:any;manifest?:any;row?:any;metadataOnly?:true;archivedBody?:true};
+export type CloudChoiceProgress=(value:{done:number;total:number})=>void;
 export interface AccountBusinessPort {
  /** Pure preparation against the same business DB. Commit must occur only at
   * WatchProjectionStore's CAS, never inside this callback. */
@@ -243,10 +244,10 @@ export class WatchAccountControl {
  }
  private records(rows:RecordRow[]):SourceRecord[]{return rows.map(r=>({kind:r.candidate.meta.kind,logicalId:r.candidate.meta.logicalId,value:fromWire(r.candidate.meta.kind,r.candidate.meta.payload,r.candidate.state.payload),...(r.candidate.meta.addedAtSource==='original'?{addedAtMillis:r.candidate.addedAtMillis}:{})}));}
  private async request(path:string,body:any){let known;try{known=await this.o.http.requestResult(body.requestId);}catch(error){throw new PublicationLookupUnavailable(error);}if(known.status==='succeeded')return known.response;if(known.status!=='unknown'||known.response!==null)throw Error('invalid_schema');return this.o.http.json('POST',path,body);}
- async chooseCloud(proof:object,requestId:string,choiceId=requestId){
+ async chooseCloud(proof:object,requestId:string,choiceId=requestId,progress?:CloudChoiceProgress){
   await this.gate('choice');hexId(requestId,32);hexId(choiceId,32);const {p,s}=await this.checked(proof);if(s.pendingChoice!.inboxKeys.length&&!p.legacyKey)throw Error('legacy_choice_required');if(s.cloud?.pendingPublish||s.cloud?.pendingCloudChoice)throw Error('publication_pending');
   const next=clone(s);next.cloud={...next.cloud,pendingCloudChoice:{requestId,choiceId,...(p.legacyKey?{legacyKey:p.legacyKey,legacyHash:p.legacyHash}:{}),accountOid:p.capture.accountOid,accountRevision:p.capture.accountRevision,generation:p.capture.generation,localChangeRevision:p.capture.localChangeRevision,guardVersion:nextD64(s.stateVersion)}};
-  await this.o.store.controlUpdate(s,next);await this.closePreview(proof);return this.resumeCloudChoice();
+  await this.o.store.controlUpdate(s,next);await this.closePreview(proof);return this.resumeCloudChoice(progress);
  }
  /** The request ID and capture fence survive process loss before/after audit.
   * A journal authorizes only its original window; it never captures new edits. */
@@ -271,13 +272,13 @@ export class WatchAccountControl {
    try{await this.o.store.controlUpdate(before,next);return;}catch(error){if((error as Error).message!=='choice_stale'||attempt>=3)throw error;}
   }
  }
- async resumeCloudChoice(){
+ async resumeCloudChoice(progress?:CloudChoiceProgress){
   // Foreground sync and explicit actions can resume the same journal.
-  const attempt=this.cloudChoiceResume??=this.resumeCloudChoiceOnce();
+  const attempt=this.cloudChoiceResume??=this.resumeCloudChoiceOnce(progress);
   try{return await attempt;}
   finally{if(this.cloudChoiceResume===attempt)this.cloudChoiceResume=undefined;}
  }
- private async resumeCloudChoiceOnce(){
+ private async resumeCloudChoiceOnce(progress?:CloudChoiceProgress){
   await this.gate('choice');const s=await this.o.store.readState(),intent=s.cloud?.pendingCloudChoice;if(!intent){await this.flushApplied();return {applied:false,commit:null};}
   const capture=this.cloudChoiceCapture(intent);checkCapture(s,capture);
   const {window,fingerprint}=await this.observationWindow(),current=await this.o.store.readState();
@@ -290,13 +291,13 @@ export class WatchAccountControl {
   await this.acceptCloudChoice(intent.requestId,reply);
   for(let attempt=0;;attempt++){
    const before=await this.o.store.readState();
-   try{return await this.applyAcceptedCloudChoice();}catch(error){
+   try{return await this.applyAcceptedCloudChoice(progress);}catch(error){
     if((error as {code?:string})?.code==='ENOSPC'||/ENOSPC|SQLITE_FULL|database or disk is full/.test(String(error)))throw Object.assign(Error('storage_pressure'),{cause:error});
     const after=await this.o.store.readState();if((error as Error).message!=='choice_stale'||attempt>=3||canonical(before)===canonical(after)||!choiceCurrent(after,capture))throw error;
    }
   }
  }
- private async applyAcceptedCloudChoice(){
+ private async applyAcceptedCloudChoice(progress?:CloudChoiceProgress){
   await this.gate('choice');const s=await this.o.store.readStableState(),intent=s.cloud?.pendingCloudChoice;if(intent?.phase!=='accepted')throw Error('choice_stale');
   const capture=this.cloudChoiceCapture(intent);checkCapture(s,capture);
   // A restarted writer may have stopped in either quota phase. The journal
@@ -318,12 +319,25 @@ export class WatchAccountControl {
   const releaseProjection=async()=>{await release?.();release=undefined;};
   try{
    const local:Record<string,RecoveryValue>={},cloud:Record<string,RecoveryValue>={},selected=capturedKeys?new Set(capturedKeys):null;
+   const cloudByKey=new Map(cloudRows.map(row=>[row.entityKey,row]));
+   const total=localRows.length+cloudRows.length;
+   let done=0;
+   const report=()=>{
+    if(!progress||!total||done%32!==0&&done!==total)return;
+    try{progress({done,total});}catch{/* Progress observers cannot interrupt the choice. */}
+   };
+   report();
    for(const r of localRows){
-    if(selected&&!selected.has(r.entityKey))continue;
-    const c=cloudRows.find(x=>x.entityKey===r.entityKey),value=fromWire(r.candidate.meta.kind,r.candidate.meta.payload,r.candidate.state.payload);
-    local[r.entityKey]=c&&canonical(toWire(r.candidate.meta.kind,value))===canonical({meta:c.candidate.meta.payload,state:c.candidate.state.payload})?{kind:r.candidate.meta.kind,value,bodyRefs:[]}:legacy?{kind:r.candidate.meta.kind,value,bodyRefs:legacy.entry.bodyRefsByEntity?.[r.entityKey]??[]}:await this.o.business.recoveryValue(r.entityKey);
+    if(!selected||selected.has(r.entityKey)){
+     const c=cloudByKey.get(r.entityKey),value=fromWire(r.candidate.meta.kind,r.candidate.meta.payload,r.candidate.state.payload);
+     local[r.entityKey]=c&&canonical(toWire(r.candidate.meta.kind,value))===canonical({meta:c.candidate.meta.payload,state:c.candidate.state.payload})?{kind:r.candidate.meta.kind,value,bodyRefs:[]}:legacy?{kind:r.candidate.meta.kind,value,bodyRefs:legacy.entry.bodyRefsByEntity?.[r.entityKey]??[]}:await this.o.business.recoveryValue(r.entityKey);
+    }
+    done++;report();
    }
-   for(const r of cloudRows)if(!selected||selected.has(r.entityKey))cloud[r.entityKey]={kind:r.candidate.meta.kind,value:fromWire(r.candidate.meta.kind,r.candidate.meta.payload,r.candidate.state.payload),bodyRefs:[]};
+   for(const r of cloudRows){
+    if(!selected||selected.has(r.entityKey))cloud[r.entityKey]={kind:r.candidate.meta.kind,value:fromWire(r.candidate.meta.kind,r.candidate.meta.payload,r.candidate.state.payload),bodyRefs:[]};
+    done++;report();
+   }
    const incomingBody=legacy?.entry.transferBody as LegacyBodyRef|undefined;
    const requiredRecovery=retained?.localOnly.length?{keys:retained.localOnly,copyId:digest(['retain-unsent-notes',capture.accountOid,intent.requestId]).slice(0,32)}:undefined;
    checkCapture(await this.o.store.readStableState(),capture);await this.o.recovery.applyCloud({capture,local,cloud,requiredRecovery,...(capturedKeys?{capturedKeys}:{}),...(incomingBody?{incomingBody}:{}),...(legacy?.entry.localTransfer&&!incomingBody?{incomingMetadata:true}:{}),explicitCloudChoice:true,next,statements,releaseProjection});

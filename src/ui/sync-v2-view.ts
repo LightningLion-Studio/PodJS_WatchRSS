@@ -1,4 +1,5 @@
 import type {ChoicePreview, SyncV2UiState} from '../sync-v2/ui-state.ts';
+import type {CloudChoiceProgress} from '../sync-v2/account-control.ts';
 
 /** The four Sync v2 sub-pages reachable from 云同步; one route, switched in place. */
 export type SyncV2Target = 'choice' | 'unopenable' | 'recovery' | 'history';
@@ -12,7 +13,7 @@ export interface SyncV2UiPort {
   syncNow(): Promise<unknown>;
   openChoice(): Promise<ChoicePreview>;
   chooseLocal(preview: ChoicePreview): Promise<unknown>;
-  chooseCloud(preview: ChoicePreview): Promise<unknown>;
+  chooseCloud(preview: ChoicePreview, choiceId?: string, progress?: CloudChoiceProgress): Promise<unknown>;
   chooseMerge(preview: ChoicePreview): Promise<unknown>;
   closeChoice(preview: ChoicePreview): Promise<unknown>;
   history(pageToken?: string | null): Promise<{items: SyncV2HistoryItem[]; pageToken: string | null}>;

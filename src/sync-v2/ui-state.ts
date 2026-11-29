@@ -7,7 +7,7 @@ import {canonical,compareD64} from './protocol';
 import {conflictNeutral} from './notes-conflict';
 import {SyncV2Error} from './http';
 import type {SyncState,Capture} from './state';
-import type {WatchAccountControl} from './account-control';
+import type {CloudChoiceProgress,WatchAccountControl} from './account-control';
 /** One ChoicePreview side never exceeds this many rows; the rest is `more`. */
 const PREVIEW_SIDE_LIMIT=50;
 export type SyncV2UiStatePhase='idle'|'syncing'|'awaiting_choice'|'blocked'|'error';
@@ -159,7 +159,7 @@ export class WatchSyncV2UiState {
   return {view,legacyPreview:view.legacyPreview};
  }
  async chooseLocal(preview:ChoicePreview){return this.action(async()=>await this.o.control!.chooseLocal(this.proofFor(preview),this.newRequestId()));}
- async chooseCloud(preview:ChoicePreview,choiceId?:string){return this.action(async()=>await this.o.control!.chooseCloud(this.proofFor(preview),this.newRequestId(),choiceId));}
+ async chooseCloud(preview:ChoicePreview,choiceId?:string,progress?:CloudChoiceProgress){return this.action(async()=>await this.o.control!.chooseCloud(this.proofFor(preview),this.newRequestId(),choiceId,progress));}
  async chooseMerge(preview:ChoicePreview){return this.action(async()=>await this.o.control!.chooseMerge(this.proofFor(preview),this.newRequestId()));}
  async closeChoice(preview:ChoicePreview){return this.action(async()=>{
   const proof=this.proofFor(preview);

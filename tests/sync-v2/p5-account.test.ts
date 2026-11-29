@@ -18,7 +18,11 @@ test('P5 cloud choice commits the selected note, unpublished local edit, recover
    expect(await f.db.query("SELECT title FROM memo_notes WHERE note_id!='n' AND deleted=0")).toEqual([{title:'offline edit'}]);
   };
   const count=f.server.events;
-  await f.control.chooseCloud(pending!.proof,id());
+  const progress:{done:number;total:number}[]=[];
+  await f.control.chooseCloud(pending!.proof,id(),undefined,(value:{done:number;total:number})=>progress.push(value));
+  expect(progress[0]?.done).toBe(0);
+  expect(progress[0]?.total).toBeGreaterThan(0);
+  expect(progress.at(-1)?.done).toBe(progress[0]?.total);
   const s=await f.projection.readStableState();
   expect(s.hasUnsentEdits).toBe(true);
   expect(s.recoveryCopies).toHaveLength(1);
