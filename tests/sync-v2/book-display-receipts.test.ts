@@ -61,3 +61,35 @@ for(const scenario of ['orphaned receipt','Sync v2 book removal','clearLibrary']
   }finally{f.sql.close();}
  });
 }
+
+test('cloud book reading preflight resolves chapter targets in bounded batches',async()=>{
+ const f=await bookFixture();
+ try{
+  const projection=new WatchProjectionStore(f.db,cipher,new ProjectionGate(true),scope,libraryId,idKey);
+  const business=new WatchAccountBusinessSql(f.db,projection,scope,idKey,{recoveryValue:async()=>{throw Error('unused');}},async()=>{},async()=>async()=>{});
+  await projection.initialize();
+  await f.store.merge(state);
+  await f.db.transaction([
+   {sql:'INSERT INTO channels(id,url,title,created_at) VALUES(1,?,?,0)',params:[source,state.title]},
+   {sql:'INSERT INTO articles(id,channel_id,title,dedup_key,fetched_at) VALUES(1,1,?,?,0)',params:['Chapter','chapter']},
+   {sql:'INSERT INTO sync_book_aliases(book_id,chapter_index,article_id,item_id,url,channel_url) VALUES(?,1,?,1,?,?),(?,1,?,1,?,?)',
+    params:[bookId,'chapter',source+'/chapter/1',source,bookId,'second-alias',source+'/chapter/1',source]},
+  ]);
+  const rows=Array.from({length:96},(_,i)=>{
+   const chapterIndex=i+1;
+   return {kind:'book-reading' as const,logicalId:bookId+':'+chapterIndex,value:{bookId,chapterIndex,isRead:true,readingProgress:.5,readingPositionChangedAt:1,readingPositionBytes:0,readingPositionContentHash:'',sourceDeviceId:'phone'}};
+  });
+  const query=f.db.query.bind(f.db);
+  let aliasReads=0;
+  f.db.query=async(sql,params)=>{
+   if(sql.includes('FROM sync_book_aliases')&&sql.includes('item_id IS NOT NULL'))aliasReads++;
+   return query(sql,params);
+  };
+  const statements=await business.prepare(rows,await projection.readState());
+  expect(aliasReads).toBeLessThanOrEqual(3);
+  expect(statements.filter(statement=>statement.sql.startsWith('UPDATE articles SET is_read='))).toHaveLength(1);
+  await f.db.transaction(statements);
+  expect(await f.db.query('SELECT is_read,reading_progress FROM articles WHERE id=1')).toEqual([{is_read:1,reading_progress:.5}]);
+  expect(await f.db.query('SELECT count(*) AS n FROM sync_book_reading')).toEqual([{n:96}]);
+ }finally{f.sql.close();}
+});

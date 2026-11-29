@@ -154,7 +154,20 @@ export class WatchAccountBusinessSql implements AccountBusinessPort {
    // Asset bytes remain in the content store until all authenticated pins allow
    // collection. Removing an account row never deletes a native attachment.
   }
-  for await(const page of feedPages(feed)){for(const r of page){let v=r.value;toWire(r.kind,v);const onlyCheckBody=unchanged.has(r.kind+'\0'+r.logicalId);if(onlyCheckBody&&(r.kind!=='article'||!unchangedArticleRecipes.has(r.logicalId)))continue;
+  for await(const page of feedPages(feed)){
+   const readingItems=new Map<string,number[]>(),chapters=page.filter(r=>r.kind==='book-reading'&&!unchanged.has(r.kind+'\0'+r.logicalId));
+   if(chapters.length){
+    const pairs=chapters.map(()=>'(?,?)').join(',');
+    const items=await this.db.query(`WITH requested(book_id,chapter_index) AS (VALUES ${pairs})
+     SELECT DISTINCT m.book_id,m.chapter_index,m.item_id FROM sync_book_aliases m
+     JOIN requested r ON r.book_id=m.book_id AND r.chapter_index=m.chapter_index
+     WHERE m.item_id IS NOT NULL ORDER BY m.book_id,m.chapter_index,m.item_id`,chapters.flatMap(r=>[r.value.bookId,r.value.chapterIndex]));
+    for(const item of items){
+     const key=String(item.book_id)+':'+String(item.chapter_index),ids=readingItems.get(key)??[];
+     ids.push(Number(item.item_id));readingItems.set(key,ids);
+    }
+   }
+   for(const r of page){let v=r.value;toWire(r.kind,v);const onlyCheckBody=unchanged.has(r.kind+'\0'+r.logicalId);if(onlyCheckBody&&(r.kind!=='article'||!unchangedArticleRecipes.has(r.logicalId)))continue;
    // Use the frozen legacy interpretation only for the native representation.
    // The authenticated v2 candidate remains byte-for-byte unchanged.
    if(r.kind==='article'&&!Object.hasOwn(v,'registerSources')){if(!Object.hasOwn(v,'contentHash')||!Object.hasOwn(v,'updatedAt'))throw Error('closure_incomplete');v=readArticleRegisters(JSON.stringify({format:'watchrss-rss-record',version:1,kind:'article',value:v}),true).value;}
@@ -179,7 +192,8 @@ export class WatchAccountBusinessSql implements AccountBusinessPort {
    }else if(r.kind==='book-reading'){
     requireTable('sync_book_reading');const columns='book_id chapter_index state_json is_read progress clock position hash source'.split(' '),values:any[]=[v.bookId,v.chapterIndex,JSON.stringify(v),+v.isRead,v.readingProgress,v.readingPositionChangedAt,v.readingPositionBytes,v.readingPositionContentHash,v.sourceDeviceId];
     for(const p of ['favorite','watchLater']){columns.push(p+'_saved',p+'_clock',p+'_order',p+'_source',p+'_source_order');values.push(v[p+'Saved']===undefined?null:+v[p+'Saved'],v[p+'ChangedAt']??null,v[p+'SortOrder']??null,v[p+'SourceDeviceId']??v.sourceDeviceId,deviceOrder(v[p+'SourceDeviceId']??v.sourceDeviceId));}
-    statements.push(upsert('sync_book_reading',columns,values,['book_id','chapter_index']));for(const row of await this.db.query('SELECT DISTINCT item_id FROM sync_book_aliases WHERE book_id=? AND chapter_index=? AND item_id IS NOT NULL',[v.bookId,v.chapterIndex]))statements.push(...this.reading(Number(row.item_id),v));
+    statements.push(upsert('sync_book_reading',columns,values,['book_id','chapter_index']));
+    for(const item of readingItems.get(v.bookId+':'+v.chapterIndex)??[])statements.push(...this.reading(item,v));
    }else if(r.kind==='article'){
     requireTable('article_register_state');
     const old=(await this.db.query(`SELECT a.id AS item_id,r.state_json,r.body_pending,r.materialized_json,c.body_hash,e.content_hash AS accepted_hash,
