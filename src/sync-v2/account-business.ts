@@ -201,7 +201,8 @@ export class WatchAccountBusinessSql implements AccountBusinessPort {
      FROM articles a LEFT JOIN article_register_state r ON r.article_id=?
      LEFT JOIN article_sync_content c ON c.item_id=a.id
      LEFT JOIN article_sync_encoding_cache e ON e.item_id=a.id AND e.body_hash=c.body_hash
-     WHERE a.id=COALESCE(r.item_id,(SELECT item_id FROM sync_article_ids WHERE article_id=?))`,[v.excerpt??'',v.url,v.articleId,v.articleId]))[0];
+     WHERE a.id=COALESCE((SELECT item_id FROM article_register_state WHERE article_id=?),
+       (SELECT item_id FROM sync_article_ids WHERE article_id=?))`,[v.excerpt??'',v.url,v.articleId,v.articleId,v.articleId]))[0];
     const channel=retiredSources.has(v.rssSourceUrl)?'watchrss://phone-imports':v.rssSourceUrl??'watchrss://phone-imports';
 
     // A Bluetooth body may be installed before this article has a v2 register.
