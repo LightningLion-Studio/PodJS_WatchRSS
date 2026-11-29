@@ -516,10 +516,10 @@ export class WatchIndexPublisher {
   if(awaitChoice&&before.hasUnsentEdits)next.pendingChoice={generation:before.account.generation,inboxKeys:before.pendingChoice?.inboxKeys??[],accountOid:before.account.oid,accountRevision:before.account.revision,selectedLocalChangeRevision:before.localChangeRevision};
   await this.store.finishUpload(before,next,plan.requestId);
  }
- /** An expired unknown outcome is not a response-loss acknowledgement. Resolve
-  * the original request before and after refreshing, then retire only its journal.
-  * The caller creates a new request; candidate data is never removed here. */
- async retryExpired(refresh:()=>Promise<void>){
+ /** Resolve the original request before and after refreshing. For ordinary
+  * product uploads, a newer authenticated head with pending edits follows
+  * the same choice flow as a server-side CAS rejection. */
+ async retryExpired(refresh:()=>Promise<void>,awaitChoice=false){
   if(this.flushing)throw Error('publication_pending');const original=await this.store.readState(),plan=original.cloud?.pendingPublish;
   if(!plan||this.now()<=plan.request.account.body.expiresAtMillis+30000)throw Error('publication_pending');
   let known=await this.http.requestResult(plan.requestId);if(known.status==='succeeded')return this.accept(plan,known.response);if(known.status!=='unknown'||known.response!==null)throw Error('invalid_schema');
@@ -527,7 +527,12 @@ export class WatchIndexPublisher {
   if(before.cloud?.pendingPublish?.requestId!==plan.requestId||(plan.explicit&&before.localChangeRevision!==plan.capturedLocalRevision)||before.pendingChoice)throw Error('choice_stale');
   if(before.account&&before.cloud?.pins?.accountOid!==before.account.oid||before.editBase.generation!==before.rollbackGeneration||plan.request.account.body.scope.contentGeneration!==this.http.scope.contentGeneration)throw Error('rollback_conflict');
   known=await this.http.requestResult(plan.requestId);if(known.status==='succeeded')throw Error('choice_stale');if(known.status!=='unknown'||known.response!==null)throw Error('invalid_schema');
-  const next=copy(before);next.cloud.pendingPublish=null;await this.store.finishUpload(before,next,plan.requestId);
+  const next=copy(before);next.cloud.pendingPublish=null;
+  const account=before.account;
+  if(awaitChoice&&before.hasUnsentEdits&&account&&compareD64(account.revision,plan.request.account.body.expectedRevision)>0){
+   next.pendingChoice={generation:account.generation,inboxKeys:[],accountOid:account.oid,accountRevision:account.revision,selectedLocalChangeRevision:before.localChangeRevision};
+  }
+  await this.store.finishUpload(before,next,plan.requestId);
  }
  private async accept(plan:any,result:any){
   if(result?.version!==2)throw Error('invalid_schema');sameScope(result.scope,this.http.scope);const a=result.account,d=result.device;if(a?.commitOid!==plan.commitOid||d?.commitOid!==plan.commitOid||d?.ref!==plan.request.device.body.ref||a.revision!==nextD64(plan.request.account.body.expectedRevision)||d.revision!==nextD64(plan.request.device.body.expectedRevision)||a.rollbackGeneration!==(plan.explicit?plan.commit.body.rollbackGeneration:(await this.store.readState()).rollbackGeneration))throw Error('invalid_schema');checkD64(result.serverRevision);

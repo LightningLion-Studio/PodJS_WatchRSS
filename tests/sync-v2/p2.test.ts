@@ -265,6 +265,31 @@ test('P2 expired unknown publication retires only its journal and preserves cand
  }finally{f.db.close();}
 });
 
+for(const winnerPublished of [true,false])test('P2 expired publication asks for a choice only if its account advanced ('+winnerPublished+')',async()=>{
+ const server=new SyntheticIndexBackend(),watch=await publishingFixture(server),winner=await publishingFixture(server);
+ try{
+  const author='a'.repeat(32),keys={id:idKey,content:Buffer.alloc(32,0x22),version:1};
+  const dirty=await watch.store.readState();
+  await watch.store.controlUpdate(dirty,{...dirty,hasUnsentEdits:true});
+  await watch.publisher.prepare(author,'fixture',{commitOid:null,revision:'0'},'c'.repeat(32));
+  if(winnerPublished){
+   await winner.publisher.prepare(author,'fixture',{commitOid:null,revision:'0'},'d'.repeat(32));
+   await winner.publisher.flush();
+  }
+  const reader=new WatchCloudIndex(watch.store,watch.http,crypto,keys,async deviceId=>({deviceId,keyId:'b'.repeat(32),publicKey:b64(publicBytes)}),async()=>{},()=>100);
+  const resumed=new WatchIndexPublisher(watch.store,watch.http,crypto,keys,()=>400101);
+  const saved=await watch.store.candidatePage();
+  await resumed.retryExpired(async()=>{await reader.pull(server.window());},true);
+  const after=await watch.store.readState();
+  expect(after.cloud.pendingPublish).toBeNull();
+  expect(after.pendingChoice).toEqual(winnerPublished?{
+   generation:'0',inboxKeys:[],accountOid:server.account.commitOid,accountRevision:'1',selectedLocalChangeRevision:after.localChangeRevision,
+  }:null);
+  expect(await watch.store.candidatePage()).toEqual(saved);
+  expect(server.events).toBe(Number(winnerPublished));
+ }finally{watch.db.close();winner.db.close();}
+});
+
 for(const timing of ['during-upload','during-submit'] as const)test('P2 publication expiry '+timing+' retires safely after its result lookup',async()=>{
  const server=new SyntheticIndexBackend(),f=await publishingFixture(server);
  const send=server.request.bind(server);

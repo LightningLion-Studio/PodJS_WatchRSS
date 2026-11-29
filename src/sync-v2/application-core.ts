@@ -205,7 +205,7 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
      return runtime.publisher.flush();
     }
     if((error as Error).message==='publication_expired'&&latest.cloud?.pendingPublish?.requestId===pending.requestId){
-     return runtime.publisher.retryExpired(async()=>{await runtime.refreshAccount();});
+     return runtime.publisher.retryExpired(async()=>{await runtime.refreshAccount();},true);
     }
     if((error as Error).message!=='ref_conflict'||latest.cloud?.pendingPublish?.phase!=='conflicted')throw error;
     await recoverConflict();
