@@ -211,6 +211,41 @@ for(const persistent of [false,true])test('object completion 503 retries once wi
  }finally{await opened?.close();f.db.close();}
 });
 
+test('control part 503 can recover a lost acknowledgement with one identical PUT',async()=>{
+ const f=await fixture();
+ await addFolders(f.db,4);
+ const waits:number[]=[];
+ let path='',original:Parameters<typeof f.options.transport.request>[0]|undefined,receipt:Awaited<ReturnType<typeof f.server.request>>,calls=0;
+ let opened:Awaited<ReturnType<typeof openApplicationSyncV2>>=null;
+ const transport={async request(r:Parameters<typeof f.options.transport.request>[0]){
+  const route=pathOf(r.url);
+  if(!putBytes(route))return f.server.request(r);
+  path ||= route;
+  if(route!==path)return f.server.request(r);
+  calls++;
+  if(original){
+   expect(r.headers).toEqual(original.headers);
+   expect(r.body).toEqual(original.body);
+   return receipt;
+  }
+  original=r;
+  receipt=await f.server.request(r);
+  const error={code:'temporarily_unavailable',retryable:true,retryAfterMillis:610,details:{}};
+  return {status:503,headers:{},body:new TextEncoder().encode(JSON.stringify({error}))};
+ }};
+ const host=async<T>(method:string,args:Record<string,unknown>):Promise<T>=>{
+  if(method==='runtime.delay'&&args.milliseconds===610)waits.push(610);
+  return await f.options.host(method,args) as T;
+ };
+ try{
+  opened=await openApplicationSyncV2({...f.options,host,transport});
+  expect(opened!.initialResult.completionError).toBeNull();
+  expect(f.server.publishedBodies).toHaveLength(1);
+  expect(waits).toEqual([610]);
+  expect(calls).toBe(2);
+ }finally{await opened?.close();f.db.close();}
+});
+
 test('six v2 uploads reserve only six device temp handles and clean response files',async()=>{
  const input=new Set<string>(),output=new Set<string>();
  let seq=0,active=0,peakNetwork=0,peakHandles=0;

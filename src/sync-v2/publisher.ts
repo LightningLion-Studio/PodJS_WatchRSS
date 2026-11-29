@@ -310,6 +310,17 @@ export class WatchIndexPublisher {
    return {chunked:true,uploadPaused:true};
   }
  }
+ private async retryUploadRequest<T>(request:()=>Promise<T>):Promise<T>{
+  try{return await request();}catch(error){
+   const wait=this.options.waitForRetry;
+   if(!wait||!(error instanceof SyncV2Error)||error.code!=='temporarily_unavailable'||!error.retryable||!('status' in error)||error.status!==503)throw error;
+   const backoff=Math.max(250,error.retryAfterMillis??1000);
+   if(backoff>5000)throw error;
+   // Both upload endpoints replay the same immutable request ID and body.
+   await wait(backoff);
+   return request();
+  }
+ }
  private async uploadPublication(){
   const timing=this.options.progress?.();timing?.stage('upload');
   const checkBudget=()=>{if(this.options.shouldPauseUpload?.())throw uploadPaused;};
@@ -385,9 +396,12 @@ export class WatchIndexPublisher {
    const object=upload[index]!,savedReceipt=progress[index]!.savedReceipt;let offset=progress[index]!.offset;
    for(;offset<object.bytes.length;){
     const part=object.bytes.subarray(offset,offset+65536);
-    await withDb(async()=>{checkBudget();await this.pending();await this.http.requestGuard?.();await this.store.consumeUploadReplay(object.oid,object.bytes.length,savedReceipt?.durableOffset??0,offset,part.length);});
-    await this.http.requestGuard?.();
-    const r=await this.http.putPart(object.oid,offset,reservation.reservationId,digest([plan.requestId,object.oid,offset]).slice(0,32),part);
+    const requestId=digest([plan.requestId,object.oid,offset]).slice(0,32);
+    const r=await this.retryUploadRequest(async()=>{
+     await withDb(async()=>{checkBudget();await this.pending();await this.http.requestGuard?.();await this.store.consumeUploadReplay(object.oid,object.bytes.length,savedReceipt?.durableOffset??0,offset,part.length);});
+     await this.http.requestGuard?.();
+     return this.http.putPart(object.oid,offset,reservation.reservationId,requestId,part);
+    });
     await this.http.servicePin!.receipt(this.crypto,r.receipt,this.http.scope,object.oid,object.bytes.length,this.now());
     if(r.durableOffset!==offset+part.length||r.receipt.body.durableOffset!==r.durableOffset)throw Error('offset_conflict');
     offset=r.durableOffset;
@@ -400,16 +414,8 @@ export class WatchIndexPublisher {
     await this.http.requestGuard?.();
     return this.http.json('POST',completePath,completeBody);
    };
-   const complete=await completeRequest().catch(async error=>{
-    const wait=this.options.waitForRetry;
-    if(!wait||!(error instanceof SyncV2Error)||error.code!=='temporarily_unavailable'||!error.retryable||!('status' in error)||error.status!==503)throw error;
-    const backoff=Math.max(250,error.retryAfterMillis??1000);
-    if(backoff>5000)throw error;
-    // Completion is idempotent under this request ID. The uploaded parts
-    // and their signed receipts already exist, so retry only the final POST.
-    await wait(backoff);
-    return completeRequest();
-   });
+   // A completion retry does not enter the part loop again.
+   const complete=await this.retryUploadRequest(completeRequest);
    await this.http.servicePin!.receipt(this.crypto,complete.receipt,this.http.scope,object.oid,object.bytes.length,this.now(),true);
    await withDb(()=>this.store.confirmUploadReceipt(plan.requestId,object.oid,object.bytes.length,complete.receipt));
    this.options.indexObjects?.put(object.oid,object.bytes);

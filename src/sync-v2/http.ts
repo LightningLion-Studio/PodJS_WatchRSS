@@ -107,6 +107,11 @@ export class SyncV2Http {
   const r=await this.send('PUT','/objects/'+encodeURIComponent(id)+'/parts/'+offset,undefined,{
    'x-watchrss-sync-repo-id':this.scope.repoId,'x-watchrss-sync-library-epoch':this.scope.libraryEpoch,'x-watchrss-sync-content-generation':this.scope.contentGeneration,'x-watchrss-sync-reservation-id':reservationId,'x-watchrss-sync-request-id':requestId,'x-watchrss-sync-part-sha256':sha256Hex(part),
   },part);
-  const value=parseNetwork(r.body);if(r.status>=400)throw new SyncV2Error(value?.error?.code??'transport_error');if(value.version!==2)throw Error('invalid_schema');sameScope(value.scope,this.scope);return value;
+  const value=parseNetwork(r.body);
+  if(r.status>=400){
+   const error=value?.error,after=error?.retryAfterMillis;
+   throw Object.assign(new SyncV2Error(error?.code??'transport_error',error?.retryable===true,Number.isSafeInteger(after)&&after>=0?after:null),{status:r.status});
+  }
+  if(value.version!==2)throw Error('invalid_schema');sameScope(value.scope,this.scope);return value;
  }
 }
