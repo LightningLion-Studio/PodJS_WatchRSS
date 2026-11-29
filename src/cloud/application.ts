@@ -392,7 +392,10 @@ export function installApplicationSyncV2Ui(port:import('../ui/sync-v2-view.ts').
   return value;
  }});
  setSyncV2Ui(wrapped);
- void wrapped.snapshot().catch(()=>{});
+ if(wrapped.choiceSummary)void wrapped.choiceSummary().then(value=>{
+  if(syncV2Ui()===wrapped)syncV2OwnDeviceId=value.ownDeviceId;
+ }).catch(()=>{});
+ else void wrapped.snapshot().catch(()=>{});
 }
 export function applicationSyncV2Ui(){return syncV2Ui();}
 export function applicationSyncV2OwnDeviceId(){return syncV2OwnDeviceId;}

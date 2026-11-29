@@ -99,6 +99,12 @@ export function CloudSyncScreen(props: {
     resultSequence();
     const request = ++v2Sequence;
     if (!props.syncV2 || !props.active() || !bound()) return;
+    // The service already exposes the choice button. Leave the full preview
+    // read until the user opens it.
+    if (props.syncV2.choiceSummary && status()?.cloud?.v2Attention === 'choice_pending') {
+      setV2(undefined);
+      return;
+    }
     void props.syncV2.snapshot().then(value => { if (request === v2Sequence) setV2(value); }, () => { if (request === v2Sequence) setV2(undefined); });
   });
   const [handoff, setHandoff] = createSignal(props.handoff?.state.phase ?? 'idle');

@@ -39,6 +39,7 @@ export interface ChoicePreview {
  canMerge:boolean;
  reason:string|null;
 }
+export interface ChoiceSummary {enabled:boolean;pending:boolean;keepDiscardedLocalChanges7Days:boolean;ownDeviceId:string|null}
 /** The object returned by `watchSyncV2(...).open()` (null when the feature is
  * closed). Only pull is consumed here; the rest stays runtime-private. */
 export interface SyncV2RuntimeHandle {pull():Promise<unknown>;publish():Promise<unknown>;resumeChoice?():Promise<void>;reconcileStalePublication?():Promise<boolean>;signingStatus?():Promise<'ready'|'signing_state_unavailable'>;signingDeviceId?():Promise<string|null>}
@@ -142,7 +143,7 @@ export class WatchSyncV2UiState {
   if(!view)throw Error('choice_stale');
   let side=legacyPreview;
   if(!side){
-   const changes=await this.collectSides(state);
+   const changes=await this.collectSides(state,this.o.control!.choiceRows?.(view.proof));
    side={local:changes.localChanges,cloud:changes.cloudChanges};
   }
   const local=capped(side.local),cloud=capped(side.cloud);
@@ -172,6 +173,12 @@ export class WatchSyncV2UiState {
   return proof;
  }
  subscribe(listener:()=>void){this.listeners.add(listener);return()=>{this.listeners.delete(listener);};}
+ async choiceSummary():Promise<ChoiceSummary>{
+  if(!this.enabled)return {enabled:false,pending:false,keepDiscardedLocalChanges7Days:false,ownDeviceId:null};
+  const state=await this.o.projection.readState();
+  return {enabled:true,pending:!!state.pendingChoice,keepDiscardedLocalChanges7Days:state.keepDiscardedLocalChanges7Days===true,
+   ownDeviceId:await this.o.runtime?.signingDeviceId?.()??null};
+ }
  /** The read-only tri-platform snapshot. Every field is sampled through the
   * existing store/control APIs; nothing is fabricated. */
  async snapshot():Promise<SyncV2UiState>{
@@ -219,19 +226,30 @@ export class WatchSyncV2UiState {
   * the device never saw the entity), and cloud rows that differ from the kept
   * baseline (or from local when no baseline was kept). Per-entity quarantined
   * (F1/R2 unopenable) rows are excluded both ways like the reader's diff. */
- private async collectSides(state:SyncState){
+ private async collectSides(state:SyncState,prepared?:ReturnType<WatchAccountControl['choiceRows']>){
   const {projection}=this.o;
-  const localRows:RowModel[]=[];let after='';
-  for(;;){const page=await projection.candidatePage(after,32);if(!page.length)break;
-   for(const r of page)localRows.push({entityKey:r.entityKey,model:modelOf({logicalId:r.candidate.meta.logicalId,payload:r.candidate.meta.payload},r.candidate.state),deleted:r.candidate.state.payload.deleted===true});
-   after=page.at(-1)!.entityKey;}
+  const localRows:RowModel[]=[],cloudRows:RowModel[]=[];
+  const fromCandidate=(r:{entityKey:string;candidate:{meta:{logicalId:string;payload:Record<string,any>};state:{payload:Record<string,any>}}})=>({
+   entityKey:r.entityKey,model:modelOf(r.candidate.meta,r.candidate.state),deleted:r.candidate.state.payload.deleted===true,
+  });
   const quarantine=Object.entries((state.cloud?.unopenableNotes??{}) as Record<string,{entityKey:string;deleted?:boolean}>);
   const quarantined=new Set(quarantine.filter(([,v])=>v.deleted!==true).map(([,v])=>v.entityKey));
-  const cloudRows:RowModel[]=[];
-  if(state.account&&state.cloud?.current?.commitOid===state.account.oid){
-   let cursor='';for(;;){const page=await projection.cloudRows(state.cloud.current.treeRoot,cursor,32);if(!page.length)break;
-    for(const r of page)if(!r.unopenable)cloudRows.push({entityKey:r.row.entityKey,model:modelOf({logicalId:r.meta.logicalId,payload:r.meta.payload},r.state),deleted:r.row.deleted===true||r.state.payload.deleted===true});
-    cursor=page.at(-1)!.row.entityKey;}
+  if(prepared){
+   const excluded=new Set(quarantine.map(([,v])=>v.entityKey));
+   for(const row of prepared.local)localRows.push(fromCandidate(row));
+   for(const row of prepared.cloud)if(!excluded.has(row.entityKey)){
+    const model=fromCandidate(row);
+    cloudRows.push({...model,deleted:model.deleted||row.row?.deleted===true});
+   }
+  }else{
+   let after='';for(;;){const page=await projection.candidatePage(after,32);if(!page.length)break;
+    for(const r of page)localRows.push(fromCandidate(r));
+    after=page.at(-1)!.entityKey;}
+   if(state.account&&state.cloud?.current?.commitOid===state.account.oid){
+    let cursor='';for(;;){const page=await projection.cloudRows(state.cloud.current.treeRoot,cursor,32);if(!page.length)break;
+     for(const r of page)if(!r.unopenable)cloudRows.push({entityKey:r.row.entityKey,model:modelOf({logicalId:r.meta.logicalId,payload:r.meta.payload},r.state),deleted:r.row.deleted===true||r.state.payload.deleted===true});
+     cursor=page.at(-1)!.row.entityKey;}
+   }
   }
   const bases=await projection.editBases(state);
   const localBy=new Map(localRows.map(r=>[r.entityKey,r])),cloudBy=new Map(cloudRows.map(r=>[r.entityKey,r]));

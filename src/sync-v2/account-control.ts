@@ -138,6 +138,12 @@ export class WatchAccountControl {
   const proof=Object.freeze({capture,canMerge:merge.canMerge,reason:merge.canMerge?null:merge.reason});this.activePreview=proof;this.plans.set(proof,{capture,local,cloud,merge,mergedRows,release,applyPlan});return {...state.pendingChoice,accountOid:capture.accountOid,accountRevision:capture.accountRevision,selectedLocalChangeRevision:capture.localChangeRevision,...proof,proof};
  }
  async closePreview(proof:object){const p=this.plans.get(proof);if(p){this.plans.delete(proof);if(!p.applyPlan||!await this.o.store.planOwned(p.applyPlan.id))await p.release?.();}}
+ /** The UI can project a preview from the same rows the planner validated. */
+ choiceRows(proof:object){
+  const plan=this.plans.get(proof);
+  if(!plan)throw Error('choice_stale');
+  return {local:plan.local,cloud:plan.cloud};
+ }
  private mergedRows(tree:any,local:RecordRow[],cloud:RecordRow[],now=this.now()){
   const byId=new Map([...cloud,...local].map(r=>[r.entityKey,r])),cloudMap=new Map(cloud.map(r=>[r.entityKey,r])),localMap=new Map(local.map(r=>[r.entityKey,r]));return Object.entries(tree).map(([entityKey,model]:[string,any])=>{
    const original=byId.get(entityKey)!;if(!original)throw Error('closure_incomplete');const {identity,...value}=model,m=original.candidate.meta,meta:any={},state:any={};for(const [key,v]of Object.entries(value))(Object.hasOwn(m.payload,key)?meta:state)[key]=v;

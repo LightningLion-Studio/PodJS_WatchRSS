@@ -3,7 +3,7 @@ import {getOps} from '@pocketjs/framework/host';
 import {delay, type HostOperation} from '@podjs/framework/services';
 import type {Scroller} from '@pocketjs/framework/kinetics';
 import {createEffect, createMemo, createSignal, onCleanup, untrack} from 'solid-js';
-import type {ChoicePreview, SyncV2UiState} from '../sync-v2/ui-state.ts';
+import type {ChoicePreview, ChoiceSummary, SyncV2UiState} from '../sync-v2/ui-state.ts';
 import {formatSyncTime} from './cloud-sync-view.ts';
 import {PHONE_PAGE} from './phone-connection-layout.ts';
 import {ScrollEntries, type ScrollEntry} from './ScrollEntries.tsx';
@@ -30,6 +30,7 @@ export function SyncV2Screen(props: {
   ref: (value: {scroller: Scroller}) => void;
 }) {
   const [state, setState] = createSignal<SyncV2UiState>();
+  const [choiceSummary, setChoiceSummary] = createSignal<ChoiceSummary>();
   const [preview, setPreview] = createSignal<ChoicePreview>();
   const [history, setHistory] = createSignal<{items: SyncV2HistoryItem[]; pageToken: string | null}>();
   const [busy, setBusy] = createSignal(false);
@@ -60,12 +61,16 @@ export function SyncV2Screen(props: {
     revision(); const target = props.target();
     if (!props.active()) return;
     const request = ++sequence;
-    void props.port.snapshot().then(async value => {
+    const read = async () => {
+      const summary = target === 'choice' ? await props.port.choiceSummary?.() : undefined;
+      const value = summary ? undefined : await props.port.snapshot();
       if (request !== sequence) return;
-      setState(value);
-      if (target === 'choice' && value.choice && !untrack(preview)) { const opened = await props.port.openChoice(); if (request === sequence) setPreview(opened); else void props.port.closeChoice(opened).catch(() => {}); }
+      if (summary) setChoiceSummary(summary);
+      else setState(value);
+      if (target === 'choice' && (summary?.pending ?? !!value?.choice) && !untrack(preview)) { const opened = await props.port.openChoice(); if (request === sequence) setPreview(opened); else void props.port.closeChoice(opened).catch(() => {}); }
       if (target === 'history' && !untrack(history)) { const page = await props.port.history(null); if (request === sequence) setHistory(page); }
-    }).catch(reason => { if (request === sequence) setMessage(syncV2ErrorText(codeOf(reason))); });
+    };
+    void read().catch(reason => { if (request === sequence) setMessage(syncV2ErrorText(codeOf(reason))); });
   });
 
   const run = (work: () => Promise<unknown>, done = false) => {
@@ -98,10 +103,10 @@ export function SyncV2Screen(props: {
   const list = (lines: string[]): ScrollEntry[] => lines.flatMap((line, i) => [...(i ? [gap(4)] : []), centred(line, 0, 14, PHONE_PAGE.secondary, Math.min(inner(), LIST_WIDTH))]);
 
   const choiceRows = (rows: ScrollEntry[]) => {
-    const s = state(), p = preview();
-    if (!s?.choice) { rows.push(centred('已没有待选择的内容。', 1, 17, PHONE_PAGE.secondary)); return; }
+    const s = state(), summary = choiceSummary(), p = preview();
+    if (!(summary?.pending ?? !!s?.choice)) { rows.push(centred('已没有待选择的内容。', 1, 17, PHONE_PAGE.secondary)); return; }
     if (!p) { rows.push(centred('正在读取两边的修改', 1, 17, PHONE_PAGE.secondary)); return; }
-    for (const option of choiceOptions(p, s.keepDiscardedLocalChanges7Days)) {
+    for (const option of choiceOptions(p, summary?.keepDiscardedLocalChanges7Days ?? s!.keepDiscardedLocalChanges7Days)) {
       const key = 'choose-' + option.key, isArmed = armed() === key;
       const choose = () => run(() => option.key === 'cloud'
         ? props.port.chooseCloud(p, undefined, value => {
@@ -131,14 +136,15 @@ export function SyncV2Screen(props: {
           {`已核对 ${checked()?.done ?? 0} / ${checked()?.total ?? 0} 项`}
         </Text>}, gap(8));
     }
-    if (!s) rows.push(centred('正在读取', 1, 17, PHONE_PAGE.secondary));
-    else if (!s.enabled) rows.push(centred('当前版本还不能使用此功能。', 1, 17, PHONE_PAGE.secondary));
+    const screen = target === 'choice' ? choiceSummary() ?? s : s;
+    if (!screen) rows.push(centred('正在读取', 1, 17, PHONE_PAGE.secondary));
+    else if (!screen.enabled) rows.push(centred('当前版本还不能使用此功能。', 1, 17, PHONE_PAGE.secondary));
     else if (target === 'choice') choiceRows(rows);
-    else if (target === 'unopenable') {
+    else if (s && target === 'unopenable') {
       rows.push(centred('这些笔记超出本机可打开的大小，内容在云端完整保留。请在手机或小程序查看。', 0, 14, PHONE_PAGE.secondary), gap(12));
       rows.push(...list(s.unopenableNotes.map(n => n.title?.trim() || '无标题笔记')));
       if (!s.unopenableNotes.length) rows.push(centred('没有无法打开的笔记。', 1, 17, PHONE_PAGE.secondary));
-    } else if (target === 'recovery') {
+    } else if (s && target === 'recovery') {
       const now = Date.now();
       if (!s.recoveryCopies.length) rows.push(centred('没有可找回的修改。', 1, 17, PHONE_PAGE.secondary));
       for (const copy of s.recoveryCopies) {
@@ -149,7 +155,7 @@ export function SyncV2Screen(props: {
       }
       rows.push(gap(18), pill(s.keepDiscardedLocalChanges7Days ? '不再保留被替换的修改' : '保留被替换的修改 7 天', false,
         () => run(() => props.port.setKeepDiscarded(!s.keepDiscardedLocalChanges7Days))));
-    } else {
+    } else if (s) {
       const h = history(), now = Date.now();
       if (!h) rows.push(centred('正在读取历史', 1, 17, PHONE_PAGE.secondary));
       else if (!h.items.length) rows.push(centred('还没有历史版本。', 1, 17, PHONE_PAGE.secondary));

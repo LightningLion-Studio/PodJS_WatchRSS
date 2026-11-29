@@ -1,4 +1,4 @@
-import type {ChoicePreview, SyncV2UiState} from '../sync-v2/ui-state.ts';
+import type {ChoicePreview, ChoiceSummary, SyncV2UiState} from '../sync-v2/ui-state.ts';
 import type {CloudChoiceProgress} from '../sync-v2/account-control.ts';
 
 /** The four Sync v2 sub-pages reachable from 云同步; one route, switched in place. */
@@ -9,6 +9,7 @@ export interface SyncV2Notice {key: string; title: string; detail: string; tone:
 /** The UI port: the adapter in src/sync-v2/ui-state.ts satisfies it structurally. */
 export interface SyncV2UiPort {
   snapshot(): Promise<SyncV2UiState>;
+  choiceSummary?(): Promise<ChoiceSummary>;
   subscribe(listener: () => void): () => void;
   syncNow(): Promise<unknown>;
   openChoice(): Promise<ChoicePreview>;

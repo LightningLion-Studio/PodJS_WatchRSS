@@ -73,6 +73,30 @@ test('ordinary status reads never scan the conflict sides',async()=>{
  expect(await ui.snapshot()).toMatchObject({phase:'idle',choice:null});
 });
 
+test('a pending choice can read recovery settings without scanning either side',async()=>{
+ const {projection}=fakeProjection({state:awaitChoiceState()});
+ const {control,calls}=fakeControl();
+ projection.candidatePage=async()=>{throw Error('unexpected local side scan');};
+ projection.cloudRows=async()=>{throw Error('unexpected cloud side scan');};
+ const ui=adapter({...fakeRuntime(),control,projection});
+ expect(await ui.choiceSummary()).toEqual({enabled:true,pending:true,keepDiscardedLocalChanges7Days:true,ownDeviceId:null});
+ expect(calls.pendingChoice).toBeUndefined();
+});
+
+test('opening a choice builds the preview from the planner rows already read',async()=>{
+ const proof=Object.freeze({});
+ const {projection}=fakeProjection({state:awaitChoiceState()});
+ const {control}=fakeControl({pendingChoice:()=>({proof,canMerge:false,reason:'missing_base'})});
+ projection.candidatePage=async()=>{throw Error('unexpected second local scan');};
+ projection.cloudRows=async()=>{throw Error('unexpected second cloud scan');};
+ control.choiceRows=handle=>{
+  expect(handle).toBe(proof);
+  return {local:[{entityKey:'one',rowSequence:'1',candidate:{meta:{logicalId:'one',payload:{title:'local'}},state:{payload:{}}}}],cloud:[]};
+ };
+ const ui=adapter({...fakeRuntime(),control,projection});
+ expect((await ui.openChoice()).local).toEqual([{title:'local',kind:'add'}]);
+});
+
 test('phase idle -> syncing -> idle; syncNow pulls and acks; lastSyncedAtMillis only from the trusted clock',async()=>{
  let releasePull:((v:unknown)=>void)=()=>{};
  let firstPull=true;
