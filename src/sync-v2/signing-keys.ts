@@ -7,13 +7,18 @@ import {SyncV2Http} from './http';
 import type {IdentityStorage} from './identity-store';
 import type {ApprovedKey} from './head-pins';
 export type ApprovedLegacyDevice={deviceId:string;revokedAt:string|null};
-export async function verifyDeviceBinding(crypto:SigningPort,pin:WatchServiceKeyPin,idKey:Uint8Array,scope:Scope,value:any,approved:ApprovedLegacyDevice[]){
+async function authenticateDeviceBinding(crypto:SigningPort,pin:WatchServiceKeyPin,idKey:Uint8Array,scope:Scope,value:any){
  exact(value,['body','bindingProof','possessionSignature','deviceMapping']);
  const body=await verifyBinding(crypto,idKey,scope,{body:value.body,bindingProof:value.bindingProof,possessionSignature:value.possessionSignature},async()=>{});
  exact(value.deviceMapping,['body','signature']);const m=value.deviceMapping.body;exact(m,['scope','deviceId','keyId','legacyDeviceId','approvalRevision']);sameScope(m.scope,scope);hexId(m.deviceId,32);hexId(m.keyId,32);text(m.legacyDeviceId,1024);checkD64(m.approvalRevision);
  await pin.signature(crypto,'wrss.sync.v2/device-mapping',value.deviceMapping,scope);
- if(m.deviceId!==body.deviceId||m.keyId!==body.keyId||!approved.some(d=>d.deviceId===m.legacyDeviceId&&d.revokedAt===null))throw Error('authentication_required');
+ if(m.deviceId!==body.deviceId||m.keyId!==body.keyId)throw Error('authentication_required');
  return {...body,legacyDeviceId:m.legacyDeviceId,approvalRevision:m.approvalRevision};
+}
+export async function verifyDeviceBinding(crypto:SigningPort,pin:WatchServiceKeyPin,idKey:Uint8Array,scope:Scope,value:any,approved:ApprovedLegacyDevice[]){
+ const body=await authenticateDeviceBinding(crypto,pin,idKey,scope,value);
+ if(!approved.some(d=>d.deviceId===body.legacyDeviceId&&d.revokedAt===null))throw Error('authentication_required');
+ return body;
 }
 export class WatchSigningKeys {
  private keys=new Map<string,ApprovedKey>();private revision:string|null=null;
@@ -30,7 +35,13 @@ export class WatchSigningKeys {
   let stored=await readWatermark();
   rejectRollback(stored);
   const approved=await this.approved(),next=new Map<string,ApprovedKey>(),bindings:unknown[]=[];let previous='';for(const entry of list.bindings){
-   const body=await verifyDeviceBinding(this.crypto,this.http.servicePin!,this.idKey,this.http.scope,entry,approved),order=body.deviceId+body.keyId;if(order<=previous||next.has(body.deviceId))throw Error('invalid_schema');previous=order;
+   const body=await authenticateDeviceBinding(this.crypto,this.http.servicePin!,this.idKey,this.http.scope,entry);
+   if(body.deviceId<=previous)throw Error('invalid_schema');previous=body.deviceId;
+   // The server retains immutable mappings after a legacy device is revoked.
+   if(!approved.some(d=>d.deviceId===body.legacyDeviceId&&d.revokedAt===null)){
+    if(!approved.some(d=>d.deviceId===body.legacyDeviceId))throw Error('authentication_required');
+    continue;
+   }
    next.set(body.deviceId,{deviceId:body.deviceId,keyId:body.keyId,publicKey:body.publicKey});
    bindings.push([entry.body,entry.deviceMapping.body]);
   }

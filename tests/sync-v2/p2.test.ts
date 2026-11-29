@@ -73,6 +73,33 @@ test('P2 C4 original registration and separately signed legacy mapping both auth
  const bad=structuredClone(entry);bad.possessionSignature=b64(new Uint8Array(64));await expect(verifyDeviceBinding(crypto,serverPin(),idKey,scope,bad,[{deviceId:'approved-old',revokedAt:null}])).rejects.toThrow('signature_invalid');
 });
 
+test('P2 C4 a revoked historical entry cannot block refresh or authorize an author',async()=>{
+ const {WatchSigningKeys}=await import('../../src/sync-v2/signing-keys');
+ const {signingRegistration,signControl}=await import('../../src/sync-v2/signing');
+ const active='a'.repeat(32),retired='b'.repeat(32),account='0'.repeat(31)+'1';
+ const make=async(deviceId:string,legacyDeviceId:string)=>{
+  const keyId='c'.repeat(32),registered=await signingRegistration(crypto,idKey,account,scope,deviceId,keyId,1,'1');
+  const deviceMapping=await signControl(crypto,'','wrss.sync.v2/device-mapping',{scope,deviceId,keyId,legacyDeviceId,approvalRevision:'1'});
+  return {...registered,deviceMapping};
+ };
+ const old=await make(retired,'retired'),current=await make(active,'current');
+ let bindings=[current,old],revision='1',revokedAt:string|null=null;
+ const keys=new WatchSigningKeys({scope,servicePin:serverPin(),json:async()=>({version:2,scope,bindings,revocationRevision:revision})} as unknown as SyncV2Http,crypto,idKey,async()=>[{deviceId:'current',revokedAt:null},{deviceId:'retired',revokedAt}]);
+ await keys.refresh('1'.repeat(32),true);
+ expect(keys.get(retired).deviceId).toBe(retired);
+ revokedAt='2026-11-29T00:00:00Z';revision='2';
+ await expect(keys.refresh('2'.repeat(32),true)).resolves.toBe('2');
+ expect(keys.get(active).deviceId).toBe(active);
+ expect(()=>keys.get(retired)).toThrow('authentication_required');
+ const tampered=structuredClone(old);
+ tampered.deviceMapping.body.approvalRevision='2';bindings=[current,tampered];revision='3';
+ await expect(keys.refresh('3'.repeat(32),true)).rejects.toThrow('signature_invalid');
+ bindings=[current,old,old];
+ await expect(keys.refresh('3'.repeat(32),true)).rejects.toThrow('invalid_schema');
+ expect(keys.get(active).deviceId).toBe(active);
+ expect(()=>keys.get(retired)).toThrow('authentication_required');
+});
+
 test('P2 fixed rc6c private proof hashes, candidate and replay',async()=>{
  const {LegacyEquivalentPlanner}=await import('../../src/sync-v2/legacy-equivalent'),v=vector('rc6c-contracts'),p=new LegacyEquivalentPlanner(v.saved);p.receiveLegacy(v.message,null);expect(p.state).toEqual(v.afterReceive);const proof=p.planLegacyMerge(v.key);expect(proof).toEqual(v.proofExpected);expect(p.resolveLegacyMerge(v.key,proof)).toEqual(v.resultExpected);expect(p.state.rows).toEqual(v.rowsExpected);expect(()=>p.resolveLegacyMerge(v.key,proof)).toThrow(v.replayExpected);
 });
