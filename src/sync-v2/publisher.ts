@@ -344,7 +344,9 @@ export class WatchIndexPublisher {
    if(latest.status!=='unknown'||latest.response!==null)throw Error('invalid_schema');
   }
   if(plan.phase==='conflicted')throw new SyncV2Error('ref_conflict',true);
-  if(this.now()>plan.request.account.body.expiresAtMillis+30000)throw Error('publication_expired');
+  const publicationDeadline=plan.request.account.body.expiresAtMillis+30000;
+  const checkPublicationExpiry=()=>{if(this.now()>publicationDeadline)throw Error('publication_expired');};
+  checkPublicationExpiry();
   const concurrency=Math.min(6,Math.max(1,Math.floor(this.options.uploadConcurrency??1)||1));
   let dbChain=Promise.resolve();
   const withDb=<T>(fn:()=>Promise<T>):Promise<T>=>{const next=dbChain.then(fn,fn);dbChain=next.then(()=>{},()=>{});return next;};
@@ -433,7 +435,10 @@ export class WatchIndexPublisher {
     refsAfter=page.at(-1)!.oid;
    }
   }
-  await this.pending();checkBudget();let result;try{result=await this.http.publish(plan.request);}catch(error){
+  await this.pending();checkBudget();checkPublicationExpiry();let result;try{result=await this.http.publish(plan.request);}catch(error){
+   // The server checks the signed time after waiting for its write lock.
+   // Only treat a schema rejection as expiry once the local deadline also passed.
+   if(error instanceof SyncV2Error&&error.code==='invalid_schema'&&'status' in error&&error.status===400)checkPublicationExpiry();
    if(error instanceof SyncV2Error&&error.code==='ref_conflict'){const before=await this.store.readState();if(before.cloud?.pendingPublish?.requestId===plan.requestId){const next=copy(before);next.cloud.pendingPublish.phase='conflicted';await this.store.publicationUpdate(before,next);}}throw error;
   }return this.accept(plan,result);
  }

@@ -192,6 +192,39 @@ test('P2 expired unknown publication retires only its journal and preserves cand
  }finally{f.db.close();}
 });
 
+for(const timing of ['during-upload','during-submit'] as const)test('P2 publication expiry '+timing+' retires safely after its result lookup',async()=>{
+ const server=new SyntheticIndexBackend(),f=await publishingFixture(server);
+ const send=server.request.bind(server);
+ let now=100,submits=0,expire=true;
+ const publisher=new WatchIndexPublisher(f.store,f.http,crypto,{id:idKey,content:Buffer.alloc(32,0x22),version:1},()=>now);
+ server.request=async request=>{
+  const path=new URL(request.url).pathname;
+  if(path.endsWith('/account/publish')){
+   submits++;
+   if(expire&&timing==='during-submit'){
+    now=330101;
+    return {status:400,headers:{},body:jsonBytes({error:{code:'invalid_schema',retryable:false,retryAfterMillis:null,details:{}}})};
+   }
+  }
+  const response=await send(request);
+  if(expire&&timing==='during-upload'&&path.endsWith('/state-refs'))now=330101;
+  return response;
+ };
+ try{
+  await publisher.prepare('a'.repeat(32),'key',{commitOid:null,revision:'0'},'c'.repeat(32));
+  const edits=await f.store.candidatePage();
+  await expect(publisher.flush()).rejects.toThrow('publication_expired');
+  expect(submits).toBe(timing==='during-submit'?1:0);
+  expect(server.events).toBe(0);
+  await publisher.retryExpired(async()=>{});
+  expect(await f.store.candidatePage()).toEqual(edits);
+  expire=false;
+  await publisher.prepare('a'.repeat(32),'key',{commitOid:null,revision:'0'},'d'.repeat(32));
+  await publisher.flush();
+  expect(server.events).toBe(1);
+ }finally{f.db.close();}
+});
+
 test('P2 response-loss result wins over the expired publication deadline',async()=>{
  const server=new SyntheticIndexBackend(),f=await publishingFixture(server);try{await f.publisher.prepare('a'.repeat(32),'key',{commitOid:null,revision:'0'},'c'.repeat(32));server.losePublish=true;await expect(f.publisher.flush()).rejects.toThrow('synthetic_response_lost');const resumed=new WatchIndexPublisher(f.store,f.http,crypto,{id:idKey,content:Buffer.alloc(32,0x22),version:1},()=>400101);await resumed.flush();expect(server.events).toBe(1);expect(server.calls['/account/publish']).toBe(1);expect((await f.store.readState()).cloud.pendingPublish).toBe(null);}finally{f.db.close();}
 });
