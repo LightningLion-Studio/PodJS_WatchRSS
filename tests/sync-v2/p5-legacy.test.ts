@@ -14,6 +14,27 @@ test('P5 legacy cloud captures only the incoming set and never changes native ro
 test('P5 legacy local second entry cannot advance applied ACK over the first gap',async()=>{const f=await p5Fixture();try{await dirtyRollback(f);const a=await receive(f,'opaque-first','first'),b=await receive(f,'opaque-second','second');await f.control.chooseLocal((await f.control.pendingLegacyChoice(b)).proof,id());let s=await f.projection.readStableState();expect(s.pendingChoice!.inboxKeys).toEqual([a]);expect(s.applied['p5-peer']).toBeUndefined();expect((await f.db.query('SELECT title FROM memo_notes'))[0]!.title).toBe('second');await f.control.chooseLocal((await f.control.pendingLegacyChoice(a)).proof,id());s=await f.projection.readStableState();expect(s.applied['p5-peer']).toBe('opaque-second');expect(s.pendingChoice).toBeNull();}finally{f.close();}});
 test('P5 account-wide action refuses a legacy-only preview without consuming input',async()=>{const f=await p5Fixture();try{await dirtyRollback(f);const key=await receive(f,'one','incoming'),p=await f.control.pendingChoice();await expect(f.control.chooseCloud(p!.proof,id())).rejects.toThrow('legacy_choice_required');expect((await f.projection.legacyChoiceEntry(key)).entry.route).toBe('pendingChoice');expect(f.server.choiceCalls).toBe(0);}finally{f.close();}});
 
+test('a deferred local manifest leaves an accepted account-wide cloud choice resumable',async()=>{
+ const f=await p5Fixture();
+ try{
+  await dirtyRollback(f);
+  const preview=await f.control.pendingChoice();
+  f.server.onChoice=()=>f.control.setWriteGates({history_restore:true,choice_apply:false}).then(()=>{});
+  await expect(f.control.chooseCloud(preview!.proof,id())).rejects.toThrow('feature_disabled');
+  f.server.onChoice=undefined;
+  await f.control.setWriteGates({history_restore:true,choice_apply:true});
+  const before=await f.projection.readStableState();
+  expect(before.cloud.pendingCloudChoice.phase).toBe('accepted');
+  const input={peer:'local-peer',version:14 as const,cursor:'new-manifest',records:[{kind:'note' as const,logicalId:'n',value:{title:'new peer title'}}]};
+  await expect(f.projection.protectLocalInput(input)).rejects.toThrow('BUSINESS_REJECTED');
+  const after=await f.projection.readStableState();
+  expect(after).toEqual(before);
+  expect(await f.db.query('SELECT COUNT(*) AS n FROM syncv2_legacy_inbox')).toEqual([{n:0}]);
+  expect(await f.control.resumeCloudChoice()).toMatchObject({applied:true});
+  expect(f.server.choiceCalls).toBe(1);
+ }finally{f.close();}
+});
+
 for(const version of [2,14] as const)test('the choice screen applies protected book metadata before package data is available, intake '+version,async()=>{
  const f=await p5Fixture();
  try{

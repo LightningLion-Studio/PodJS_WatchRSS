@@ -21,7 +21,7 @@ import {UNOPENABLE_NOTES_SCHEMA,unopenableNotesStatements} from './note-rows';
 import {followPages,FOLLOW_PAGES_SCHEMA,type FollowPages} from './follow-pages';
 import {arrayRecordFeed,arrayStatementFeed,feedPages,type RecordFeed,type StatementFeed} from './record-feed';
 import {installBusinessRevision,businessRevision,sameBusinessRevision,stopExistingProjection,revisionDelta,addRevision,type BusinessRevision} from './business-revision';
-import {publicationCurrent,queuedReadOnly,initialState,observeAccount,legacyInputRoute,captureChoice,checkCapture,type Account,type Capture,type SyncState} from './state';
+import {publicationCurrent,queuedReadOnly,initialState,observeAccount,legacyInputRoute,captureChoice,checkCapture,choiceCurrent,type Account,type Capture,type SyncState} from './state';
 import {LEGACY_BODY_SCHEMA,WatchLegacyBody,type LegacyBodyRef,type LegacyBodySource} from './legacy-body';
 import type {GuardedLibraryStamp,LocalTransferInput} from './local-transfer-intake';
 /** open authenticates with an existing key; it must never persist a new key. */
@@ -909,6 +909,10 @@ export class WatchProjectionStore {
   const source=transfer?.source,check=transfer?.check??(()=>{}),retained={...input,body,bodyEncoding:'legacy-json',...(source?{transferBody:{size:source.size,sha256:source.sha256}}:{})};
   const hash=legacyInputHash(retained),old=(await this.db.query('SELECT input_hash FROM syncv2_legacy_inbox WHERE scope=? AND inbox_key=?',[this.scopeKey,inboxKey]))[0];
   if(old){if(old.input_hash!==hash)throw Error('idempotency_conflict');return {duplicate:true,ack:false};}
+  const choice=state.cloud?.pendingCloudChoice;
+  // The sender still owns this unacknowledged input. Defer it while the
+  // accepted account-wide choice protects a captured library revision.
+  if(input.localTransfer&&state.pendingChoice&&choice?.phase==='accepted'&&!choice.legacyKey&&choiceCurrent(state,choice))throw Error('BUSINESS_REJECTED');
   const route=this.options.localIntake&&state.pendingChoice?'pendingChoice':legacyInputRoute(state,input.entityKeys,affected),pending=route==='pendingChoice',next={...state,localChangeRevision:nextD64(state.localChangeRevision)};
   if(pending)next.pendingChoice={generation:state.rollbackGeneration,inboxKeys:[...state.pendingChoice?.inboxKeys??[],inboxKey]};
   if(source&&!pending)throw Error('choice_stale');
