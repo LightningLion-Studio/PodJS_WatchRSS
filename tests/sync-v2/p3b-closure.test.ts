@@ -54,6 +54,23 @@ test('P3B native metadata-only articles recover without substituting a different
   expect(calls).toEqual([null,null,null]);
  }finally{s.close();}
 });
+test('N07 verifies a choice recovery source without reopening the captured candidate',async()=>{
+ const s=await setup(records=>records.splice(1),false);
+ try{
+  const [article]=s.records;
+  const basis=await s.projection.readState(),candidate=await s.projection.readCandidate(article.id);
+  const witness={basis,local:new Map([[article.id,{entityKey:article.id,candidate}]]),cloud:new Map()};
+  const closures=new WatchBusinessClosure(s.projection,s.f.e,async()=>true);
+  let reads=0;
+  const readCandidate=s.projection.readCandidate.bind(s.projection);
+  s.projection.readCandidate=async id=>{reads++;return readCandidate(id);};
+  const change={id:article.id,kind:'set' as const,value:article.value};
+  expect(await closures.source([],[change],undefined,witness)).toEqual([]);
+  expect(reads).toBe(0);
+  await s.projection.controlUpdate(basis,{...basis});
+  await expect(closures.source([],[change],undefined,witness)).rejects.toThrow('choice_stale');
+ }finally{s.close();}
+});
 test('N07 a native book without a transport binding supplies an exact byte source',async()=>{
  const s=await setup(records=>{
   const book=records.find(r=>r.kind==='book');

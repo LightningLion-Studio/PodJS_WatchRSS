@@ -30,7 +30,7 @@ export async function watchSpaceV2(options:{enabled?:boolean;host:CloudHostReque
   clear:requestId=>({sql:'DELETE FROM podjs_resource_quota WHERE binding=? AND id=?',params:[binding,choiceQuotaId(requestId)]}),
  };
  const recovery=new WatchRecovery(projection,store,{
-  source:(refs,changes,native)=>closures.source(refs,changes,native),
+  source:(refs,changes,native,witness)=>closures.source(refs,changes,native,witness),
   acknowledge:(delta,read,check)=>closures.acknowledgeRecovery(delta,read,options.trustedNow,check),
   reserve:options.recovery?.reserve??reserve,
   yieldControl:async()=>{await host('runtime.delay',{milliseconds:1});},

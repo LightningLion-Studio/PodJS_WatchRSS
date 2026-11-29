@@ -13,6 +13,7 @@ import type {WatchContentEngine} from './content-engine';
 import {recoveryBusiness,type ChoiceRecoveryValue,type NativeBodySource,type RecoveryDelta} from './recovery';
 import type {CachedBody} from './space-store';
 import type {SyncState} from './state';
+import type {ChoiceWriteWitness} from './account-control';
 import type {BookState} from '../books/protocol';
 export type NativeArticleRecoveryProof=(logicalId:string,entityKey:string,expectedRevision:string|null)=>Promise<boolean|NativeBodySource>;
 export type NativeBookRecoveryProof=(book:BookState,entityKey:string,expectedRevision:string|null)=>Promise<boolean|NativeBodySource>;
@@ -90,9 +91,14 @@ export class WatchBusinessClosure {
   return {item:{entityKey:id,bodyRevision:row.bodyRevision,recipeOid:row.recipeOid,scope:this.content.remote.http.scope,kind,...(r.kind==='asset'?{parentKind:'memo'}:{}),addedAtMillis:row.addedAtMillis,addedAtSource:r.cloud.meta.addedAtSource,localBytes:row.contentBytes,...access},metadata:{businessId:r.logicalId,addedAt:row.addedAtMillis,title:r.value.title??r.value.originalFilename??''},status:'ready',plaintextSha256:body.recipe.plaintextSha256};
  }
  async recoveryValue(id:string,witness?:RecoveryRowWitness):Promise<ChoiceRecoveryValue>{const objects=new Map<string,any>(),record=await this.collect(id,undefined,false,new Set(),objects,false,undefined,undefined,witness);return {kind:record.kind,value:recoveryBusiness(record.kind,record.value),bodyRefs:[...objects.keys()].sort(),...(record.nativeBody?{nativeBody:record.nativeBody}:{})};}
- async source(refs:string[],changes:RecoveryDelta['changes'],archivedBodies?:ReadonlySet<string>){
+ async source(refs:string[],changes:RecoveryDelta['changes'],archivedBodies?:ReadonlySet<string>,witness?:ChoiceWriteWitness){
   const before=await this.projection.readState(),objects=new Map<string,any>(),seen=new Set<string>();
-  for(const change of changes)if(change.kind==='set')await this.collect(change.id,change.value,true,seen,objects,false,archivedBodies,before);
+  if(witness&&canonical(witness.basis)!==canonical(before))throw Error('choice_stale');
+  for(const change of changes)if(change.kind==='set'){
+   const local=witness?.local.get(change.id);
+   const row=local&&{state:before,candidate:local.candidate,cloud:witness?.cloud.get(change.id)?.verifiedCloud??null};
+   await this.collect(change.id,change.value,true,seen,objects,false,archivedBodies,before,row);
+  }
   const required=[...objects.keys()].sort();if(canonical(refs)!==canonical(required))throw Error('closure_incomplete');
   const after=await this.projection.readState();if(canonical(before)!==canonical(after))throw Error('choice_stale');
   return required.map(id=>objects.get(id)!);

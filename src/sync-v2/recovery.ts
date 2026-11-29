@@ -5,6 +5,7 @@ import type {Statement} from '@podjs/framework/sql-projection';
 import type {Resource} from '@podjs/framework/resource-journal';
 import {canonical,digest,jsonBytes,parseCanonicalJson,bytes,hexId,oid,exact,uint,nextD64,compareD64,type Kind} from './protocol';
 import {toWire} from './business';
+import type {ChoiceWriteWitness} from './account-control';
 import {checkCapture,type Capture,type SyncState} from './state';
 import {chunkedValues,INLINE_VALUE_BYTES,type WatchProjectionStore,type LocalCipher} from './store';
 import {CHUNKED_REF_KEY,chunkedRef} from '@podjs/framework/chunked-aead';
@@ -25,7 +26,7 @@ export interface RecoveryPort {
  yieldControl?:()=>Promise<void>;
  /** Must authenticate recipe edges/AEAD and return the exact necessary closure.
   * Raw bytes are hashed again below, before a recovery copy can be committed. */
- source:(refs:string[],changes:RecoveryDelta['changes'],archivedBodies?:ReadonlySet<string>)=>Promise<{oid:string;size:number;read:(offset:number,length:number)=>Promise<Uint8Array>}[]>;
+ source:(refs:string[],changes:RecoveryDelta['changes'],archivedBodies?:ReadonlySet<string>,witness?:ChoiceWriteWitness)=>Promise<{oid:string;size:number;read:(offset:number,length:number)=>Promise<Uint8Array>}[]>;
  /** Reserves worst-case persistent quota, released after commit or failure. */
  reserve:(bytes:number)=>Promise<()=>Promise<void>>;
  /** Both phases of a journaled cloud choice use the same quota owner. */
@@ -107,7 +108,7 @@ export class WatchRecovery {
   * changes, recovery reference and pins commit at the prepared SQL snapshot.
   * Journal validity uses only the authenticated head and local business edits.
   * This entry must be invoked only after explicit choices/cloud confirmation. */
- async applyCloud(input:{capture:Capture;local:Record<string,RecoveryValue>;cloud:Record<string,RecoveryValue>;capturedKeys?:string[];requiredRecovery?:{keys:string[];copyId:string};explicitCloudChoice:true;next:SyncState;statements:Statement[];incomingBody?:LegacyBodyRef;incomingMetadata?:true;nativeBodies?:ReadonlyMap<string,NativeBodySource>;releaseProjection?:()=>Promise<void>}){
+ async applyCloud(input:{capture:Capture;local:Record<string,RecoveryValue>;cloud:Record<string,RecoveryValue>;capturedKeys?:string[];requiredRecovery?:{keys:string[];copyId:string};explicitCloudChoice:true;next:SyncState;statements:Statement[];incomingBody?:LegacyBodyRef;incomingMetadata?:true;nativeBodies?:ReadonlyMap<string,NativeBodySource>;witness?:ChoiceWriteWitness;releaseProjection?:()=>Promise<void>}){
   if(input.explicitCloudChoice!==true)throw Error('choice_pending');const before=await this.projection.readState();checkCapture(before,input.capture);await this.checkRecords(before);
   const next={...input.next,recoveryCopies:[...before.recoveryCopies??[]],recoveryPins:[...before.recoveryPins??[]],recoveryClock:before.recoveryClock??0,recoveryEditPins:[...before.recoveryEditPins??[]]};
   // The caller cannot alter recovery references through next state.
@@ -146,7 +147,7 @@ export class WatchRecovery {
   }
   // The separately authenticated transport bytes have no cloud recipe. Every
   // ordinary recipe named by the recovery delta still requires its closure.
-  const sources=(incomingBody||input.incomingMetadata)&&!delta.bodyRefs.length?[]:await this.ports.source(delta.bodyRefs,delta.changes,new Set(native.map(body=>body.id)));if(canonical(sources.map(s=>s.oid).sort())!==canonical(delta.bodyRefs))throw Error('closure_incomplete');
+  const sources=(incomingBody||input.incomingMetadata)&&!delta.bodyRefs.length?[]:await this.ports.source(delta.bodyRefs,delta.changes,new Set(native.map(body=>body.id)),input.witness);if(canonical(sources.map(s=>s.oid).sort())!==canonical(delta.bodyRefs))throw Error('closure_incomplete');
   let worst=jsonBytes(delta).length*3+16384;for(const source of sources){uint(source.size);if(source.size>266264)throw Error('object_too_large');worst+=source.size*3+16384;}
   for(const body of native){uint(body.ref.size);hexId(body.ref.sha256,64);worst+=body.ref.size*3+16384;}
   uint(worst);

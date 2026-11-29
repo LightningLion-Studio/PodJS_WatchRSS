@@ -30,6 +30,7 @@ import {carrierBodyRevision} from './body-channel-codec';
 const clone=<T>(v:T):T=>JSON.parse(canonical(v));
 type RecordRow={entityKey:string;rowSequence:string;candidate:any;manifest?:any;row?:any;verifiedCloud?:any;metadataOnly?:true;archivedBody?:true};
 export type ChoiceWriteWitness={
+ basis:SyncState;
  local:ReadonlyMap<string,Pick<RecordRow,'entityKey'|'candidate'>>;
  cloud:ReadonlyMap<string,Pick<RecordRow,'verifiedCloud'>>;
 };
@@ -497,7 +498,7 @@ export class WatchAccountControl {
   round?.stage('write');
   // The account-wide verification already opened both snapshots under this
   // exact business revision. The legacy subset is not a complete witness.
-  const witness=legacy?undefined:{local:new Map(localRows.map(row=>[row.entityKey,row] as const)),cloud:cloudByKey};
+  const witness=legacy?undefined:{basis:s,local:new Map(localRows.map(row=>[row.entityKey,row] as const)),cloud:cloudByKey};
   const statements=decision?decision.statements:await this.prepareRecordPlan(s,await this.choiceRecords(retained?.rows??cloudRows,cloud,cloudByKey),{continueChoice:true,witness});
   let release:undefined|(()=>Promise<void>)=await this.reserveProjection(statements,intent.requestId);
   const releaseProjection=async()=>{await release?.();release=undefined;};
@@ -505,7 +506,7 @@ export class WatchAccountControl {
    if(this.o.choiceShouldYield?.())throw new CloudChoiceYielded();
    const incomingBody=legacy?.entry.transferBody as LegacyBodyRef|undefined;
    const requiredRecovery=retained?.localOnly.length?{keys:retained.localOnly,copyId:digest(['retain-unsent-notes',capture.accountOid,intent.requestId]).slice(0,32)}:undefined;
-   checkCapture(await this.o.store.readStableState(),capture);await this.o.recovery.applyCloud({capture,local,cloud,requiredRecovery,...(capturedKeys?{capturedKeys}:{}),...(incomingBody?{incomingBody}:{}),...(legacy?.entry.localTransfer&&!incomingBody?{incomingMetadata:true}:{}),explicitCloudChoice:true,next,statements,nativeBodies,releaseProjection});
+   checkCapture(await this.o.store.readStableState(),capture);await this.o.recovery.applyCloud({capture,local,cloud,requiredRecovery,...(capturedKeys?{capturedKeys}:{}),...(incomingBody?{incomingBody}:{}),...(legacy?.entry.localTransfer&&!incomingBody?{incomingMetadata:true}:{}),explicitCloudChoice:true,next,statements,nativeBodies,witness,releaseProjection});
   }finally{await releaseProjection();}
   this.verifiedChoice=undefined;
   if(!intent.legacyKey)await this.flushApplied();await this.o.store.dropInactiveCloudRows(s.cloud.current.treeRoot);return {applied:!intent.legacyKey,commit:null,...(intent.legacyKey?{discarded:true}: {})};
