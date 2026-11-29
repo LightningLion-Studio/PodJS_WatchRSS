@@ -37,6 +37,32 @@ test('P5 immediately keeping cloud reuses the rows authenticated for the same ch
   expect(f.server.acks).toHaveLength(1);
  }finally{f.close();}
 });
+test('P5 an accepted choice resumes verified rows and advances a saved write plan',async()=>{
+ const f=await p5Fixture();
+ try{
+  await dirtyRollback(f);
+  const {CloudChoiceYielded,WatchAccountControl}=await import('../../src/sync-v2/account-control');
+  const options=(f.control as any).o;
+  let shouldYield=false;
+  const control=new WatchAccountControl({...options,choiceShouldYield:()=>shouldYield,business:{...options.business,prepareFeed:f.native.prepareFeed.bind(f.native)}});
+  const preview=await control.pendingChoice();
+  await expect(control.chooseCloud(preview!.proof,id(),undefined,progress=>{if(progress.done)shouldYield=true;})).rejects.toBeInstanceOf(CloudChoiceYielded);
+  expect((await f.projection.readStableState()).pendingChoice).not.toBeNull();
+  shouldYield=false;
+  f.projection.candidatePage=async()=>{throw Error('repeated candidate scan');};
+  f.projection.cloudRows=async()=>{throw Error('repeated cloud scan');};
+  const prepare=f.projection.preparePagedProjection.bind(f.projection);let plans=0;
+  f.projection.preparePagedProjection=async(...args)=>{
+   if(++plans===1)throw Object.assign(Error('projection_preparing'),{preparation:{phase:'records',offset:32}});
+   return prepare(...args);
+  };
+  const counts:number[]=[];
+  await control.resumeCloudChoice(progress=>{counts.push(progress.done);});
+  expect(plans).toBe(2);expect(counts[0]).toBeGreaterThan(0);
+  expect((await f.projection.readStableState()).pendingChoice).toBeNull();
+  expect(f.server.choiceCalls).toBe(1);expect(f.server.acks).toHaveLength(1);
+ }finally{f.close();}
+});
 test('P5 native replacement reads unchanged candidates in bounded groups',async()=>{
  const f=await p5Fixture();
  try{

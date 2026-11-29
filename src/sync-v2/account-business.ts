@@ -22,7 +22,7 @@ import {arrayRecordFeed,feedPages,wireDigest,type RecordFeed,type StatementFeed}
 export {noteUpsert};
 export class WatchAccountBusinessSql implements AccountBusinessPort {
  constructor(private readonly db:ProjectionSql,private readonly projection:WatchProjectionStore,private readonly scope:Scope,private readonly idKey:Uint8Array,private readonly closures:Pick<WatchBusinessClosure,'recoveryValue'>,readonly verifyBody:AccountBusinessPort['verifyBody'],readonly reserve:AccountBusinessPort['reserve'],private readonly articleLocalRevision?:(id:string,entity:string)=>Promise<string|undefined>){}
- recoveryValue(id:string){return this.closures.recoveryValue(id);}
+ recoveryValue(...args:Parameters<WatchBusinessClosure['recoveryValue']>){return this.closures.recoveryValue(...args);}
  /** Additive metadata table for interaction records which have no local article
   * yet. No body materialization or identity replacement occurs. */
  async initialize(){return WatchAccountBusinessSql.initializeSchema(this.db);}

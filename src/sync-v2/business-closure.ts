@@ -12,13 +12,15 @@ import type {WatchProjectionStore} from './store';
 import type {WatchContentEngine} from './content-engine';
 import {recoveryBusiness,type ChoiceRecoveryValue,type NativeArticleSource,type RecoveryDelta} from './recovery';
 import type {CachedBody} from './space-store';
+import type {SyncState} from './state';
 export type NativeArticleRecoveryProof=(logicalId:string,entityKey:string,expectedRevision:string|null)=>Promise<boolean|NativeArticleSource>;
+export type RecoveryRowWitness={state:SyncState;candidate:any;cloud:any};
 export class WatchBusinessClosure {
  constructor(readonly projection:WatchProjectionStore,readonly content:WatchContentEngine,private readonly nativeArticleRecovery?:NativeArticleRecoveryProof){}
- private async record(id:string,cloudOnly=false,readOnly=false){
-  hexId(id,64);const state=await(readOnly?this.projection.readStableState():this.projection.readState()),current=state.cloud?.current;
-  const cloud=state.account&&current?.commitOid===state.account.oid?await this.projection.cloudRow(current.treeRoot,id):null;
-  const candidate=cloudOnly?null:await this.projection.readCandidate(id),entry=candidate??cloud;
+ private async record(id:string,cloudOnly=false,readOnly=false,captured?:SyncState,witness?:RecoveryRowWitness){
+  hexId(id,64);const state=witness?.state??captured??await(readOnly?this.projection.readStableState():this.projection.readState()),current=state.cloud?.current;
+  const cloud=state.account&&current?.commitOid===state.account.oid?(witness?witness.cloud:await this.projection.cloudRow(current.treeRoot,id)):null;
+  const candidate=cloudOnly?null:witness?.candidate??await this.projection.readCandidate(id),entry=candidate??cloud;
   if(!entry||!entry.meta||!entry.state||entry.meta.entityKey!==id||entry.state.entityKey!==id)throw Error('source_identity_missing');
   const kind:Kind=entry.meta.kind,logicalId=entry.meta.logicalId,value=fromWire(kind,entry.meta.payload,entry.state.payload);
   const businessId=kind==='article'?value.articleId:kind==='book'?value.bookId:kind==='book-reading'?value.bookId+':'+value.chapterIndex:kind==='rss-state'?value.sourceId+':'+value.articleIdHash:kind==='source'?value.url:kind==='note'?value.noteId:kind==='folder'?value.folderId:value.assetId;
@@ -48,8 +50,8 @@ export class WatchBusinessClosure {
   if(binding&&closure.item.sourceBinding!==undefined&&closure.item.sourceBinding!==binding.sourceBinding)throw Error('body_revision_changed');
   return closure;
  }
- private async collect(id:string,expected:Record<string,any>|undefined,verifyBytes:boolean,seen:Set<string>,objects:Map<string,any>,attachment=false,archivedArticles?:ReadonlySet<string>):Promise<Awaited<ReturnType<WatchBusinessClosure['record']>>&{nativeArticle?:NativeArticleSource}>{
-  const record=await this.record(id);
+ private async collect(id:string,expected:Record<string,any>|undefined,verifyBytes:boolean,seen:Set<string>,objects:Map<string,any>,attachment=false,archivedArticles?:ReadonlySet<string>,captured?:SyncState,witness?:RecoveryRowWitness):Promise<Awaited<ReturnType<WatchBusinessClosure['record']>>&{nativeArticle?:NativeArticleSource}>{
+  const record=await this.record(id,false,false,captured,witness);
   if(expected&&canonical(recoveryBusiness(record.kind,record.value))!==canonical(recoveryBusiness(record.kind,expected)))throw Error('choice_stale');
   if(!attachment&&(isBodyTombstone(record.entry)||record.kind==='article'&&record.value.deleted===true))return record;
   if(record.kind==='article'&&archivedArticles?.has(id))return record;
@@ -63,7 +65,7 @@ export class WatchBusinessClosure {
    for(const asset of [...assets].sort()){
     const assetKey=entityKey(this.content.keys.id,this.content.remote.http.scope.repoId,'asset',asset),image=await this.record(assetKey);
     if(image.kind!=='asset'||image.logicalId!==asset||image.value.assetId!==asset)throw Error('closure_incomplete');
-    await this.collect(assetKey,undefined,verifyBytes,seen,objects,true);
+    await this.collect(assetKey,undefined,verifyBytes,seen,objects,true,archivedArticles,record.state);
    }
   }else if(['article','book','asset'].includes(record.kind)){
    const closure=await this.body(record,verifyBytes);
@@ -83,10 +85,10 @@ export class WatchBusinessClosure {
   const row=r.cloud.row,body=await this.content.authenticatedClosure(id,row.bodyRevision,row.recipeOid,false),kind=r.kind==='asset'?'memo':r.kind==='book'||body.item.importedFile?'import':'rss';
   return {item:{entityKey:id,bodyRevision:row.bodyRevision,recipeOid:row.recipeOid,scope:this.content.remote.http.scope,kind,...(r.kind==='asset'?{parentKind:'memo'}:{}),addedAtMillis:row.addedAtMillis,addedAtSource:r.cloud.meta.addedAtSource,localBytes:row.contentBytes,...access},metadata:{businessId:r.logicalId,addedAt:row.addedAtMillis,title:r.value.title??r.value.originalFilename??''},status:'ready',plaintextSha256:body.recipe.plaintextSha256};
  }
- async recoveryValue(id:string):Promise<ChoiceRecoveryValue>{const objects=new Map<string,any>(),record=await this.collect(id,undefined,false,new Set(),objects);return {kind:record.kind,value:recoveryBusiness(record.kind,record.value),bodyRefs:[...objects.keys()].sort(),...(record.nativeArticle?{nativeArticle:record.nativeArticle}:{})};}
+ async recoveryValue(id:string,witness?:RecoveryRowWitness):Promise<ChoiceRecoveryValue>{const objects=new Map<string,any>(),record=await this.collect(id,undefined,false,new Set(),objects,false,undefined,undefined,witness);return {kind:record.kind,value:recoveryBusiness(record.kind,record.value),bodyRefs:[...objects.keys()].sort(),...(record.nativeArticle?{nativeArticle:record.nativeArticle}:{})};}
  async source(refs:string[],changes:RecoveryDelta['changes'],archivedArticles?:ReadonlySet<string>){
   const before=await this.projection.readState(),objects=new Map<string,any>(),seen=new Set<string>();
-  for(const change of changes)if(change.kind==='set')await this.collect(change.id,change.value,true,seen,objects,false,archivedArticles);
+  for(const change of changes)if(change.kind==='set')await this.collect(change.id,change.value,true,seen,objects,false,archivedArticles,before);
   const required=[...objects.keys()].sort();if(canonical(refs)!==canonical(required))throw Error('closure_incomplete');
   const after=await this.projection.readState();if(canonical(before)!==canonical(after))throw Error('choice_stale');
   return required.map(id=>objects.get(id)!);

@@ -57,6 +57,7 @@ import {contentHostPorts} from '@podjs/framework/content-host';
 import {localProjectionCipher,projectionSql} from './host';
 import {watchSpaceV2} from './space-runtime';
 import {nativeArticleSource} from './native-article-archive';
+import {CloudChoiceYielded} from './account-control';
 
 const UPLOAD_RESERVE_MILLIS=80_000;
 const NEXT_CHUNK_RESERVE_MILLIS=180_000;
@@ -179,7 +180,7 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
    const plain=await readArticlePlain(id);
    return plain?articleBodyRevision(entity,plain):undefined;
   });await business.initialize();
-  const control=runtime.accountControl({business,recovery:space.recovery,trustedNow:()=>clock.now(),preserveStalePublication:true,prepareArchivedBook:options.prepareArchivedBook,prepareArchivedAsset:options.prepareArchivedAsset,prepareArchivedArticle:repository.prepareArchivedArticle?.bind(repository)});
+  const control=runtime.accountControl({business,recovery:space.recovery,trustedNow:()=>clock.now(),preserveStalePublication:true,choiceShouldYield:()=>!options.singleRound&&roundDeadline!==0&&remaining()<20_000,prepareArchivedBook:options.prepareArchivedBook,prepareArchivedAsset:options.prepareArchivedAsset,prepareArchivedArticle:repository.prepareArchivedArticle?.bind(repository)});
   const recoverConflict=async()=>{
    // Confirm the same immutable request first. Only a recorded CAS rejection
    // authorizes refreshing the winning identity/account and retiring its journal.
@@ -202,7 +203,7 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
    const state=await local.store.readState();
    if(state.cloud?.pendingCloudChoice){
     if(state.cloud.pendingCloudChoice.phase==='accepted')options.extendCloudChoiceBudget?.();
-    try{await control.resumeCloudChoice(progress);}catch(error){if((error as Error).message==='choice_stale')await control.retireStaleCloudChoice();throw error;}
+    try{await control.resumeCloudChoice(progress);}catch(error){if(error instanceof CloudChoiceYielded)return {choicePaused:true};if((error as Error).message==='choice_stale')await control.retireStaleCloudChoice();throw error;}
     return;
    }
    const pending=state.cloud?.pendingPublish;if(!pending)return false;
@@ -247,6 +248,7 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
    await runtime.http.refreshClosedReadGate();
    await refreshAssets();roundSchemaVersion=await local.refreshSource();
    await runtime.refreshTrustedTime();const resumed=await flush();
+   if(resumed?.choicePaused)return {chunked:true,choicePaused:true};
    if(resumed?.uploadPaused)return {chunked:true};
    if(resumed===true){
     options.progress?.()?.stage('compare');
@@ -341,6 +343,7 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
   const synchronize=async():Promise<SyncV2RoundResult>=>{
    const result=await sync();
    if(result?.unchanged)return {completionError:result.completionError};
+   if(result?.choicePaused)return {completionError:'cloud_v2_pending',chunked:true};
    let completionError:string|null=null;
    const state=await local.store.readState();
    if(state.pendingChoice)completionError='choice_pending';
