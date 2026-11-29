@@ -103,13 +103,15 @@ test('P6-8 R0 scan: first enable rebuilds, unfinished scan resumes, complete is 
  expect(await ensureR0Scan({store,source:{},rebuild:async()=>{throw Error('no');}})).toBe('complete');
 });
 test('P6-8 local tail scan pauses between committed pages and resumes at the next page',async()=>{
- const calls:number[]=[];let next=4;
- const store={checkpoint:async()=>({phase:next===7?'complete':'tail'}),scanPage:async()=>{throw Error('unexpected full scan');},catchUpPage:async()=>{calls.push(next++);}};
+ const calls:number[]=[],scanned:number[]=[];let next=4;
+ const store={checkpoint:async()=>({phase:next===7?'complete':'tail',rows:next}),scanPage:async()=>{throw Error('unexpected full scan');},catchUpPage:async()=>{calls.push(next++);}};
  const local={store,source:{},rebuild:async()=>{throw Error('unexpected rebuild');}};
- expect(await ensureR0Scan(local,()=>next===5)).toBe('paused');
+ const report=(count:number)=>scanned.push(count);
+ expect(await ensureR0Scan(local,()=>next===5,report)).toBe('paused');
  expect(calls).toEqual([4]);
- expect(await ensureR0Scan(local,()=>false)).toBe('resumed');
+ expect(await ensureR0Scan(local,()=>false,report)).toBe('resumed');
  expect(calls).toEqual([4,5,6]);
+ expect(scanned).toEqual([4,5,5,6]);
 });
 test('P6-9 book/asset body resolver keeps the placeholder',async()=>{expect(await placeholderBodyResolver({},null)).toBeNull();});
 

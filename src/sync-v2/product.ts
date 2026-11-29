@@ -72,13 +72,14 @@ export async function receiveRepoIdentity(options:{fetched:RepoIdentityFetch|Rep
 
 /** 26.3 P6-8: first enable runs the R0 full scan; an unfinished scan resumes
  * page by page from its durable checkpoint (no restart, local data kept). */
-export async function ensureR0Scan(local:{store:{checkpoint():Promise<{phase:string}|null>;scanPage(source:any):Promise<unknown>;catchUpPage(source:any):Promise<unknown>};source:unknown;rebuild():Promise<void>},shouldPause?:()=>boolean){
- const first=await local.store.checkpoint();if(first?.phase==='complete')return 'complete' as const;
- if(!first){await local.rebuild();return 'scanned' as const;}
- for(;;){
-  const cp=await local.store.checkpoint();if(!cp||cp.phase==='complete')break;
+export async function ensureR0Scan(local:{store:{checkpoint():Promise<{phase:string;rows?:number;dirtyFrom?:string}|null>;scanPage(source:any):Promise<unknown>;catchUpPage(source:any):Promise<unknown>};source:unknown;rebuild():Promise<void>},shouldPause?:()=>boolean,scannedRows?:(rows:number)=>void){
+ let cp=await local.store.checkpoint();if(cp?.phase==='complete')return 'complete' as const;
+ if(!cp){await local.rebuild();return 'scanned' as const;}
+ while(cp&&cp.phase!=='complete'){
+  if(cp.rows!==undefined&&cp.dirtyFrom===undefined)scannedRows?.(cp.rows);
   if(shouldPause?.())return 'paused' as const;
   if(cp.phase==='tail')await local.store.catchUpPage(local.source);else await local.store.scanPage(local.source);
+  cp=await local.store.checkpoint();
  }
  return 'resumed' as const;
 }

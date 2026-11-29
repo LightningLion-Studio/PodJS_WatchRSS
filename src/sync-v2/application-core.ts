@@ -238,9 +238,11 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
   };
   const scanLocalChanges=async()=>{
    const shouldPause=()=>roundDeadline!==0&&remaining()<20_000;
-   if(await ensureR0Scan(local,shouldPause)==='paused')return false;
+   let shown=0;
+   const report=(rows:number)=>{if(rows>shown){options.progress?.()?.advance(rows-shown);shown=rows;}};
+   if(await ensureR0Scan(local,shouldPause,report)==='paused')return false;
    const checkpoint=await local.store.beginTailWindow();
-   return checkpoint.phase!=='tail'||await ensureR0Scan(local,shouldPause)!=='paused';
+   return checkpoint.phase!=='tail'||await ensureR0Scan(local,shouldPause,report)!=='paused';
   };
   let roundSchemaVersion=-1;
   const round=async(continuationReserve:number)=>{
