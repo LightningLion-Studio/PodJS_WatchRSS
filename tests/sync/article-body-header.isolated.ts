@@ -14,7 +14,7 @@ import {article,parseUri} from './ble-v2-fixture';
 const b64=(b:Uint8Array)=>Buffer.from(b).toString('base64'),unb64=(s:string)=>new Uint8Array(Buffer.from(s,'base64'));
 const files=new Map<string,Uint8Array>();let serial=0,smallSupported=true,invalid=false;
 const gzip=(bytes:Uint8Array)=>{const zipped=new Uint8Array(gzipSync(bytes,{level:6}));zipped[4]=17;zipped[9]=0;if(invalid)zipped[3]=2;return zipped;};
-const temp=(bytes=new Uint8Array())=>{const path='cloud-crypto/.pod-write-test'+(++serial)+'.part';files.set(path,bytes);return {path,size:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')};};
+const temp=(bytes:Uint8Array=new Uint8Array())=>{const path='cloud-crypto/.pod-write-test'+(++serial)+'.part';files.set(path,bytes);return {path,size:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')};};
 const fileChunks={createTemp:async()=>temp(),append:async(path:string,data:string,offset:number)=>{const old=files.get(path)!,part=unb64(data);expect(offset).toBe(old.length);const bytes=new Uint8Array(old.length+part.length);bytes.set(old);bytes.set(part,old.length);files.set(path,bytes);return {size:bytes.length};},read:async(path:string,offset:number,maxBytes:number)=>{const bytes=files.get(path)!;return {size:bytes.length,offset,dataBase64:b64(bytes.subarray(offset,offset+maxBytes))};},remove:async(path:string)=>{files.delete(path);},gzipBytes:async(data:string)=>{if(!smallSupported)throw Error('unknown method');return {dataBase64:b64(gzip(unb64(data)))};},gzip:async(path:string)=>temp(gzip(files.get(path)!))};
 // The foreground adapter now sends owned bytes; the headless legacy host fixture
 // intentionally retains its original Base64 methods below.
