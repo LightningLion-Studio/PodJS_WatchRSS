@@ -10,7 +10,7 @@ import {sha256Hex} from '@podjs/framework/crypto';
 import {fromWire,toWire} from './business';
 import type {WatchProjectionStore,SourceRecord} from './store';
 import type {SyncState} from './state';
-import type {AccountBusinessPort} from './account-control';
+import type {AccountBusinessPort,ChoiceWriteWitness} from './account-control';
 import type {WatchBusinessClosure} from './business-closure';
 import {nativeTrim} from '../sync/local-manifest';
 import {deviceOrder} from '../sync/saved-state';
@@ -31,12 +31,12 @@ export class WatchAccountBusinessSql implements AccountBusinessPort {
  /** R4: the same statements as `prepare`, produced page by page. Each run reads
   * the records twice and the candidates once; across records it keeps only
   * identities and the small source/article/reading facts later steps need. */
- prepareFeed(feed:RecordFeed,before:SyncState):StatementFeed{return {run:()=>this.statements(feed,before)};}
+ prepareFeed(feed:RecordFeed,before:SyncState,witness?:ChoiceWriteWitness):StatementFeed{return {run:()=>this.statements(feed,before,undefined,witness)};}
  private async rssMatches(targets:readonly {sourceId:string;articleIdHash:string}[],sources:readonly SourceRecord[]){
   const matched=new Map<string,number[]>();
   if(!targets.length)return matched;
   const requested=new Set(targets.map(v=>v.sourceId+':'+v.articleIdHash)),wantedSources=new Set(targets.map(v=>v.sourceId));
-  const aliases=new Map<string,Set<string>>(),byUrl=new Map<string,string[]>();
+  const aliases=new Map<string,Set<string>>(),channels=new Map<number,string[]>();
   for(const {value} of sources){
    if(typeof value.sourceId!=='string')continue;
    const ids=aliases.get(value.url)??new Set<string>();ids.add(value.sourceId);aliases.set(value.url,ids);
@@ -44,27 +44,38 @@ export class WatchAccountBusinessSql implements AccountBusinessPort {
   const sha=async(b:Uint8Array)=>sha256Hex(b);
   let after=0;
   for(;;){
-   const page=await this.db.query('SELECT a.id,a.link,a.guid,a.dedup_key,c.url FROM articles a JOIN channels c ON c.id=a.channel_id WHERE a.id>? ORDER BY a.id LIMIT 128',[after]);
-   if(!page.length)return matched;
-   for(const a of page){
-    const url=String(a.url);
-    let ids=byUrl.get(url);
-    if(!ids){
-     const primary=isLocalOnlyRssSource(url)?null:await rssSourceKey(url,sha);
-     ids=primary?[...new Set([primary,...(aliases.get(url)??[])])].filter(id=>wantedSources.has(id)):[];
-     byUrl.set(url,ids);
-    }
-    if(!ids.length)continue;
-    const article=await rssArticleId({link:String(a.link??''),guid:a.guid===null?null:String(a.guid),dedupKey:/^[a-f0-9]{64}$/.test(String(a.dedup_key))?String(a.dedup_key):undefined},sha);
-    const hash=sha256Hex(bytes(article));
-    for(const id of ids){
-     const key=id+':'+hash;
-     if(!requested.has(key))continue;
-     const items=matched.get(key)??[];items.push(Number(a.id));matched.set(key,items);
-    }
+   const page=await this.db.query('SELECT id,url FROM channels WHERE id>? ORDER BY id LIMIT 128',[after]);
+   if(!page.length)break;
+   for(const channel of page){
+    const url=String(channel.url);
+    if(isLocalOnlyRssSource(url))continue;
+    const primary=await rssSourceKey(url,sha);
+    const ids=[...new Set([primary,...(aliases.get(url)??[])])].filter(id=>wantedSources.has(id));
+    if(ids.length)channels.set(Number(channel.id),ids);
    }
    after=Number(page.at(-1)!.id);
   }
+  const channelIds=[...channels.keys()];
+  for(let offset=0;offset<channelIds.length;offset+=128){
+   const ids=channelIds.slice(offset,offset+128),marks=ids.map(()=>'?').join(',');
+   after=0;
+   for(;;){
+    const page=await this.db.query(`SELECT a.id,a.link,a.guid,a.dedup_key,a.channel_id FROM articles a
+     WHERE a.channel_id IN (${marks}) AND a.id>? ORDER BY a.id LIMIT 128`,[...ids,after]);
+    if(!page.length)break;
+    for(const a of page){
+     const article=await rssArticleId({link:String(a.link??''),guid:a.guid===null?null:String(a.guid),dedupKey:/^[a-f0-9]{64}$/.test(String(a.dedup_key))?String(a.dedup_key):undefined},sha);
+     const hash=sha256Hex(bytes(article));
+     for(const id of channels.get(Number(a.channel_id))!){
+      const key=id+':'+hash;
+      if(!requested.has(key))continue;
+      const items=matched.get(key)??[];items.push(Number(a.id));matched.set(key,items);
+     }
+    }
+    after=Number(page.at(-1)!.id);
+   }
+  }
+  return matched;
  }
  /** The old native snapshot is already applied. Sources with cascading deletes
   * and RSS state that resolves across articles still use the complete feed. */
@@ -78,21 +89,21 @@ export class WatchAccountBusinessSql implements AccountBusinessPort {
   for await(const page of this.statements(feed,before,retired))out.push(...page);
   return out;
  }
- private async *statements(feed:RecordFeed,before:SyncState,deltaRetired?:ReadonlySet<string>):AsyncGenerator<Statement[]>{
+ private async *statements(feed:RecordFeed,before:SyncState,deltaRetired?:ReadonlySet<string>,witness?:ChoiceWriteWitness):AsyncGenerator<Statement[]>{
   const statements:Statement[]=[],unchanged=new Set<string>(),facts=feed.facts,count=facts.length;
   let keepsArticleBody=false;
   const sources=facts.flatMap(f=>f.source?[f.source]:[]),articles=facts.filter(f=>f.kind==='article'),readings=facts.filter(f=>f.kind==='book-reading');
   const current=before.cloud?.current,unchangedArticleRecipes=new Map<string,string>();
   const cloudArticleRevision=async(id:string,entity:string,contentHash:unknown):Promise<string|undefined>=>{
    if(!this.articleLocalRevision||!current||current.commitOid!==before.account?.oid)return;
-   const cloud=await this.projection.cloudRow(current.treeRoot,entity);
+   const cloud=witness?witness.cloud.get(entity)?.verifiedCloud:await this.projection.cloudRow(current.treeRoot,entity);
    if(cloud?.meta.kind==='article'&&cloud.meta.logicalId===id&&cloud.meta.payload.contentHash===contentHash&&!cloud.row.deleted)return cloud.row.bodyRevision??undefined;
   };
   for(let at=0;at<facts.length;at+=32){
    const page=facts.slice(at,at+32).map(f=>({f,entity:entityKey(this.idKey,this.scope.repoId,f.kind,f.logicalId)}));
-   const prior=new Map((await this.projection.candidateBatch(page.map(r=>r.entity))).map(r=>[r.entityKey,r.candidate]));
+   const prior=witness?.local??new Map((await this.projection.candidateBatch(page.map(r=>r.entity))).map(r=>[r.entityKey,r]));
    for(const {f,entity} of page){
-    const c=prior.get(entity);
+    const c=prior.get(entity)?.candidate;
     if(!c||c.meta.kind!==f.kind||c.meta.logicalId!==f.logicalId||wireDigest(f.kind,{meta:c.meta.payload,state:c.state.payload})!==f.wire)continue;
     unchanged.add(f.kind+'\0'+f.logicalId);
     if(f.kind==='article'){
@@ -103,16 +114,22 @@ export class WatchAccountBusinessSql implements AccountBusinessPort {
   }
   const removed:SourceRecord[]=[];
   if(!deltaRetired){
-   const incoming=new Set(feed.keys);let after='';
-   for(;;){
-    const keys=await this.projection.candidateKeys(after);
-    if(!keys.length)break;
-    const missing=keys.filter(key=>!incoming.has(key));
-    for(let at=0;at<missing.length;at+=32)for(const r of await this.projection.candidateBatch(missing.slice(at,at+32))){
-     const c=r.candidate,v=c.meta.kind==='book-reading'?fromWire(c.meta.kind,c.meta.payload,c.state.payload):null;
-     removed.push({kind:c.meta.kind,logicalId:c.meta.logicalId,value:v?{bookId:v.bookId,chapterIndex:v.chapterIndex}:{}});
+   const incoming=new Set(feed.keys);
+   const remove=(c:Awaited<ReturnType<WatchProjectionStore['candidatePage']>>[number]['candidate'])=>{
+    const v=c.meta.kind==='book-reading'?fromWire(c.meta.kind,c.meta.payload,c.state.payload):null;
+    removed.push({kind:c.meta.kind,logicalId:c.meta.logicalId,value:v?{bookId:v.bookId,chapterIndex:v.chapterIndex}:{}});
+   };
+   if(witness){
+    for(const [key,row] of witness.local)if(!incoming.has(key))remove(row.candidate);
+   }else{
+    let after='';
+    for(;;){
+     const keys=await this.projection.candidateKeys(after);
+     if(!keys.length)break;
+     const missing=keys.filter(key=>!incoming.has(key));
+     for(let at=0;at<missing.length;at+=32)for(const row of await this.projection.candidateBatch(missing.slice(at,at+32)))remove(row.candidate);
+     after=keys.at(-1)!;
     }
-    after=keys.at(-1)!;
    }
   }
   if(!removed.length&&unchanged.size===count&&!unchangedArticleRecipes.size)return;

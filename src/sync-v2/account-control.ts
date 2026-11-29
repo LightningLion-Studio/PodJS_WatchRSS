@@ -29,6 +29,10 @@ import type {BookState} from '../books/protocol';
 import {carrierBodyRevision} from './body-channel-codec';
 const clone=<T>(v:T):T=>JSON.parse(canonical(v));
 type RecordRow={entityKey:string;rowSequence:string;candidate:any;manifest?:any;row?:any;verifiedCloud?:any;metadataOnly?:true;archivedBody?:true};
+export type ChoiceWriteWitness={
+ local:ReadonlyMap<string,Pick<RecordRow,'entityKey'|'candidate'>>;
+ cloud:ReadonlyMap<string,Pick<RecordRow,'verifiedCloud'>>;
+};
 type CachedChoiceRows={rowBasis:string;local:RecordRow[];cloud:RecordRow[]};
 type ChoiceVerification={requestId:string;rows:CachedChoiceRows;page:number;localAt:number;cloudAt:number;local:Record<string,RecoveryValue>;cloud:Record<string,RecoveryValue>;nativeBodies:Map<string,NativeBodySource>};
 const choiceRowBasis=(s:SyncState)=>canonical([s.businessRevision??null,s.cloud?.current??null,s.cloud?.unopenableNotes??null]);
@@ -41,7 +45,7 @@ export interface AccountBusinessPort {
   * WatchProjectionStore's CAS, never inside this callback. */
  prepare(records:SourceRecord[],before:SyncState):Promise<Statement[]>;
  /** R4: the same statements as a replayable feed over a replayable record feed. */
- prepareFeed?(records:RecordFeed,before:SyncState):StatementFeed;
+ prepareFeed?(records:RecordFeed,before:SyncState,witness?:ChoiceWriteWitness):StatementFeed;
  prepareDelta?(records:SourceRecord[],before:SyncState):Promise<Statement[]|null>;
  /** Authenticated complete local recovery closure, including note attachments. */
  recoveryValue(entityKey:string,witness?:RecoveryRowWitness):Promise<ChoiceRecoveryValue>;
@@ -248,7 +252,7 @@ export class WatchAccountControl {
    out.push({...r,manifest:tombstoneBodyDescription(r.candidate,current)});
   }return out;
  }
- private async prepareRecordPlan(state:SyncState,records:SourceRecord[],{effects=[],basis=state,after=[],continueChoice=false}:{effects?:Statement[];basis?:SyncState;after?:Statement[];continueChoice?:boolean}={}){
+ private async prepareRecordPlan(state:SyncState,records:SourceRecord[],{effects=[],basis=state,after=[],continueChoice=false,witness}:{effects?:Statement[];basis?:SyncState;after?:Statement[];continueChoice?:boolean;witness?:ChoiceWriteWitness}={}){
   const business=this.o.business,store=this.o.store;
   if(!business.prepareFeed)return store.prepareAccountProjection(state,records,[...effects,...await business.prepare(records,basis),...after]);
   const hash=store.inputHasher(),byKey=new Map<string,SourceRecord>(),keys:string[]=[],facts:RecordFact[]=[];
@@ -263,7 +267,7 @@ export class WatchAccountControl {
   const inputHash=hash.finish(),binding=digest(['explicit',inputHash,digest(effects),digest(basis),...(after.length?[digest(after)]:[])]);
   const prepare=()=>store.preparePagedProjection(state,async()=>{
    const feed:RecordFeed={keys,facts,inputHash,read:async(at,n)=>records.slice(at,at+n)};
-   const native=business.prepareFeed!(feed,basis);
+   const native=business.prepareFeed!(feed,basis,witness);
    return {records:feed,business:{async *run(){if(effects.length)yield effects;yield* native.run();if(after.length)yield after;}}};
   },async keys=>keys.map(k=>byKey.get(k)!),{},binding);
   let checkpoint:string|undefined;
@@ -491,7 +495,10 @@ export class WatchAccountControl {
   if(this.o.choiceShouldYield?.())throw new CloudChoiceYielded();
   // Verify recovery before spending time or quota on the replacement plan.
   round?.stage('write');
-  const statements=decision?decision.statements:await this.prepareRecordPlan(s,await this.choiceRecords(retained?.rows??cloudRows,cloud,cloudByKey),{continueChoice:true});
+  // The account-wide verification already opened both snapshots under this
+  // exact business revision. The legacy subset is not a complete witness.
+  const witness=legacy?undefined:{local:new Map(localRows.map(row=>[row.entityKey,row] as const)),cloud:cloudByKey};
+  const statements=decision?decision.statements:await this.prepareRecordPlan(s,await this.choiceRecords(retained?.rows??cloudRows,cloud,cloudByKey),{continueChoice:true,witness});
   let release:undefined|(()=>Promise<void>)=await this.reserveProjection(statements,intent.requestId);
   const releaseProjection=async()=>{await release?.();release=undefined;};
   try{

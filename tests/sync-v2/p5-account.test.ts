@@ -56,9 +56,13 @@ test('P5 an accepted choice resumes verified rows and advances a saved write pla
    if(++plans===1)throw Object.assign(Error('projection_preparing'),{preparation:{phase:'records',offset:32}});
    return prepare(...args);
   };
+  const candidateBatch=f.projection.candidateBatch.bind(f.projection);
+  let reopenedCandidates=0;
+  f.projection.candidateBatch=keys=>{reopenedCandidates+=keys.length;return candidateBatch(keys);};
   const counts:number[]=[];
   await control.resumeCloudChoice(progress=>{counts.push(progress.done);});
   expect(plans).toBe(2);expect(counts[0]).toBeGreaterThan(0);
+  expect(reopenedCandidates).toBe(0);
   expect((await f.projection.readStableState()).pendingChoice).toBeNull();
   expect(f.server.choiceCalls).toBe(1);expect(f.server.acks).toHaveLength(1);
  }finally{f.close();}
@@ -93,9 +97,17 @@ test('P5 native replacement resolves RSS interactions in a shared scan',async()=
    return {kind:'rss-state' as const,logicalId:sourceId+':'+articleIdHash,value:{sourceId,articleIdHash,isRead:true,readingPositionChangedAt:1}};
   }));
   const before=await f.projection.readStableState();
+  const query=f.db.query.bind(f.db);
+  const scanned:number[]=[];
+  f.db.query=async(sql,params)=>{
+   const rows=await query(sql,params);
+   if(sql.startsWith('SELECT a.id,a.link,a.guid,a.dedup_key'))scanned.push(...rows.map(row=>Number(row.id)));
+   return rows;
+  };
   const actions=await f.native.prepare(records,before);
   expect(actions.filter(s=>s.sql==='UPDATE articles SET is_read=?,reading_progress=? WHERE id=?').map(s=>s.params?.[2])).toEqual([1,2]);
-  expect(f.db.sql.filter(sql=>sql.startsWith('SELECT a.id,a.link,a.guid,a.dedup_key,c.url'))).toHaveLength(2);
+  expect(scanned).toEqual([1,2]);
+  expect(f.db.sql.filter(sql=>sql.startsWith('SELECT a.id,a.link,a.guid,a.dedup_key,a.channel_id'))).toHaveLength(2);
  }finally{f.close();}
 });
 test('P5 cloud choice commits the selected note, unpublished local edit, recovery and ACK',async()=>{
