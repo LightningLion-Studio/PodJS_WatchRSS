@@ -4,6 +4,7 @@ import {p5Fixture,dirtyRollback} from './p5-fixture';
 import {canonical,entityKey,parseCanonicalJson} from '../../src/sync-v2/protocol';
 import {idKey,scope} from './fixture';
 import {captureChoice} from '../../src/sync-v2/state';
+import {fromWire} from '../../src/sync-v2/business';
 const id=()=>randomBytes(16).toString('hex');
 test('P5 default closed actions preserve queue edits and pending choice',async()=>{const f=await p5Fixture();try{await dirtyRollback(f);const pending=await f.control.pendingChoice(),before=canonical(await f.projection.readState());await expect(f.make(false).chooseCloud(pending!.proof,id())).rejects.toThrow('feature_disabled');expect(canonical(await f.projection.readState())).toBe(before);expect(f.server.choiceCalls).toBe(0);}finally{f.close();}});
 test('P5 unavailable merge previews do not resolve local bodies before keeping cloud',async()=>{
@@ -33,6 +34,20 @@ test('P5 immediately keeping cloud reuses the rows authenticated for the same ch
   expect(reads).toBe(0);
   expect((await f.projection.readStableState()).pendingChoice).toBeNull();
   expect(f.server.acks).toHaveLength(1);
+ }finally{f.close();}
+});
+test('P5 native replacement reads unchanged candidates in bounded groups',async()=>{
+ const f=await p5Fixture();
+ try{
+  await f.publish();
+  const [row]=await f.projection.candidatePage();
+  const {meta,state}=row!.candidate;
+  const before=await f.projection.readStableState();
+  const reads:number[]=[];
+  const candidateBatch=f.projection.candidateBatch.bind(f.projection);
+  f.projection.candidateBatch=keys=>{reads.push(keys.length);return candidateBatch(keys);};
+  expect(await f.native.prepare([{kind:meta.kind,logicalId:meta.logicalId,value:fromWire(meta.kind,meta.payload,state.payload)}],before)).toEqual([]);
+  expect(reads).toEqual([1]);
  }finally{f.close();}
 });
 test('P5 cloud choice commits the selected note, unpublished local edit, recovery and ACK',async()=>{

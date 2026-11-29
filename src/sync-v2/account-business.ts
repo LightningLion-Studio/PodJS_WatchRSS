@@ -54,14 +54,17 @@ export class WatchAccountBusinessSql implements AccountBusinessPort {
    const cloud=await this.projection.cloudRow(current.treeRoot,entity);
    if(cloud?.meta.kind==='article'&&cloud.meta.logicalId===id&&cloud.meta.payload.contentHash===contentHash&&!cloud.row.deleted&&cloud.row.recipeOid)return cloud.row.bodyRevision;
   };
-  for(const f of facts){
-   const id=f.kind+'\0'+f.logicalId,entity=entityKey(this.idKey,this.scope.repoId,f.kind,f.logicalId);
-   const c=await this.projection.readCandidate(entity);
-   if(!c||c.meta.kind!==f.kind||c.meta.logicalId!==f.logicalId||wireDigest(f.kind,{meta:c.meta.payload,state:c.state.payload})!==f.wire)continue;
-   unchanged.add(id);
-   if(f.kind==='article'){
-    const revision=await cloudArticleRevision(f.logicalId,entity,c.meta.payload.contentHash);
-    if(revision)unchangedArticleRecipes.set(f.logicalId,revision);
+  for(let at=0;at<facts.length;at+=32){
+   const page=facts.slice(at,at+32).map(f=>({f,entity:entityKey(this.idKey,this.scope.repoId,f.kind,f.logicalId)}));
+   const prior=new Map((await this.projection.candidateBatch(page.map(r=>r.entity))).map(r=>[r.entityKey,r.candidate]));
+   for(const {f,entity} of page){
+    const c=prior.get(entity);
+    if(!c||c.meta.kind!==f.kind||c.meta.logicalId!==f.logicalId||wireDigest(f.kind,{meta:c.meta.payload,state:c.state.payload})!==f.wire)continue;
+    unchanged.add(f.kind+'\0'+f.logicalId);
+    if(f.kind==='article'){
+     const revision=await cloudArticleRevision(f.logicalId,entity,c.meta.payload.contentHash);
+     if(revision)unchangedArticleRecipes.set(f.logicalId,revision);
+    }
    }
   }
   const removed:SourceRecord[]=[];
