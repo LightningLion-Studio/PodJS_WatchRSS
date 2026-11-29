@@ -58,6 +58,7 @@ export interface SyncV2UiStateOptions {
  productErrors?:boolean;
  bodyError?:()=>string|null;
  missingNoteAssets?:()=>boolean;
+ choiceDiagnostic?:(value:string)=>void;
  /** The opened runtime, or null when Sync v2 is not open on this device. */
  runtime:SyncV2RuntimeHandle|null;
  /** The WatchAccountControl created through runtime.accountControl(...). */
@@ -155,7 +156,7 @@ export class WatchSyncV2UiState {
  });}
  private async choiceView(state:SyncState){
   const key=state.pendingChoice?.inboxKeys[0];
-  if(key===undefined)return {view:await this.o.control!.pendingChoice(),legacyPreview:undefined};
+  if(key===undefined)return {view:await this.o.control!.pendingChoice(this.o.choiceDiagnostic),legacyPreview:undefined};
   const view=await this.o.control!.pendingLegacyChoice(key);
   return {view,legacyPreview:view.legacyPreview};
  }

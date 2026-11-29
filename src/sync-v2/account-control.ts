@@ -57,7 +57,7 @@ export interface AccountControlOptions {
  prepareArchivedBook?:(book:BookState,archive:LegacyBodyArchive)=>Promise<Statement[]>;
 }
 export class WatchAccountControl {
- private plans=new WeakMap<object,{capture:Capture;local:RecordRow[];cloud:RecordRow[];merge:any;mergedRows?:RecordRow[];release?:()=>Promise<void>;legacyKey?:string;legacyHash?:string;legacyMerge?:any;applyPlan?:import('@podjs/framework/sql-program').SqlProgramRef}>();
+ private plans=new WeakMap<object,{capture:Capture;local:RecordRow[];cloud:RecordRow[];localBodiesReady:boolean;merge:any;mergedRows?:RecordRow[];release?:()=>Promise<void>;legacyKey?:string;legacyHash?:string;legacyMerge?:any;applyPlan?:import('@podjs/framework/sql-program').SqlProgramRef}>();
  private activePreview?:object;
  private cloudChoiceResume?:ReturnType<WatchAccountControl['resumeCloudChoiceOnce']>;
  constructor(private readonly o:AccountControlOptions){}
@@ -108,34 +108,54 @@ export class WatchAccountControl {
  }
  private manifest(row:any){return Object.fromEntries(['bodyRevision','promiseId','recipeOid','opaqueContentId','contentBytes'].map(k=>[k,row[k]]));}
  private model(rows:RecordRow[]){return Object.fromEntries(rows.map(r=>[r.entityKey,{identity:r.candidate.meta.logicalId,...r.candidate.meta.payload,...r.candidate.state.payload}]));}
- private merge(s:SyncState,local:RecordRow[],cloud:RecordRow[],editBases:Record<string,any>){
+ private merge(s:SyncState,local:RecordRow[],cloud:RecordRow[],editBases:Record<string,any>,checkBodies=true){
   const localMap=new Map(local.map(r=>[r.entityKey,r])),l=this.model(local),c=this.model(cloud),base=s.editBase.accountOid===s.account?.oid?clone(c):clone(editBases),creates=new Set<string>(s.cloud?.editCreates??[]),ops:any[]=[];
   for(const id of new Set([...Object.keys(l),...Object.keys(base)])){
    if(canonical(l[id]??null)===canonical(base[id]??null))continue;
    if(!base[id]&&canonical(l[id]??null)===canonical(c[id]??null))continue;
    const fields=Object.keys(l[id]??{}).filter(k=>k!=='identity'&&!(localMap.get(id)?.candidate.meta.kind==='note'&&['plainText','contentHash','baseContentHash','baseMarkdown','updatedAt','modifiedBy'].includes(k))&&canonical(l[id][k])!==canonical(base[id]?.[k]??null));
-   const row=localMap.get(id),hasBody=row&&!isBodyTombstone(row.candidate)&&['article','book','asset'].includes(row.candidate.meta.kind),complete=!hasBody||!!row?.manifest?.recipeOid;
+   const row=localMap.get(id),hasBody=row&&!isBodyTombstone(row.candidate)&&['article','book','asset'].includes(row.candidate.meta.kind),complete=!checkBodies||!hasBody||!!row?.manifest?.recipeOid;
    if(!base[id]&&!creates.has(id))return {canMerge:false,reason:'missing_base'};
    ops.push({id,kind:!base[id]?'create':!l[id]||l[id].deleted?'delete':'update',fields,complete});
   }
   return canMerge({base,local:l,cloud:c,ops,noteConflictGenerations:{base:s.editBase.generation,local:s.editBase.generation,cloud:s.rollbackGeneration}});
  }
+ private async describeChoiceBodies(local:RecordRow[],cloud:RecordRow[]){
+  const cloudMap=new Map(cloud.map(r=>[r.entityKey,r]));
+  for(const entry of local){
+   const existing=cloudMap.get(entry.entityKey),tombstone=tombstoneBodyDescription(entry.candidate,existing);
+   if(tombstone)entry.manifest=tombstone;
+   else if(this.o.resolveBody)entry.manifest=await this.o.resolveBody(entry,existing);
+   else if(existing&&canonical(entry.candidate.meta.payload)===canonical(existing.candidate.meta.payload))entry.manifest=existing.manifest;
+  }
+ }
  /** Private process-local handle; copied/replayed handles are never trusted. */
- async pendingChoice(){
+ async pendingChoice(diagnostic?:(value:string)=>void){
+  const started=Date.now();
+  const report=(phase:'start'|'local'|'cloud'|'ready',rows?:number)=>diagnostic?.(JSON.stringify({event:'preview',phase,durationMillis:Date.now()-started,...(rows===undefined?{}:{rows})}));
+  report('start');
   if(this.activePreview)await this.closePreview(this.activePreview);
   if(!this.o.preserveStalePublication||(await this.o.store.readState()).cloud?.preparingPublication)await this.o.publisher.detachPublication?.();let state=await this.o.store.readState();if(!state.pendingChoice)return null;
   // An audit-only cloud intent cannot authorize a newer local window. Reopening
   // retires only that stale intent, so every choice remains available again.
   if(await this.retireStaleCloudChoice())state=await this.o.store.readState();
   const cp=await this.o.store.checkpoint();if(cp?.phase!=='complete'||!sameBusinessRevision(cp.businessRevision,state.businessRevision))throw Error('projection_incomplete');
-  const capture=captureChoice(state,currentAccount(state)),local=await this.local(),cloud=await this.cloud(state),cloudMap=new Map(cloud.map(r=>[r.entityKey,r]));
-  for(const entry of local){const existing=cloudMap.get(entry.entityKey),tombstone=tombstoneBodyDescription(entry.candidate,existing);if(tombstone)entry.manifest=tombstone;else if(this.o.resolveBody)entry.manifest=await this.o.resolveBody(entry,existing);else if(existing&&canonical(entry.candidate.meta.payload)===canonical(existing.candidate.meta.payload))entry.manifest=existing.manifest;}
-  let merge=state.pendingChoice!.inboxKeys.length?{canMerge:false,reason:'missing_base'}:this.merge(state,local,cloud,await this.o.store.editBases(state)),mergedRows:RecordRow[]|undefined,release:(()=>Promise<void>)|undefined;
+  const capture=captureChoice(state,currentAccount(state)),local=await this.local();
+  report('local',local.length);
+  const cloud=await this.cloud(state);
+  report('cloud',cloud.length);
+  const legacy=state.pendingChoice!.inboxKeys.length>0,bases=legacy?{}:await this.o.store.editBases(state);
+  let merge=legacy?{canMerge:false,reason:'missing_base'}:this.merge(state,local,cloud,bases,false),mergedRows:RecordRow[]|undefined,release:(()=>Promise<void>)|undefined;
+  const localBodiesReady=legacy||merge.canMerge;
+  // A failed comparison cannot become mergeable by reading local originals.
+  if(localBodiesReady)await this.describeChoiceBodies(local,cloud);
+  if(merge.canMerge)merge=this.merge(state,local,cloud,bases);
   let applyPlan:import('@podjs/framework/sql-program').SqlProgramRef|undefined;
   if(merge.canMerge){try{mergedRows=this.mergedRows(merge.tree,local,cloud,await this.o.store.preparationClock(state,this.now()));const preflight=await this.prepareApply(state,mergedRows);release=preflight.release;applyPlan=preflight.plan;}catch(error){if(['choice_stale','projection_preparing'].includes((error as Error).message))throw error;const message=String(error);merge={canMerge:false,reason:/storage|quota/.test(message)?'storage_pressure':/content|closure|body_revision/.test(message)?'missing_content':'unsupported_feature'};}}
 
   if(canonical(await this.o.store.readStableState())!==canonical(state)){await release?.();throw Error('choice_stale');}
-  const proof=Object.freeze({capture,canMerge:merge.canMerge,reason:merge.canMerge?null:merge.reason});this.activePreview=proof;this.plans.set(proof,{capture,local,cloud,merge,mergedRows,release,applyPlan});return {...state.pendingChoice,accountOid:capture.accountOid,accountRevision:capture.accountRevision,selectedLocalChangeRevision:capture.localChangeRevision,...proof,proof};
+  report('ready');
+  const proof=Object.freeze({capture,canMerge:merge.canMerge,reason:merge.canMerge?null:merge.reason});this.activePreview=proof;this.plans.set(proof,{capture,local,cloud,localBodiesReady,merge,mergedRows,release,applyPlan});return {...state.pendingChoice,accountOid:capture.accountOid,accountRevision:capture.accountRevision,selectedLocalChangeRevision:capture.localChangeRevision,...proof,proof};
  }
  async closePreview(proof:object){const p=this.plans.get(proof);if(p){this.plans.delete(proof);if(!p.applyPlan||!await this.o.store.planOwned(p.applyPlan.id))await p.release?.();}}
  /** The UI can project a preview from the same rows the planner validated. */
@@ -452,7 +472,7 @@ export class WatchAccountControl {
   if(legacy?.wire!==undefined)throw Error('closure_incomplete');
   if(merge){if(!p.merge.canMerge)throw Object.assign(Error('merge_unavailable'),{reason:p.merge.reason});const checked=this.merge(s,p.local,p.cloud,await this.o.store.editBases(s));if(!checked.canMerge||canonical(checked)!==canonical(p.merge))throw Object.assign(Error('merge_unavailable'),{reason:checked.reason??'missing_base'});
    rows=p.mergedRows!;if(!rows)throw Error('merge_unavailable');
-  }
+  }else if(!p.localBodiesReady)await this.describeChoiceBodies(rows,p.cloud);
   rows=await this.retainTombstoneBodies(s,rows);
   let effects:Statement[]=[];
   if(ref){

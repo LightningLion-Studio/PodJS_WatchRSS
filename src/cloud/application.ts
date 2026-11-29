@@ -5,6 +5,7 @@ import {watchAppVersion} from '../core/app-version';
 import {playbackWork} from '../core/playback-work';
 import {cloudStatePort} from './state-sql';
 import {appLogger} from '../logs/app-logger';
+import {recordFailureDiagnostic} from './record-diagnostic';
 import {CloudVisibility} from './visibility';
 import {CloudManualHandoff,manualEpochKey,sameManualIntent} from './manual-handoff';
 import {localTransferActivity} from '../sync/local-transfer';
@@ -95,6 +96,9 @@ function start(){
      const result=await work();
      v2Current();
      return result;
+    } catch(error) {
+     if(localChoice)appLogger.w('CloudChoice',recordFailureDiagnostic(error));
+     throw error;
     } finally {
      v2Current=undefined;v2Budget=undefined;
      await host('cloud.release',{});

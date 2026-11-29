@@ -6,6 +6,20 @@ import {idKey,scope} from './fixture';
 import {captureChoice} from '../../src/sync-v2/state';
 const id=()=>randomBytes(16).toString('hex');
 test('P5 default closed actions preserve queue edits and pending choice',async()=>{const f=await p5Fixture();try{await dirtyRollback(f);const pending=await f.control.pendingChoice(),before=canonical(await f.projection.readState());await expect(f.make(false).chooseCloud(pending!.proof,id())).rejects.toThrow('feature_disabled');expect(canonical(await f.projection.readState())).toBe(before);expect(f.server.choiceCalls).toBe(0);}finally{f.close();}});
+test('P5 unavailable merge previews do not resolve local bodies before keeping cloud',async()=>{
+ const f=await p5Fixture();
+ try{
+  await dirtyRollback(f);
+  const {WatchAccountControl}=await import('../../src/sync-v2/account-control');
+  let resolved=0;
+  const control=new WatchAccountControl({...(f.control as any).o,resolveBody:async()=>{resolved++;return null;}});
+  const preview=await control.pendingChoice();
+  expect(preview?.canMerge).toBe(false);
+  expect(resolved).toBe(0);
+  await control.chooseCloud(preview!.proof,id());
+  expect((await f.projection.readStableState()).pendingChoice).toBeNull();
+ }finally{f.close();}
+});
 test('P5 cloud choice commits the selected note, unpublished local edit, recovery and ACK',async()=>{
  const f=await p5Fixture();
  try{
