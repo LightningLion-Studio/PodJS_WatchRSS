@@ -47,6 +47,7 @@ export interface AccountBusinessPort {
 }
 export interface AccountControlOptions {
  progress?:()=>import('../cloud/sync-progress').SyncProgress|undefined;
+ yieldControl?:()=>Promise<void>;
  store:WatchProjectionStore;http:SyncV2Http;reader:WatchCloudIndex;publisher:WatchIndexPublisher;
  crypto:EnvelopeCrypto&SigningPort;approved:(id:string)=>Promise<ApprovedKey>;
  author:()=>Promise<{deviceId:string;alias:string;own:{commitOid:string|null;revision:string}}>;
@@ -357,6 +358,14 @@ export class WatchAccountControl {
   // Only an unmodified native projection and the same authenticated cloud view
   // can reuse the private preview. A reopened journal reads from SQLite.
   const rows=!intent.legacyKey&&cached?.rowBasis===choiceRowBasis(s)?cached:undefined;
+  if(!rows&&!intent.legacyKey){
+   // Fail early on missing recovery closure in the first page of a reopened
+   // choice, before reading thousands of unrelated cloud records.
+   for(const row of await this.o.store.candidatePage('',32)){
+    const current=await this.o.store.cloudRow(s.cloud.current.treeRoot,row.entityKey);
+    await this.recoveryRow(row,current?await this.openable(current):undefined);
+   }
+  }
   let localRows=rows?.local??await this.local();
   const cloudRows=rows?.cloud??await this.cloud(s);
   let applyRows=cloudRows,capturedKeys:string[]|undefined,decision:Awaited<ReturnType<WatchProjectionStore['prepareLegacyDecision']>>|undefined;
@@ -384,14 +393,14 @@ export class WatchAccountControl {
   report();
   for(const r of localRows){
    if(!selected||selected.has(r.entityKey)){
-    const c=cloudByKey.get(r.entityKey),value=fromWire(r.candidate.meta.kind,r.candidate.meta.payload,r.candidate.state.payload);
-    local[r.entityKey]=c&&canonical(toWire(r.candidate.meta.kind,value))===canonical({meta:c.candidate.meta.payload,state:c.candidate.state.payload})?{kind:r.candidate.meta.kind,value,bodyRefs:[]}:legacy?{kind:r.candidate.meta.kind,value,bodyRefs:legacy.entry.bodyRefsByEntity?.[r.entityKey]??[]}:await this.o.business.recoveryValue(r.entityKey);
+    local[r.entityKey]=await this.recoveryRow(r,cloudByKey.get(r.entityKey),legacy?legacy.entry.bodyRefsByEntity?.[r.entityKey]??[]:undefined);
    }
    done++;report();
   }
   for(const r of cloudRows){
    if(!selected||selected.has(r.entityKey))cloud[r.entityKey]={kind:r.candidate.meta.kind,value:fromWire(r.candidate.meta.kind,r.candidate.meta.payload,r.candidate.state.payload),bodyRefs:[]};
    done++;report();
+   if(done%256===0)await this.o.yieldControl?.();
   }
   // Verify recovery before spending time or quota on the replacement plan.
   round?.stage('write');
@@ -404,6 +413,13 @@ export class WatchAccountControl {
    checkCapture(await this.o.store.readStableState(),capture);await this.o.recovery.applyCloud({capture,local,cloud,requiredRecovery,...(capturedKeys?{capturedKeys}:{}),...(incomingBody?{incomingBody}:{}),...(legacy?.entry.localTransfer&&!incomingBody?{incomingMetadata:true}:{}),explicitCloudChoice:true,next,statements,releaseProjection});
   }finally{await releaseProjection();}
   if(!intent.legacyKey)await this.flushApplied();await this.o.store.dropInactiveCloudRows(s.cloud.current.treeRoot);return {applied:!intent.legacyKey,commit:null,...(intent.legacyKey?{discarded:true}: {})};
+ }
+ private async recoveryRow(row:RecordRow,cloud:RecordRow|null|undefined,legacyRefs?:string[]){
+  const kind=row.candidate.meta.kind,value=fromWire(kind,row.candidate.meta.payload,row.candidate.state.payload);
+  const unchanged=cloud&&canonical(toWire(kind,value))===canonical({meta:cloud.candidate.meta.payload,state:cloud.candidate.state.payload});
+  if(unchanged||legacyRefs)return {kind,value,bodyRefs:unchanged?[]:legacyRefs!};
+  try{return await this.o.business.recoveryValue(row.entityKey);}
+  catch(error){if(error instanceof Error)Object.assign(error,{recoveryKind:kind});throw error;}
  }
 
  /** Keep unpublished memo content when selecting the account snapshot. An

@@ -3,7 +3,7 @@
 import {openV2} from './sealed';
 import {recipe} from './content-schema';
 import {signedAvailability} from './service-key';
-import {businessBodyWitness} from './body-binding';
+import {businessBodyWitness,isBodyTombstone} from './body-binding';
 import {noteAssetKeys} from '../notes/cloud-assets';
 import {conflictTexts,validateSet} from './note-conflict-set';
 import {fromWire} from './business';
@@ -33,9 +33,10 @@ export class WatchBusinessClosure {
   if(binding&&closure.item.sourceBinding!==undefined&&closure.item.sourceBinding!==binding.sourceBinding)throw Error('body_revision_changed');
   return closure;
  }
- private async collect(id:string,expected:Record<string,any>|undefined,verifyBytes:boolean,seen:Set<string>,objects:Map<string,any>){
+ private async collect(id:string,expected:Record<string,any>|undefined,verifyBytes:boolean,seen:Set<string>,objects:Map<string,any>,attachment=false){
   const record=await this.record(id);
   if(expected&&canonical(recoveryBusiness(record.kind,record.value))!==canonical(recoveryBusiness(record.kind,expected)))throw Error('choice_stale');
+  if(!attachment&&isBodyTombstone(record.entry))return record;
   if(seen.has(id))return record;seen.add(id);
   if(record.kind==='note'){
    // Note Markdown is authenticated inline state. Only its necessary image
@@ -46,7 +47,7 @@ export class WatchBusinessClosure {
    for(const asset of [...assets].sort()){
     const assetKey=entityKey(this.content.keys.id,this.content.remote.http.scope.repoId,'asset',asset),image=await this.record(assetKey);
     if(image.kind!=='asset'||image.logicalId!==asset||image.value.assetId!==asset)throw Error('closure_incomplete');
-    await this.collect(assetKey,undefined,verifyBytes,seen,objects);
+    await this.collect(assetKey,undefined,verifyBytes,seen,objects,true);
    }
   }else if(['article','book','asset'].includes(record.kind)){
    const closure=await this.body(record,verifyBytes);for(const object of closure.objects)objects.set(object.oid,object);

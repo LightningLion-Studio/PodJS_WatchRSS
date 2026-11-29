@@ -97,7 +97,7 @@ function start(){
      v2Current();
      return result;
     } catch(error) {
-     if(localChoice)appLogger.w('CloudChoice',recordFailureDiagnostic(error));
+     if(localChoice||(error as {recoveryKind?:unknown})?.recoveryKind)appLogger.w('CloudChoice',recordFailureDiagnostic(error));
      throw error;
     } finally {
      v2Current=undefined;v2Budget=undefined;

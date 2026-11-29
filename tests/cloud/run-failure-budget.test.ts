@@ -9,6 +9,8 @@ test('missing QuickJS timers and contention have fixed codes without leaking exc
  expect(JSON.parse(recordFailureDiagnostic(new ReferenceError('setTimeout is not defined'),'interactions',17))).toEqual({event:'records-failed',code:'host_timer_unavailable',name:'ReferenceError',stage:'interactions',durationMillis:17});
  expect(cloudFormatFailure(new ReferenceError('setTimeout is not defined'))).toBe('runtime');
  expect(JSON.parse(recordFailureDiagnostic(Error('Local library changed during sync snapshot'),'interactions')).code).toBe('library_busy');
+ expect(JSON.parse(recordFailureDiagnostic(Object.assign(Error('closure_incomplete'),{recoveryKind:'book'})))).toMatchObject({code:'closure_incomplete',recoveryKind:'book'});
+ expect(JSON.parse(recordFailureDiagnostic(Object.assign(Error('closure_incomplete'),{recoveryKind:'private value'})))).not.toHaveProperty('recoveryKind');
  expect(cloudFormatFailure(Object.assign(Error('private message'),{code:'library_busy'}))).toBe('concurrent-library-change');
  for(const stage of ['open','pull','interactions','reapply','flush','confirm'] as const){const event=JSON.parse(recordFailureDiagnostic(Error('PRIVATE https://private.invalid/token=secret'),stage));expect(event.code).toBe('cloud_records_'+stage+'_failed');expect(JSON.stringify(event)).not.toMatch(/PRIVATE|private.invalid|secret/);}
 });
