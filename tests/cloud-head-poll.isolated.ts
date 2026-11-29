@@ -54,7 +54,8 @@ const tokenRefreshes=()=>requests().filter(call=>call.args.url.endsWith('/watch-
 const configRequests=()=>requests().filter(call=>call.args.url.includes('/client-config?'));
 const subscribe=<T>(set:Set<(value:T)=>void>,fn:(value:T)=>void)=>{set.add(fn);return ()=>{set.delete(fn);};};
 
-mock.module('@podjs/framework/watch',()=>({lifecycle:()=>life,onLifecycleChange:(fn:(value:string)=>void)=>subscribe(lifeListeners,fn)}));
+let teenMode=false;
+mock.module('@podjs/framework/watch',()=>({kv:{get:()=>({teenMode})},lifecycle:()=>life,onLifecycleChange:(fn:(value:string)=>void)=>subscribe(lifeListeners,fn)}));
 mock.module('@podjs/framework/services',()=>({
  fileChunks:{},displayPower:{state:async()=>screen,onChange:(fn:(value:typeof screen)=>void)=>subscribe(screenListeners,fn)},
  onSqlChanged:()=>()=>{},onNetworkChange:(fn:()=>void)=>subscribe(networkListeners,fn),
@@ -159,9 +160,10 @@ mock.module('../src/cloud/runtime',()=>({createCloudRuntime:(
  },guard);
  return {service,inspectOwner:async()=>{},approvals:{state:{phase:'idle'},active:false,subscribe:()=>()=>{},setForeground(){},reset(){}}};
 }}));
-const {applicationCloudProgress,startApplicationCloudSync,stopApplicationCloudSync}=await import('../src/cloud/application');
+const {applicationCloudProgress,startApplicationCloudSync,stopApplicationCloudSync,refreshApplicationCloudMode,manualCloudSync,applicationSyncV2Ui}=await import('../src/cloud/application');
 let offStatus:()=>void;
 beforeEach(async()=>{
+ teenMode=false;
  clock=new Clock();clock.now=1000;sql=stateSqlFixture();
  Date.now=()=>clock.now;Math.random=()=>0.999_999;
  calls.length=syncTimes.length=messages.length=refreshes.length=0;
@@ -265,6 +267,7 @@ test(status+' on every head GET keeps legacy sync results and emits no extra not
  };
  const fallback=await runLegacy(true);
  offStatus();stopApplicationCloudSync();await flush();
+ teenMode=false;
  clock=new Clock();clock.now=1000;
  syncTimes.length=messages.length=calls.length=0;
  offStatus=subscribeCloudAccountStatus(()=>messages.push(readCloudAccountStatus()?.message));
@@ -790,3 +793,31 @@ for(const [random,cold,steady] of [[0,18_000,10_500],[0.999_999,20_000,12_500]] 
   expect(heads()).toHaveLength(4);
  });
 }
+
+
+test('teen mode cancels an in-flight head read and suspends manual, automatic and v2 sync until reopened',async()=>{
+ await start();
+ headResponse=deferred<void>();
+ await clock.advance(20_000);
+ expect(heads()).toHaveLength(1);
+ expect(writer).toBe(true);
+ const before=requests().length,rounds=syncTimes.length;
+ teenMode=true;
+ refreshApplicationCloudMode();
+ await flush();
+ expect(writer).toBe(false);
+ expect(calls.some(call=>call.method==='cloud.cancel')).toBe(true);
+ expect(applicationSyncV2Ui()).toBeUndefined();
+ expect((await store.read())?.watchDeviceToken).toBe(account.watchDeviceToken);
+ await expect(manualCloudSync()).rejects.toThrow('青少年模式已关闭云同步');
+ notifyLocalMemoSave();
+ await clock.advance(60_000);
+ expect(requests()).toHaveLength(before);
+ expect(syncTimes).toHaveLength(rounds);
+ headResponse=undefined;
+ teenMode=false;
+ refreshApplicationCloudMode();
+ await start();
+ expect(syncTimes.length).toBeGreaterThan(rounds);
+ expect(calls.filter(call=>call.method==='cloud.schedule')).toHaveLength(2);
+});

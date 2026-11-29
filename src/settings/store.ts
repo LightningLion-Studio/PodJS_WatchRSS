@@ -1,10 +1,13 @@
 import { kv } from "@podjs/framework/watch";
 
+import { readTeenMode, SETTINGS_KEY } from "./teen-mode-policy.ts";
+
 export const FONT_OPTIONS = Array.from({ length: 11 }, (_, i) => 12 + i * 2);
 export const CACHE_OPTIONS_MB = [512, 768, 1024, 1536, 2048, 2560, 3072, 4096] as const;
 export const MEDIA_CACHE_OPTIONS = ["关闭", "前 4 项", "全部"] as const;
 
 export interface SettingsState {
+  teenMode: boolean;
   /** Native dead setting: retain migration value without changing sync behavior. */
   phoneConnectionEnabled:boolean;
   llmProvider:string;
@@ -33,6 +36,7 @@ export interface SettingsState {
 }
 
 export const DEFAULT_SETTINGS: SettingsState = {
+  teenMode: false,
   phoneConnectionEnabled:true,llmProvider:"",llmModel:"",llmBaseUrl:"",llmSystemPrompt:"",
   llmEnabled:true,llmAutoSummarize:false,llmPromptPreset:1,llmShowTokenUsage:false,
   fontSizeSp: 14, speechRate: 1, readerAutoStart: false, readerPageMode: false, readerPageSeconds: 5, readerKeepAwake: false, readerScrollSpeed: 2, mediaVolumeControl: true, mediaVolumeGuard: false,
@@ -40,7 +44,6 @@ export const DEFAULT_SETTINGS: SettingsState = {
   syncMediaKeepAlive: false, shareUseSystem: false,
 };
 
-const KEY = "watchrss.settings";
 const valid = (value: unknown): value is SettingsState => {
   if (!value || typeof value !== "object") return false;
   const s = value as Partial<SettingsState>;
@@ -52,7 +55,7 @@ const valid = (value: unknown): value is SettingsState => {
 
 export class SettingsStore {
   constructor(private readonly storage: Pick<typeof kv, "get" | "set"> = kv) {}
-  load(): SettingsState { const value = this.storage.get<unknown>(KEY); return valid(value) ? { ...DEFAULT_SETTINGS, ...value, phoneConnectionEnabled:value.phoneConnectionEnabled??true,llmProvider:value.llmProvider??"",llmModel:value.llmModel??"",llmBaseUrl:value.llmBaseUrl??"",llmSystemPrompt:value.llmSystemPrompt??"", llmEnabled:value.llmEnabled??true,llmAutoSummarize:value.llmAutoSummarize??false,llmPromptPreset:value.llmPromptPreset??1,llmShowTokenUsage:value.llmShowTokenUsage??false, speechRate: value.speechRate ?? DEFAULT_SETTINGS.speechRate, readerAutoStart: value.readerAutoStart ?? DEFAULT_SETTINGS.readerAutoStart, readerPageMode:value.readerPageMode??DEFAULT_SETTINGS.readerPageMode, readerPageSeconds:value.readerPageSeconds??DEFAULT_SETTINGS.readerPageSeconds, readerKeepAwake: value.readerKeepAwake ?? DEFAULT_SETTINGS.readerKeepAwake, readerScrollSpeed: value.readerScrollSpeed ?? DEFAULT_SETTINGS.readerScrollSpeed } : { ...DEFAULT_SETTINGS }; }
-  save(next: SettingsState): SettingsState { if (!valid(next)) throw new Error("Invalid WatchRSS settings"); this.storage.set(KEY, next); return next; }
+  load(): SettingsState { const value = this.storage.get<unknown>(SETTINGS_KEY); return valid(value) ? { ...DEFAULT_SETTINGS, ...value, teenMode:readTeenMode(value), phoneConnectionEnabled:value.phoneConnectionEnabled??true,llmProvider:value.llmProvider??"",llmModel:value.llmModel??"",llmBaseUrl:value.llmBaseUrl??"",llmSystemPrompt:value.llmSystemPrompt??"", llmEnabled:value.llmEnabled??true,llmAutoSummarize:value.llmAutoSummarize??false,llmPromptPreset:value.llmPromptPreset??1,llmShowTokenUsage:value.llmShowTokenUsage??false, speechRate: value.speechRate ?? DEFAULT_SETTINGS.speechRate, readerAutoStart: value.readerAutoStart ?? DEFAULT_SETTINGS.readerAutoStart, readerPageMode:value.readerPageMode??DEFAULT_SETTINGS.readerPageMode, readerPageSeconds:value.readerPageSeconds??DEFAULT_SETTINGS.readerPageSeconds, readerKeepAwake: value.readerKeepAwake ?? DEFAULT_SETTINGS.readerKeepAwake, readerScrollSpeed: value.readerScrollSpeed ?? DEFAULT_SETTINGS.readerScrollSpeed } : { ...DEFAULT_SETTINGS, teenMode:readTeenMode(value) }; }
+  save(next: SettingsState): SettingsState { if (!valid(next) || typeof next.teenMode !== "boolean") throw new Error("Invalid WatchRSS settings"); this.storage.set(SETTINGS_KEY, next); return next; }
   update(patch: Partial<SettingsState>): SettingsState { return this.save({ ...this.load(), ...patch }); }
 }

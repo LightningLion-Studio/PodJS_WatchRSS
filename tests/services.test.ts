@@ -737,3 +737,47 @@ test('remote clear acquires writer exclusion inside its own local-transfer pause
  await services.services.addChannel('https://example.test/local-pause-clear');localTransferHeld=true;
  try{cloudBusy=true;await expect(services.clearWatchLibrary()).rejects.toMatchObject({code:'clear_library_busy'});expect((await sqlite.query('SELECT * FROM channels')).length).toBeGreaterThan(0);cloudBusy=false;await services.clearWatchLibrary();expect(await sqlite.query('SELECT * FROM channels')).toEqual([]);}finally{cloudBusy=false;localTransferHeld=false;}
 });
+
+test('teen mode fences custom preview, add, refresh and reads, while the official RSS and local import paths work',async()=>{
+ const rss=services.services;
+ const custom='https://custom.invalid/teen-feed',official='https://sspai.com/feed';
+ const previous='https://custom.invalid/pending-add';
+ const customChannel=await rss.addChannel(custom);
+ const customArticle=(await rss.listArticles({channelId:customChannel.id,pageSize:1}))[0]!;
+ const preview=await rss.previewChannel!(previous);
+ expect(preview.kind).toBe('ready');
+ if(preview.kind!=='ready')throw Error('missing preview');
+ let release!: (bytes:Uint8Array)=>void;
+ feedResponses.set(custom,[new Promise(resolve=>{release=resolve;})]);
+ const refresh=rss.refresh(customChannel.id);
+ try {
+  for(let i=0;i<100&&feedResponses.get(custom)?.length;i++)await new Promise(resolve=>setTimeout(resolve,0));
+  expect(feedResponses.get(custom)).toHaveLength(0);
+  const before=feedRequests.length,cancels=feedCancels;
+  localKv.set('watchrss.settings',{teenMode:true});
+  services.cancelRestrictedRssLoads();
+  await refresh;
+  expect(feedCancels).toBe(cancels+1);
+  await expect(rss.addChannel(previous)).rejects.toThrow('青少年模式');
+  await expect(rss.previewChannel!(custom)).rejects.toThrow('青少年模式');
+  await expect(rss.previewChannel!('https://www.douyin.com')).rejects.toThrow('青少年模式');
+  await expect(rss.addChannel('https://www.bilibili.com')).rejects.toThrow('青少年模式');
+  await expect(rss.confirmAddChannel!(preview.token)).rejects.toThrow('预览已失效');
+  await expect(rss.refresh(customChannel.id)).rejects.toThrow('青少年模式');
+  expect(await rss.listArticles({channelId:customChannel.id})).toEqual([]);
+  expect(await rss.searchArticles!(customChannel.id,'标题')).toEqual([]);
+  expect(await rss.getArticle(customArticle.id)).toBeNull();
+  const recommendation=await rss.addChannel(official);
+  expect(recommendation.url).toBe(official);
+  expect(await rss.listArticles({channelId:recommendation.id,pageSize:1})).toHaveLength(1);
+  await rss.refresh();
+  expect(feedRequests.slice(before)).toEqual([official,official]);
+ } finally {
+  release(feedBytes);
+  feedResponses.delete(custom);
+  localKv.delete('watchrss.settings');
+ }
+ expect(await rss.getArticle(customArticle.id)).not.toBeNull();
+ await rss.refresh(customChannel.id);
+ expect(feedRequests.at(-1)).toBe(custom);
+});

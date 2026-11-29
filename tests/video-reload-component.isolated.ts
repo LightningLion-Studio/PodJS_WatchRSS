@@ -749,7 +749,7 @@ test('RVDY1332-A2 production route registers feed recovery after detail 429 and 
  const [,setOriginalModes]=createSignal<Record<string,boolean>>({});
  const controller=createRoot(stop=>{
   stops.push(stop);
-  return createMediaRouteController({current:()=>stack().at(-1)!,busy,setBusy,setError,playingSource,setPlayingSource,
+  return createMediaRouteController({goHome:()=>{},current:()=>stack().at(-1)!,busy,setBusy,setError,playingSource,setPlayingSource,
    motion:{phase:'idle'},channels,setChannels,setOriginalModes,setStack,setPage:(page,data)=>{setStack(entries=>[...entries,{page,...data}]);},popPage:()=>false,
    settings:()=>({mediaVolumeControl:true,mediaVolumeGuard:false,playbackStartVolumeLimit:null}) as ReturnType<ControllerDependencies['settings']>,
    services:{} as ControllerDependencies['services'],

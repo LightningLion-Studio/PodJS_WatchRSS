@@ -1,3 +1,5 @@
+import {teenModeEnabled} from './settings/teen-mode.ts';
+import {TEEN_MEDIA_DISABLED} from './settings/teen-mode-policy.ts';
 import {wrapDouyinTransport} from '#douyin-transport-build';
 import {debugGate} from './debug/gate.ts';
 import type {HttpTransport} from './cloud/types.ts';
@@ -54,7 +56,13 @@ export const mediaTransport=createMediaTransport({
  base64:bytesToBase64,
 });
 const secure={get:async(key:string)=>(await secureStorage.get(key,7))??null,set:(key:string,value:string)=>secureStorage.set(key,value,7),delete:(key:string,benchmark?:{seq:number;attempt?:number})=>secureStorage.delete(key,benchmark,7)};
-export const biliClient=createBiliClient({watchApi:()=>readWatchConfig(kv),watchCooldown:{get:()=>kv.get<number>(WATCH_COOLDOWN_KEY)??0,set:until=>kv.set(WATCH_COOLDOWN_KEY,until)},onLogout:()=>clearBiliLogoutData(kv,managedCache),transport:mediaTransport,secureStore:secure,onSaved:async(item,type,saved)=>{await (await getExternalSavedStore()).sync(biliExternalItem(item),type,saved);
+function platformTransport(transport: () => HttpTransport): HttpTransport {
+ return {async request(request){
+  if(teenModeEnabled())throw Error(TEEN_MEDIA_DISABLED);
+  return transport().request(request);
+ }};
+}
+export const biliClient=createBiliClient({watchApi:()=>readWatchConfig(kv),watchCooldown:{get:()=>kv.get<number>(WATCH_COOLDOWN_KEY)??0,set:until=>kv.set(WATCH_COOLDOWN_KEY,until)},onLogout:()=>clearBiliLogoutData(kv,managedCache),transport:platformTransport(()=>mediaTransport),secureStore:secure,onSaved:async(item,type,saved)=>{await (await getExternalSavedStore()).sync(biliExternalItem(item),type,saved);
  // Cache failures never turn a successful remote/local save into a failed save.
  if(saved)void biliPreviewCache.enqueue(item).result.catch(()=>appLogger.w('BiliPreview','preview download failed'));
  else await biliPreviewCache.remove(item).catch(()=>appLogger.w('BiliPreview','preview removal failed'));},rsaOaepSha256:{encrypt:async(pem,plaintext)=>base64ToBytes((await rsaOaepSha256(pem,bytesToBase64(plaintext)).result).ciphertextBase64)},sleep:ms=>delay(ms).result});
@@ -72,7 +80,7 @@ const createDouyinClient=(transport:HttpTransport)=>new DouyinClient({
 });
 
 let douyinTransport:HttpTransport=wrapDouyinTransport(mediaTransport);
-const douyinTransportPort:HttpTransport={request:request=>douyinTransport.request(request)};
+const douyinTransportPort=platformTransport(()=>douyinTransport);
 export const douyinClient=createDouyinClient(douyinTransportPort);
 export const douyinStock=createHostDouyinStock(douyinClient);
 export const douyinPreload=createHostDouyinPreload(douyinClient,douyinStock);

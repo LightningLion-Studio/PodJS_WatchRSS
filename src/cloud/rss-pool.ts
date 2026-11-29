@@ -4,10 +4,10 @@ import {WatchTokenManager,WatchLoginExpiredError} from '../account/token';
 import type {WatchAccountStore} from '../account/store';
 import type {HttpTransport,RssInventory} from './types';
 /** Public cache access needs watch login, not account-key approval or cloud consent. */
-export async function resolvePoolFeed(accounts:WatchAccountStore,transport:HttpTransport,url:string,appVersion:string,signal?:{cancelled:boolean}){
+export async function resolvePoolFeed(accounts:WatchAccountStore,transport:HttpTransport,url:string,appVersion:string,signal?:{cancelled:boolean},tokenTransport:HttpTransport=transport){
  const account=await accounts.read();if(!account)throw new RssLocalAccess('unbound');
  if(account.tokenExpiresAtMillis<=Date.now()&&(!account.watchRefreshToken||account.refreshTokenExpiresAtMillis>0&&account.refreshTokenExpiresAtMillis<=Date.now()))throw new RssLocalAccess('expired');
- const tokens=new WatchTokenManager(accounts,{backendBaseUrl:account.backendBaseUrl,transport,appVersion});
+ const tokens=new WatchTokenManager(accounts,{backendBaseUrl:account.backendBaseUrl,transport:tokenTransport,appVersion});
  const current=async()=>{if(signal?.cancelled)throw Error('刷新已取消');const next=await accounts.read();if(!next||next.userId!==account.userId||next.backendBaseUrl!==account.backendBaseUrl)throw Error('账号已变更');};
  const client=new WatchCloudClient({request:async r=>{await current();const response=await transport.request(r);await current();return response;}},{baseUrl:account.backendBaseUrl,accessToken:account.watchDeviceToken,appVersion,refreshToken:account.watchRefreshToken?async (force,rejectedAccessToken)=>{await current();return tokens.freshAccessToken(force,rejectedAccessToken);}:undefined},{sha256:()=>{throw Error('unused_public_pool_hash');}},{require(){}});
  try{await current();const inventory=await client.resolveRssSource(url);await current();return inventory;}

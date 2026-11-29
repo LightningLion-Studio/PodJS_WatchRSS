@@ -1,3 +1,6 @@
+import {Text, View} from '@pocketjs/framework/components';
+import {ScrollEntries} from '../ScrollEntries.tsx';
+import {TEEN_CLOUD_DISABLED} from '../../settings/teen-mode-policy.ts';
 import {NetworkRecoveryContext} from '../../network/context';
 import type {NetworkRecovery} from '../../network/recovery';
 import {idleHit} from '../../diagnostics/idle-counters';
@@ -45,6 +48,7 @@ interface HomeRoutesProps {
   width: number;
   height: number;
   channels: () => Channel[];
+  teenMode?: () => boolean;
   notesPlacement: HomeScreenProps["notesPlacement"];
   refreshing: () => boolean;
   busy: () => boolean;
@@ -80,9 +84,11 @@ export function HomeRoutes(props: HomeRoutesProps) {idleHit(4);
 
   // A cloud failure must not wait for the user to reopen the cloud page. The
   // active route alone mounts this existing round-list choice surface.
-  const [cloudOwnerChoice,setCloudOwnerChoice]=createSignal(!!readCloudAccountStatus()?.ownerChoiceRequired);
+  const [ownerChoiceRequired,setCloudOwnerChoice]=createSignal(!!readCloudAccountStatus()?.ownerChoiceRequired);
   onCleanup(subscribeCloudAccountStatus(()=>setCloudOwnerChoice(!!readCloudAccountStatus()?.ownerChoiceRequired)));
+  const cloudOwnerChoice = () => !props.teenMode?.() && ownerChoiceRequired();
   const openChannel = (channel: Channel) => {
+    if (props.teenMode?.() && (channel.url === "builtin:bili" || channel.url === "builtin:douyin")) return props.goHome();
     if (channel.url === "builtin:bili") {
       void props.openBili({ name: "entry" });
     } else if (channel.url === "builtin:douyin") {
@@ -118,7 +124,7 @@ export function HomeRoutes(props: HomeRoutesProps) {idleHit(4);
           onProfile={() => void props.go("profile")}
           onNotes={() => void props.go("notes")}
           onRecommend={() => void props.go("recommendations")}
-          onAdd={props.openAdd}
+          onAdd={props.teenMode?.() ? undefined : props.openAdd}
           onChannel={openChannel}
           onMoveChannelToTop={(channel) =>
             props.channelAction(channel.id, "move")
@@ -164,7 +170,13 @@ export function HomeRoutes(props: HomeRoutesProps) {idleHit(4);
           }}
         />
       </Show>
-      <Show when={props.page() === "cloud-sync"}>
+      <Show when={props.page() === "cloud-sync" && props.teenMode?.()}>
+        <ScrollEntries height={props.height} ref={value => (props.entry.list = value)} entries={[
+          {height:36,render:()=> <Text class="absolute inset-0 text-center text-[21px] text-[#f5f5f5]">云同步</Text>},
+          {height:42,render:()=> <View class="absolute inset-0 items-center justify-center"><Text class="text-center text-xs text-[#b6b6b6]">{TEEN_CLOUD_DISABLED}</Text></View>},
+        ]}/>
+      </Show>
+      <Show when={props.page() === "cloud-sync" && !props.teenMode?.()}>
         <CloudSyncScreen
           width={props.width}
           height={props.height}
@@ -188,7 +200,7 @@ export function HomeRoutes(props: HomeRoutesProps) {idleHit(4);
           ref={(value) => (props.entry.list = value)}
         />
       </Show>
-      <Show when={props.page() === "sync-v2" && applicationSyncV2Ui()}>
+      <Show when={props.page() === "sync-v2" && !props.teenMode?.() && applicationSyncV2Ui()}>
         {(port) => (
           <SyncV2Screen
             width={props.width}

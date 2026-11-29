@@ -1,3 +1,4 @@
+import {allowsRssFetch,allowsRssSource,teenModeBlocksRoute,TEEN_RSS_DISABLED} from '../settings/teen-mode-policy.ts';
 import { createEffectiveRouteStack } from "./effective-route-stack.ts";
 import { createBluetoothWarningNavigation } from "./bluetooth-warning-navigation.ts";
 import { BluetoothWarningPage } from "./NetworkUnavailableOverlay.tsx";
@@ -38,7 +39,7 @@ import { openBrowserUrl, type BrowserOrigin } from "../browser/open.ts";
 import { supportsSystemShare, openSystemShare } from "../sharing/host.ts";
 import { routeShare, type ShareHandler } from "../sharing/policy.ts";
 import { managedCache } from "../cache/host.ts";
-import { takeRemoteInput } from "../remote-input/inbox.ts";
+import { clearRemoteInput, takeRemoteInput } from "../remote-input/inbox.ts";
 import {
   readerPreviewSession,
   onReaderPreviewOpen,
@@ -155,6 +156,7 @@ export default function WatchRSS(props: {
   services: AppServices;
   bluetoothSync?: Pick<ApplicationForegroundSync, "state" | "subscribe" | "refresh"> & Partial<Pick<ApplicationForegroundSync,"acquireConnectionPage">>;
   announcements?: ReturnType<typeof createAnnouncementServices>;
+  onTeenModeChange?: (enabled: boolean) => void;
   onSyncMediaKeepAliveChange?: (enabled: boolean) => void;
 }) {
   const metrics = getDisplayMetrics();
@@ -173,7 +175,10 @@ export default function WatchRSS(props: {
   );
   // Only the host's task-scoped Bundle can resume navigation. Durable KV
   // checkpoints and legacy last-screen records are not launch instructions.
-  const activityEntries=startupActivityNavigation(activityStateHub.read(),debugGate.allowed);
+  const settingsStore = new SettingsStore();
+  const [settings, setSettings] = createSignal<SettingsState>(settingsStore.load());
+  const teenMode = () => settings().teenMode;
+  const activityEntries=startupActivityNavigation(activityStateHub.read(),debugGate.allowed,teenMode());
   const startupNeedsChannels=(activityEntries?.length??0)<=1||!!activityEntries?.some(entry=>entry.channelId);
   const [resumeReady, setResumeReady] = createSignal(false);
   let startupDisposed=false;
@@ -203,8 +208,9 @@ export default function WatchRSS(props: {
   const networkScopes=new WeakMap<Entry,ReturnType<typeof createHostNetworkRecovery>>();
   const networkFor=(entry:Entry)=>{let scope=networkScopes.get(entry);if(!scope){scope=createHostNetworkRecovery();networkScopes.set(entry,scope);}return scope;};
   const effectivePage = () => effectiveCurrent().page;
-  const [cloudOwnerChoice,setCloudOwnerChoice]=createSignal(!!readCloudAccountStatus()?.ownerChoiceRequired);
+  const [ownerChoiceRequired,setCloudOwnerChoice]=createSignal(!!readCloudAccountStatus()?.ownerChoiceRequired);
   onCleanup(subscribeCloudAccountStatus(()=>setCloudOwnerChoice(!!readCloudAccountStatus()?.ownerChoiceRequired)));
+  const cloudOwnerChoice = () => !teenMode() && ownerChoiceRequired();
   const recoveryEnabled = (entry:Entry) => entry.page !== 'sync-v2' && !cloudOwnerChoice();
   const ownerChoiceNetwork=createHostNetworkRecovery();
   onCleanup(()=>ownerChoiceNetwork.dispose());
@@ -249,6 +255,7 @@ export default function WatchRSS(props: {
   const backTranslation = createMemo(() => backOffset() === 0 ? { x: 0, y: 0 } : rotateVector(backOffset(), 0, backRotation()));
   function setPage(next: Page,data: Partial<Entry> = {}) { return traceServiceWork("navigation.setPage",()=>kv.batch(()=>setPageImpl(next,data))); }
   function setPageImpl(next: Page, data: Partial<Entry> = {}) {
+    if(teenMode()&&teenModeBlocksRoute({page:next,...data})){goHome();return;}
     if((next==="debug-tools"||next==="debug-summary")&&!debugGate.allowed)return;
     if (
       (next === effectivePage() && Object.keys(data).length === 0) ||
@@ -420,6 +427,7 @@ export default function WatchRSS(props: {
   // the app resumes to home, otherwise the snapshot would flash before the restored page.
   const homeSnapshot = (activityEntries?.length??0)>1 ? undefined : readHomeChannelSnapshot(kv, null);
   const [channels, setChannels] = createSignal<Channel[]>(homeSnapshot ?? []);
+  const visibleChannels = createMemo(() => teenMode() ? channels().filter(channel=>allowsRssSource(true,channel.url)) : channels());
   const notesPlacementStore = new HomeEntryPlacementStore();
   const [notesHomePlacement, setNotesHomePlacement] = createSignal(notesPlacementStore.read());
   const [articles, setArticles] = createSignal<Article[]>([]);
@@ -528,11 +536,7 @@ export default function WatchRSS(props: {
         isCurrent,
       ),
   );
-  const settingsStore = new SettingsStore();
   const ttsConfigStore = new TtsConfigStore();
-  const [settings, setSettings] = createSignal<SettingsState>(
-    settingsStore.load(),
-  );
   const [systemShareAvailable, setSystemShareAvailable] = createSignal(false);
   const shareEnvironment = supportsSystemShare().catch((e) => {
     setError(String(e));
@@ -676,6 +680,7 @@ export default function WatchRSS(props: {
   let platformLoginRefresh = 0;
   const refreshPlatformLoginState = async () => {idleHit(6);
     const revision = ++platformLoginRefresh;
+    if(teenMode()){setPlatformLoginState({bili:false,douyin:false});return;}
     const [bili, douyin] = await Promise.all([
       biliClient
         .getLoginState()
@@ -855,7 +860,7 @@ export default function WatchRSS(props: {
       if(startupDisposed||effectiveStack()!==baseline)return;
       if(activityEntries){
         const entries=await resolveActivityNavigation(activityEntries,{
-          hasChannel:id=>channels().some(channel=>channel.id===id),article:id=>props.services.getArticle(id),
+          hasChannel:id=>visibleChannels().some(channel=>channel.id===id),article:id=>props.services.getArticle(id),
           canRestore:entry=>entry.page!=='reader-preview'||!!readerPreviewSession.state(),
         });
         for(const entry of entries)await informationActivity.restore(entry);
@@ -1438,6 +1443,7 @@ export default function WatchRSS(props: {
   const readerLineHeight = () =>
     readerPreset().body.fontSizeSp * readerPreset().body.lineHeightEm;
   const doAdd = async (prefill = "") => {
+    if(teenMode())return;
     setPage("add-rss", { addUrl: prefill });
   };
   const openUrl = async (url: string, origin: BrowserOrigin = "information") => {
@@ -1449,7 +1455,14 @@ export default function WatchRSS(props: {
   };
   const updateSettings = (patch: Partial<SettingsState>) => {
     try {
-      setSettings(settingsStore.update(patch));
+      const previous = teenMode();
+      const next = settingsStore.update(patch);
+      if (next.teenMode !== previous) {
+        if (next.teenMode) clearRemoteInput();
+        props.onTeenModeChange?.(next.teenMode);
+      }
+      setSettings(next);
+      if (next.teenMode && effectiveStack().some(teenModeBlocksRoute)) goHome();
       if (patch.speechRate !== undefined)
         ttsConfigStore.setSpeed(patch.speechRate);
     } catch (e) {
@@ -1468,7 +1481,7 @@ export default function WatchRSS(props: {
       return;
     if (effectivePage() === "bluetooth-connection") return;
     const url = takeRemoteInput();
-    if (url === undefined) return;
+    if (url === undefined || teenMode()) return;
     if (effectivePage() === "remote-input") popPage(true);
     remotePromptActive = true;
     void doAdd(url)
@@ -1538,6 +1551,7 @@ export default function WatchRSS(props: {
     setBusy,
     setError,
     settings,
+    goHome,
     playingSource,
     setPlayingSource,
     channels,
@@ -1550,12 +1564,25 @@ export default function WatchRSS(props: {
   const hostToast = (message: string) =>
     hostOperation("ui.toast", { message }).result.catch(() => {});
   const addRecommendation = (channel: RecommendedChannel) => {
-    void doAdd(channel.url);
+    if (!teenMode()) { void doAdd(channel.url); return; }
+    if (!allowsRssFetch(true,channel.url) || busy()) return;
+    const origin=effectiveCurrent();
+    setBusy(true);
+    setError("");
+    void networkFor(origin).run(()=>props.services.addChannel(channel.url))
+      .then(added=>{if(effectiveCurrent()===origin)return openAddedChannel(added);})
+      .catch(error=>{if(effectiveCurrent()===origin&&!isNetworkRecoveryCancellation(error))setError(String(error));})
+      .finally(()=>setBusy(false));
   };
   const openHttpExport = (exportMode: "favorite" | "watchLater" | "bili") =>
     setPage("remote-input", { exportMode });
   const receiveBluetoothUrl = (url: string, destination: "return" | "add") => {
     takeRemoteInput(url);
+    if(teenMode()){
+      if(effectivePage()==="bluetooth-connection") popPage(true);
+      setError(TEEN_RSS_DISABLED);
+      return;
+    }
     const entries = effectiveStack();
     const caller = entries.at(-2);
     const target: Entry = { page: "add-rss", addUrl: url };
@@ -1583,6 +1610,7 @@ export default function WatchRSS(props: {
   const openAddedChannel = async (channel: Channel) => {
     await loadChannels();
     if (effectivePage() === "add-rss") setStack((entries) => entries.slice(0, -1));
+    if (!allowsRssSource(teenMode(),channel.url)){goHome();return;}
     if (channel.url === "builtin:bili") await biliNavigate({ name: "entry" });
     else if (channel.url === "builtin:douyin")
       await douyinNavigate({ name: "entry" });
@@ -1662,7 +1690,8 @@ export default function WatchRSS(props: {
               active={() => active() && !(entryPage() === "home" && (homeNoticeVisible() || !!homeDisclosurePending()))}
               width={width}
               height={height}
-              channels={channels}
+              channels={visibleChannels}
+              teenMode={teenMode}
               notesPlacement={notesHomePlacement()}
               moveNotesToTop={() => setNotesHomePlacement(notesPlacementStore.moveNotesToTop())}
               toggleNotesPinned={() => setNotesHomePlacement(notesPlacementStore.setNotesPinned(!notesHomePlacement().isPinned))}
@@ -1679,6 +1708,7 @@ export default function WatchRSS(props: {
               openBili={biliNavigate}
               openDouyin={douyinNavigate}
               openFeed={(channel) => {
+                if(!allowsRssSource(teenMode(),channel.url)){goHome();return;}
                 setFeedVisibleCount(12);
                 setFeedHasMore(false);
                 setPage("articles", { channelId: channel.id });
@@ -1735,6 +1765,7 @@ export default function WatchRSS(props: {
               width={width}
               height={height}
               items={savedEntries}
+              teenMode={teenMode}
               articles={articles}
               loading={loading}
               undoVisible={() => !!savedUndo()}
@@ -1849,6 +1880,7 @@ export default function WatchRSS(props: {
               height={height}
               setPage={setPage}
               openInformation={informationNavigate}
+              teenMode={teenMode}
               addRecommendation={addRecommendation}
               openUrl={(url) => openBrowserUrl(url,"information",readerPreset())}
             />

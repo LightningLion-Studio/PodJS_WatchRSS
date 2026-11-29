@@ -162,6 +162,7 @@ export function ReaderRoutes(props: ReaderRoutesProps) {
             touchOrigin={frame()}
             onOpenChapter={props.openNovelChapter}
             onBackHandler={handler=>{props.entry.internalBack=handler;}}
+            teenMode={props.settings().teenMode}
             mediaCacheMode={props.settings().mediaCacheMode}
             highlight={props.speechState()?.highlight}
             llmEnabled={props.settings().llmEnabled}

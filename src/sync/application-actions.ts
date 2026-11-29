@@ -3,6 +3,7 @@ import {classifyLibraryClear,libraryClearMessage} from '../core/library-clear';
 import type {DomainVectorProvider} from './domain-fast-path';
 import type {AfterReadingAck} from '../books/reading-delta';
 import type {SyncEventLog} from '../logs/sync-events.ts';
+import {TEEN_RSS_DISABLED} from '../settings/teen-mode-policy.ts';
 import {remoteInputUrl} from "../remote-input/inbox.ts";
 import {tokenUsageOptInt} from './token-usage.ts';
 import {ACTION_OPEN_PAIRING,type JsonObject} from './protocol.ts';
@@ -16,7 +17,7 @@ import {debugLogMaxChars,type DebugLogReply} from './diagnostic-log.ts';
 import {SYNC_V2_PRODUCT} from '../sync-v2/gate';
 import {noteAssetIntake,type BoundLocalTransferIntake,type NoteAssetIntake} from '../sync-v2/local-transfer-intake';
 import {watchAccountBinding} from './account-binding.ts';
-export function createApplicationActionHandler(ports:{domainVectors?:DomainVectorProvider;legacyIntake?:BoundLocalTransferIntake;books?:{apply(request:JsonObject,session?:object,afterAck?:AfterReadingAck,checkCancelled?:SqlCancellationCheck):Promise<JsonObject>};notes:NoteSyncRepository;deviceId():Promise<string>;notesChanged():void;requestPairingPage?:(session:object)=>boolean|Promise<boolean>;clearLibrary?:(context?:SyncActionContext)=>Promise<void>;accountStore?:Pick<WatchAccountStore,'save'>&Partial<Pick<WatchAccountStore,'read'>>;accountBindingHash?:(bytes:Uint8Array)=>string|Promise<string>;accountUriParse?:AccountUriParse;accountChanged?:()=>void;accountStateRoot?:()=>Promise<string>;accountTelemetry?:AccountSyncTelemetry;readSavedLinks?:(type:SavedLinkType)=>Promise<string[]>;readDebugLog?:(maxChars:unknown)=>DebugLogReply|Promise<DebugLogReply>;noteAssets?:{apply(request:JsonObject,intake?:NoteAssetIntake,check?:()=>void,session?:object):Promise<JsonObject>;inventory?(rows:unknown):Promise<unknown[]>;closeSession?(session:object):Promise<void>};readTokenUsage?(limit:number):Promise<JsonObject[]>;readTokenUsagePage?(options:{limit:number;afterId:number;usageEpoch?:string}):Promise<import('./token-usage').TokenUsagePage>;readerSync?:{apply(request:JsonObject):Promise<JsonObject>};previewReader?(request:JsonObject):JsonObject}){
+export function createApplicationActionHandler(ports:{remoteInputEnabled?:()=>boolean;domainVectors?:DomainVectorProvider;legacyIntake?:BoundLocalTransferIntake;books?:{apply(request:JsonObject,session?:object,afterAck?:AfterReadingAck,checkCancelled?:SqlCancellationCheck):Promise<JsonObject>};notes:NoteSyncRepository;deviceId():Promise<string>;notesChanged():void;requestPairingPage?:(session:object)=>boolean|Promise<boolean>;clearLibrary?:(context?:SyncActionContext)=>Promise<void>;accountStore?:Pick<WatchAccountStore,'save'>&Partial<Pick<WatchAccountStore,'read'>>;accountBindingHash?:(bytes:Uint8Array)=>string|Promise<string>;accountUriParse?:AccountUriParse;accountChanged?:()=>void;accountStateRoot?:()=>Promise<string>;accountTelemetry?:AccountSyncTelemetry;readSavedLinks?:(type:SavedLinkType)=>Promise<string[]>;readDebugLog?:(maxChars:unknown)=>DebugLogReply|Promise<DebugLogReply>;noteAssets?:{apply(request:JsonObject,intake?:NoteAssetIntake,check?:()=>void,session?:object):Promise<JsonObject>;inventory?(rows:unknown):Promise<unknown[]>;closeSession?(session:object):Promise<void>};readTokenUsage?(limit:number):Promise<JsonObject[]>;readTokenUsagePage?(options:{limit:number;afterId:number;usageEpoch?:string}):Promise<import('./token-usage').TokenUsagePage>;readerSync?:{apply(request:JsonObject):Promise<JsonObject>};previewReader?(request:JsonObject):JsonObject}){
  const fallbackSession={};
  const accountBinding=ports.accountStore?.read&&ports.accountBindingHash
   ?()=>watchAccountBinding({read:()=>ports.accountStore!.read!()},ports.accountBindingHash!)
@@ -33,7 +34,7 @@ export function createApplicationActionHandler(ports:{domainVectors?:DomainVecto
     return await ports.books.apply(request,context?.session??fallbackSession,context?.afterAppliedAck,check);
    }
    if(request.action==='ping')return {success:true,action:'pong',nonce:typeof request.nonce==='string'?request.nonce:''};
-   if(request.action==='remoteInput'){if(!remoteInputUrl(request.url))throw new Error('缺少 RSS URL');return {success:true,action:'remoteInput'};}
+   if(request.action==='remoteInput'){if(ports.remoteInputEnabled?.()===false)return {success:false,message:TEEN_RSS_DISABLED};if(!remoteInputUrl(request.url))throw new Error('缺少 RSS URL');return {success:true,action:'remoteInput'};}
    if(request.action==='pullSavedItems'&&ports.readSavedLinks)return await pullSavedItems(request,ports.readSavedLinks);
    if(request.action==='clearLibrary'&&ports.clearLibrary){await ports.clearLibrary(context);return {success:true,action:'clearLibrary'};}
    if(request.action==='syncAccount'&&ports.accountStore)return await syncAccount(request,ports.accountStore,ports.deviceId,ports.accountUriParse,ports.accountChanged,ports.accountTelemetry,ports.accountStateRoot);

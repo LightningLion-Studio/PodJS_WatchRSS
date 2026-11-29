@@ -46,7 +46,7 @@ const {MediaRoutes}=await import('../src/ui/routes/media.tsx');
 const {douyinControlsCoverPlayer}=await import('../src/navigation/back-target.ts');
 const stops:(()=>void)[]=[];afterEach(()=>stops.splice(0).forEach(stop=>stop()));
 const item=(id:string):DouyinItem=>({awemeId:id,description:id,createdAtSeconds:0,authorId:'',authorName:id,likeCount:0,commentCount:0,shareCount:0,collectCount:0,playUrl:`https://video/${id}`,durationMs:100,variants:[]});
-function fixture(opt=false,initial?:any,options?:{historyStorage?:DouyinStateStorage;publish?:(source:PlaybackSource|undefined)=>void}){
+function fixture(opt=false,initial?:any,options?:{teenMode?:boolean;historyStorage?:DouyinStateStorage;publish?:(source:PlaybackSource|undefined)=>void}){
  frameObservers.length=0;debugContexts.length=0;debugTicks=0;
  entryTimers.length=0;optRecovery=opt;captureOverride=undefined;readyOverride=undefined;
  preloadWindows=[];canonicalSource=undefined;restoredFrame=undefined;adjacentPreview=undefined;prefetchHooks=undefined;localPaths.clear();invalidated.length=0;lookupOverride=undefined;proxyOverride=undefined;
@@ -55,7 +55,7 @@ function fixture(opt=false,initial?:any,options?:{historyStorage?:DouyinStateSto
  let controller!:ReturnType<typeof createMediaRouteController>,stack!:()=>RouteEntry[],source:any,error!:()=>string;
  createRoot(stop=>{stops.push(stop);const [entries,setStack]=createSignal<RouteEntry[]>([{page:'home'},{page:'douyin',douyinRoute:{name:'history'}}]);stack=entries;
  const [busy,setBusy]=createSignal(false),[message,setError]=createSignal(''),[playing,setPlaying]=createSignal<any>();error=message;
- controller=createMediaRouteController({initialVideoBounds:initial?()=>({x:0,y:0,width:233,height:233}):undefined,createInitialVideoPool:initial?()=>typeof initial==='function'?initial():initial:undefined,current:()=>entries().at(-1)!,motion:{phase:'idle'},busy,setBusy,setError,settings:()=>({mediaVolumeControl:true,mediaVolumeGuard:false,playbackStartVolumeLimit:null}) as any,
+ controller=createMediaRouteController({goHome:()=>setStack([{page:"home"}]),initialVideoBounds:initial?()=>({x:0,y:0,width:233,height:233}):undefined,createInitialVideoPool:initial?()=>typeof initial==='function'?initial():initial:undefined,current:()=>entries().at(-1)!,motion:{phase:'idle'},busy,setBusy,setError,settings:()=>({teenMode:options?.teenMode??false,mediaVolumeControl:true,mediaVolumeGuard:false,playbackStartVolumeLimit:null}) as any,
  playingSource:playing,setPlayingSource:((v:any)=>{source=typeof v==='function'?v(playing()):v;const result=setPlaying(v);options?.publish?.(source);return result;}) as any,
  channels:()=>[],setChannels:(()=>[]) as any,setOriginalModes:(()=>({})) as any,setStack,setPage:(page,data)=>setStack(rows=>[...rows,{page,...data}]),popPage:()=>{setStack(rows=>rows.slice(0,-1));return true;},services:{} as any});
  });
@@ -1572,3 +1572,14 @@ for(const savedPlayback of [false,true])for(const scenario of ['before commit','
   }finally{reloadHost=undefined;host.stop();}
  });
 }
+
+test('teen mode redirects platform navigation and playback to home before any client request',async()=>{
+ const f=fixture(false,undefined,{teenMode:true});
+ await f.controller.biliNavigate({name:'player',aid:1,cid:2});
+ await f.controller.douyinNavigate({name:'entry'});
+ await f.controller.douyinLogin();
+ await f.controller.openRssVideo({link:'https://www.douyin.com/video/1'} as never,'https://www.douyin.com/video/1');
+ expect(await f.controller.restoreDouyinVideo('1',true)).toBe(false);
+ expect(f.stack().map(entry=>entry.page)).toEqual(['home']);
+ expect(f.requests()).toBe(0);
+});

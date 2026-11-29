@@ -95,3 +95,15 @@ test('automatic page interval defaults to 5 seconds independently of scrolling a
  store.update({readerPageSeconds:8});expect(new SettingsStore(storage).load()).toMatchObject({readerPageSeconds:8,readerScrollSpeed:1.5});
  for(const seconds of [0,121,2.5,NaN,Infinity])expect(()=>store.update({readerPageSeconds:seconds})).toThrow();
 });
+
+test("teen mode defaults off for existing settings and persists both switch positions",()=>{
+ const {teenMode,...legacy}={...DEFAULT_SETTINGS,fontSizeSp:22,syncMediaKeepAlive:true};
+ let stored:unknown=legacy;
+ const storage={get:<T>()=>stored as T,set:(_key:string,value:unknown)=>{stored=value;}};
+ expect(new SettingsStore(storage).load()).toMatchObject({teenMode:false,fontSizeSp:22,syncMediaKeepAlive:true});
+ new SettingsStore(storage).update({teenMode:true});
+ expect(new SettingsStore(storage).load()).toMatchObject({teenMode:true,fontSizeSp:22,syncMediaKeepAlive:true});
+ new SettingsStore(storage).update({teenMode:false});
+ expect(new SettingsStore(storage).load().teenMode).toBe(false);
+ expect(()=>new SettingsStore(storage).update({teenMode:"true" as never})).toThrow();
+});

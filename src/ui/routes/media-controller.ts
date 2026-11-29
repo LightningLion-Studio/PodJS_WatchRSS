@@ -1,3 +1,4 @@
+import {isRestrictedMediaUrl,teenModeBlocksRoute} from '../../settings/teen-mode-policy.ts';
 import {douyinPlaybackMirrors} from '../../douyin/playback-mirrors.ts';
 import type {DouyinItem} from '../../douyin/types.ts';
 import {directNetworkWork,isNetworkRecoveryCancellation,type NetworkWork} from '../../network/recovery.ts';
@@ -69,6 +70,7 @@ interface MediaControllerDependencies {
   setOriginalModes: Setter<Record<string, boolean>>;
   setStack: Setter<RouteEntry[]>;
   setPage: SetPage;
+  goHome: () => void;
   popPage: (skipInternal?: boolean) => boolean;
 }
 
@@ -90,6 +92,12 @@ async function waitForDouyinSnapshotWrite(write:Promise<void>,description:string
 export function createMediaRouteController(
   dependencies: MediaControllerDependencies,
 ) {
+  const teenMode=()=>dependencies.settings().teenMode;
+  const blockPlatform=()=>{
+    if(!teenMode())return false;
+    dependencies.goHome();
+    return true;
+  };
   const [videoLoading,setVideoLoading]=createSignal(false);
   const [biliBackground, setBiliBackground] = createSignal(
     kv.get<boolean>("watchrss.bili.background-playback") ?? false,
@@ -109,7 +117,7 @@ export function createMediaRouteController(
 
   if(videoOptEnabled('recovery')||videoOptEnabled('adaptive'))onCleanup(hostServices.onNetworkChange(invalidateVideoNetwork));
 
-  bindDouyinStockIdle(douyinStock,()=>dependencies.current().page==='home'&&!dependencies.busy()&&dependencies.motion.phase==='idle'&&dependencies.channels().some(c=>c.url==='builtin:douyin'));
+  bindDouyinStockIdle(douyinStock,()=>!teenMode()&&dependencies.current().page==='home'&&!dependencies.busy()&&dependencies.motion.phase==='idle'&&dependencies.channels().some(c=>c.url==='builtin:douyin'));
 
   const playbackPreferences = () => ({
     digitalCrownVolume: dependencies.settings().mediaVolumeControl,
@@ -129,6 +137,7 @@ export function createMediaRouteController(
     extra: Partial<RouteEntry> = {},
     canOpen:()=>boolean=()=>true,
   ) => {
+    if(teenModeBlocksRoute({page:"video",playback:source})&&blockPlatform())return;
     const origin = dependencies.current();
     setVideoLoading(false);
     dependencies.setBusy(false);
@@ -136,7 +145,7 @@ export function createMediaRouteController(
     benchmark.mark('startup_stage',source.startupSeq??0,{startup_stage:'backdrop_start'});
     await video.captureBackdrop({ opaque: source.immersive === true });
     benchmark.mark('startup_stage',source.startupSeq??0,{startup_stage:'backdrop_done'});
-    if(!canOpen())return;
+    if(!canOpen()||teenMode()&&teenModeBlocksRoute({page:"video",playback:source}))return;
     if (
       dependencies.current() !== origin ||
       dependencies.motion.phase !== "idle"
@@ -158,12 +167,15 @@ export function createMediaRouteController(
   };
 
   async function openRssVideo(article: Article, rawUrl: string,memory?:RouteEntry["memory"]) {
+    const resolved = resolveUrl(rawUrl, article.link) ?? rawUrl;
+    const bili = biliVideoTarget(rawUrl) ?? biliVideoTarget(resolved) ?? biliVideoTarget(article.link);
+    const douyin = douyinVideoTarget(article.link) ?? douyinVideoTarget(resolved);
+    if((bili||douyin||isRestrictedMediaUrl(resolved)||isRestrictedMediaUrl(article.link))&&blockPlatform())return;
     if (dependencies.busy()) return;
     const origin = dependencies.current();
     dependencies.setBusy(true);setVideoLoading(true);
     dependencies.setError("");
     try {
-      const bili = biliVideoTarget(rawUrl) ?? biliVideoTarget(article.link);
       if (bili) {
         let cid = bili.cid;
         if (!cid) {
@@ -195,13 +207,11 @@ export function createMediaRouteController(
             article.channelId,
           )
         : { continuePlaybackInBackground: false };
-      const resolved = resolveUrl(rawUrl, article.link) ?? rawUrl;
-      const douyin =
-        douyinVideoTarget(article.link) ?? douyinVideoTarget(resolved);
       let url = resolved;
       let douyinItem:import("../../douyin/types.ts").DouyinItem|undefined;
       let headers: Record<string, string> | undefined;
       if (douyin) {
+        if(blockPlatform())return;
         headers = await douyinClient.buildPlaybackHeaders();
         if (douyin.awemeId) {
           const result = await (dependencies.network?.()??directNetworkWork).result(()=>douyinClient.resolvePlayback(douyin.awemeId!));
@@ -240,6 +250,7 @@ export function createMediaRouteController(
   }
 
   const biliNavigate = async (route: BiliRoute,memory?:RouteEntry["memory"]) => {
+    if(blockPlatform())return;
     if (route.name !== "player") {
       dependencies.setPage("bili", { biliRoute: route });
       if (route.name === "entry") {
@@ -355,6 +366,7 @@ export function createMediaRouteController(
   };
 
   const douyinLogin = async () => {
+    if(blockPlatform())return;
     const benchAttempt=douyinBench.loginEntry(douyinClient);let nativeCompleted=false;
     dependencies.setError("");
     try {
@@ -411,7 +423,7 @@ export function createMediaRouteController(
   onCleanup(()=>stopDouyinEntry());
   const primeDouyinEntry=async(entry:RouteEntry,owner:unknown,items:import('../../douyin/types.ts').DouyinItem[],anchor:string|null,seq?:number)=>{
     const bounds=dependencies.initialVideoBounds?.();
-    if(!seq||!bounds||dependencies.current()!==entry||entry.page!=='douyin'||(entry.douyinRoute?.name??'entry')!=='entry'||lifecycle()!=='active')return;
+    if(teenMode()||!seq||!bounds||dependencies.current()!==entry||entry.page!=='douyin'||(entry.douyinRoute?.name??'entry')!=='entry'||lifecycle()!=='active')return;
     const requested=entry.douyinRoute?.name==='entry'?entry.douyinRoute.resumeAwemeId:undefined;
     const item=applyPreferredDouyinPlayback(items.find(x=>x.awemeId===(requested??anchor))??items[0]);if(!item)return;
     if(entryInitial?.entry===entry&&entryInitial.owner===owner&&entryInitial.id===item.awemeId&&entryInitial.remoteUrl===item.playUrl&&entryInitial.seq===seq)return entryInitial.pending;
@@ -434,6 +446,7 @@ export function createMediaRouteController(
   let pendingDouyinQueue: DouyinPlaybackQueue | undefined;
   let pendingDouyinRequest: DouyinPlayRequest | undefined;
   const douyinPlay = (input: DouyinPlayRequest) => {
+    if(blockPlatform())return Promise.resolve();
     setVideoLoading(true);
     const request={...input,item:applyPreferredDouyinPlayback(input.item),playback:applyPreferredDouyinPlayback(input.playback)};
     pendingDouyinRequest=request;
@@ -492,6 +505,7 @@ export function createMediaRouteController(
   };
 
   const douyinNavigate = async (route: DouyinRoute,memory?:RouteEntry["memory"]) => {
+    if(blockPlatform())return;
     if ((route.name === "actions" || route.name === "share") && !route.item) {
       const current = dependencies.current(), origin = current.douyinRoute;
       const item = origin && "item" in origin ? origin.item : current.queue?.itemAtOffset();
@@ -604,6 +618,7 @@ export function createMediaRouteController(
 
   // Activity restoration and legacy KV resume share this queue-backed entry point.
   const restoreDouyinVideo = async (awemeId:string, immersive=false, memory?:RouteEntry["memory"], detailPlayback=false, canOpen:()=>boolean=()=>true):Promise<boolean> => {
+    if(blockPlatform())return false;
     const origin = dependencies.current(), auth = douyinClient.playbackAuthorizationVersion?.();
     const authorized = () => auth === douyinClient.playbackAuthorizationVersion?.();
     const current = () => canOpen() && authorized() && dependencies.current() === origin;

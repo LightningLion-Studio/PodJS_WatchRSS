@@ -9,8 +9,8 @@ import {startAppLogger} from './logs/logger-host.ts';
 import { mount } from "@pocketjs/framework/solid";
 import {onCleanup,createSignal,Show} from "solid-js";
 import WatchRSS from "./ui/screen.tsx";
-import { services, warmServices } from "./services.ts";
-import {startApplicationCloudSync,stopApplicationCloudSync} from './cloud/application';
+import { services, warmServices, cancelRestrictedRssLoads } from "./services.ts";
+import {startApplicationCloudSync,stopApplicationCloudSync,refreshApplicationCloudMode} from './cloud/application';
 import {startApplicationForegroundSync} from "./sync/application-host.ts";
 import {StartupGate} from "./ui/StartupGate.tsx";
 import {createAnnouncementServices} from "./announcement/host.ts";
@@ -48,7 +48,7 @@ function ContentApp(){
  startupMark('content.mount');
  const sync=deferredForegroundSync();
  onCleanup(()=>{void sync.dispose();});
- return <WatchRSS services={services} createDebugBluetooth={sync.createDebugBluetooth} bluetoothSync={sync.bluetooth} announcements={createAnnouncementServices()} onSyncMediaKeepAliveChange={enabled=>sync.setMediaEnabled(enabled)} />;
+ return <WatchRSS services={services} createDebugBluetooth={sync.createDebugBluetooth} bluetoothSync={sync.bluetooth} announcements={createAnnouncementServices()} onTeenModeChange={enabled=>{refreshApplicationCloudMode();if(enabled)cancelRestrictedRssLoads();}} onSyncMediaKeepAliveChange={enabled=>sync.setMediaEnabled(enabled)} />;
 }
 // The startup gate (activity state, onboarding) loads in parallel with the build info read;
 // only the content waits for the debug gate so debug-only UI is decided before it mounts.

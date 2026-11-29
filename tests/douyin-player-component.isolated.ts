@@ -1639,7 +1639,7 @@ async function productionRoutes() {
     stops.push(stop);
     const [busy, setBusy] = createSignal(false);
     const [channels, setChannels] = createSignal([channel]), [, setOriginalModes] = createSignal<Record<string, boolean>>({});
-    controller = createMediaRouteController({
+    controller = createMediaRouteController({goHome:()=>{},
       services: {} as never, current: activeRoute, motion: { phase: 'idle' } as never,
       busy, setBusy, setError,
       settings: () => ({ mediaVolumeControl: true, mediaVolumeGuard: false, playbackStartVolumeLimit: null }) as never,

@@ -1,3 +1,4 @@
+import {backgroundCloudRequest,backgroundTeenMode,isCloudTeenModeError} from './teen-mode';
 import {SYNC_V2_PRODUCT_ENABLED} from '../sync-v2/gate';
 import {cloudBackgroundOutcome} from './background-outcome';
 import {idleHost,idleHit,takeIdleCounts,timerSite} from '../diagnostics/idle-counters';
@@ -41,9 +42,10 @@ export default defineBackgroundHandler(async context=>{
  const diagnostic=backgroundDiagnostics(request);
  const stopCpu=observeCpuWork(diagnostic.cpu);
  const window=new WorkWindow({deadlineMs:context.deadlineMs,reserveMillis:10000,expired:()=>new CloudSyncDeadlineError(),report:metric=>diagnostic.report(JSON.stringify(metric))});
- const bounded=windowedHost(request,window);let running=false;
- const raw:CloudHostRequest=(method,args)=>(running?bounded:request)(method,args);
+ const checked=backgroundCloudRequest(context,request),bounded=windowedHost(checked,window);let running=false;
+ const raw:CloudHostRequest=(method,args)=>(running?bounded:checked)(method,args);
  try{
+ if(await backgroundTeenMode(context))return 'success';
  // This is the same app.buildInfo host method used by application.buildInfo().
  if(!await gate.initialize(()=>raw('app.buildInfo',{}))){if(rejected)throw rejected;return 'success';}
  // Headless workers cannot show consent. Check the same persisted versions as StartupGate.
@@ -76,11 +78,12 @@ export default defineBackgroundHandler(async context=>{
  }
  running=window.remainingMillis()>1000;
  const success=await runtime.service.syncNow(!!intent,intent?.mode,scope);
+ if(!success&&await backgroundTeenMode(context))return 'success';
  if(success&&intent)await completeManualIntent(host,intent);
  // A deterministic missing host capability needs a fixed package, not a false
  // successful restore or an unbounded retry of the same manual grant.
  return cloudBackgroundOutcome(success,!!intent,runtime.service.status);
- }catch(error){if(error instanceof CloudSyncDeadlineError)return 'retry';if((error as {code?:unknown})?.code!==CLOUD_HOST_CAPABILITY_UNAVAILABLE)throw error;diagnostic.report(recordFailureDiagnostic(error));return 'failure';}
+ }catch(error){if(isCloudTeenModeError(error))return 'success';if(error instanceof CloudSyncDeadlineError)return 'retry';if((error as {code?:unknown})?.code!==CLOUD_HOST_CAPABILITY_UNAVAILABLE)throw error;diagnostic.report(recordFailureDiagnostic(error));return 'failure';}
  finally{stopCpu();try{await diagnostic.flush();if(running)try{await request('log.append',{path:'app_log.txt',text:' [I] CloudRestore '+JSON.stringify(callsites.summary())+'\n',maxBytes:5*1024*1024});}catch{/* Diagnostics cannot change restore outcome. */}}finally{yieldHosts.delete(context);}}
 },{yieldTurn:async context=>{
  if(context.isCancelled())throw Error('Cloud worker cancelled');

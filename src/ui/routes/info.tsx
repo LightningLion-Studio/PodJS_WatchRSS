@@ -26,6 +26,7 @@ interface InfoRoutesProps {
   height: number;
   setPage: SetPage;
   openInformation: (page: InformationPage) => void;
+  teenMode: () => boolean;
   addRecommendation: (channel: RecommendedChannel) => void;
   openUrl: (url: string) => Promise<void>;
 }
@@ -43,6 +44,7 @@ export function InfoRoutes(props: InfoRoutesProps) {
           width={props.width}
           height={props.height}
           groupId={props.entry.recommendationGroup}
+          teenMode={props.teenMode()}
           onGroup={(recommendationGroup) =>
             props.setPage("recommendations", { recommendationGroup })
           }

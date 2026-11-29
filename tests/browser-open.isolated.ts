@@ -3,6 +3,7 @@ const emitted: Array<{ id: number; method: string; args: Record<string, unknown>
 const events: unknown[] = [];
 (globalThis as { pod?: unknown }).pod = {
   capabilities: () => JSON.stringify(['system.browser', 'system.browser.inApp']),
+  kvGet: () => undefined,
   emit: (line: string) => emitted.push(JSON.parse(line)),
   takeEvents: () => events.length ? JSON.stringify(events.splice(0)) : undefined,
 };
@@ -36,4 +37,20 @@ test('default live-theme construction reads the real preset store, forwards chan
  presets.setThemeMode('LIGHT');await Promise.resolve();theme=emitted.at(-1)!;expect(theme).toMatchObject({method:'browser.updateTheme',args:{theme:{dark:false}}});
  events.push({t:'service.result',id:theme.id,ok:true,value:{updated:false}});__pumpPodEvents();await Promise.resolve();
  expect(emitted.at(-1)).toMatchObject({t:'service.cancel',id:timer.id});
+});
+
+test('teen mode prevents platform browser requests while preserving ordinary URLs',async()=>{
+ const pod=(globalThis as any).pod;
+ pod.kvGet=(key:string)=>key==='watchrss.settings'?JSON.stringify({teenMode:true}):undefined;
+ pod.capabilities=()=>JSON.stringify(['system.browser','system.browser.inApp']);
+ const before=emitted.length;
+ for(const url of ['https://www.bilibili.com/video/BVabc','https://v.douyin.com/123'])
+  await expect(openBrowserUrl(url,'article',defaultReaderPreset())).rejects.toThrow('青少年模式');
+ expect(emitted).toHaveLength(before);
+ const task=openBrowserUrl('https://example.com/allowed','article',defaultReaderPreset());
+ const call=emitted.at(-1)!;
+ expect(call.method).toBe('browser.openInApp');
+ events.push({t:'service.result',id:call.id,ok:true,value:null});
+ __pumpPodEvents();
+ await task;
 });

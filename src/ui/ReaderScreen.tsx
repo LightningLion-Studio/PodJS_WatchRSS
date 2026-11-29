@@ -1,3 +1,5 @@
+import {isRestrictedMediaUrl} from '../settings/teen-mode-policy.ts';
+import {resolveUrl} from '../core/parser.ts';
 import {browserOpenFailureMessage} from "../browser/open-failure.ts";
 import {readerBodyState} from '../reader/body-state.ts';
 import {NovelReadingMenu} from "./NovelReadingMenu.tsx";
@@ -46,7 +48,7 @@ import type {SpeechAnchor} from "../reader/speech-segments.ts";
 
 function ReaderScreenImpl(props:{
  pageMode?:boolean;onPageMode?:(value:boolean)=>void;touchOrigin?:{left:number;top:number};onOpenChapter?:(article:Article)=>Promise<void>;onBackHandler?:(handler:(()=>boolean)|undefined)=>void;
- highlight?:SpeechHighlight;mediaCacheMode?:string;
+ highlight?:SpeechHighlight;mediaCacheMode?:string;teenMode?:boolean;
  preset:ReaderPreset;article:Article;services:AppServices;width:number;height:number;fontSize:number;lineHeight:number;
  llmEnabled:boolean;llmAutoSummarize:boolean;llmPromptPreset:number;llmShowTokenUsage?:boolean;
  active:boolean;autoStart:boolean;keepAwake?:boolean;speed:number;pageSeconds?:number;favorite:boolean;speaking:boolean;busy:boolean;
@@ -167,6 +169,13 @@ function ReaderScreenImpl(props:{
   finally{if(!disposed)setRetryingBody(false);}
  };
  return <ArticleSource article={reloaded()??props.article} services={props.services}>{(article,source)=>{
+  const blocks=createMemo<ContentBlock[]>(()=>{
+   const current=article();
+   const content=current.contentBlocks??[{type:"text",text:current.content,style:"body"}];
+   if(!props.teenMode)return content;
+   return content.filter(block=>block.type==="text"||!isRestrictedMediaUrl(resolveUrl(block.url,current.link)??block.url));
+  });
+  const originalRestricted=()=>props.teenMode&&isRestrictedMediaUrl(article().link);
   let originalButton:NodeMirror|undefined;
   let originalGesture:ReturnType<typeof createGesture>|undefined;
   const bindOriginalButton=(node:NodeMirror)=>{
@@ -178,7 +187,7 @@ function ReaderScreenImpl(props:{
   onCleanup(()=>originalGesture?.dispose());
   createEffect(()=>{
    if(!props.active||article().importedText)return;
-   const task=prefetchInlineImages(managedCache,article().contentBlocks??[],article().link,props.mediaCacheMode??'前 4 项');
+   const task=prefetchInlineImages(managedCache,blocks(),article().link,props.mediaCacheMode??'前 4 项');
    onCleanup(()=>task.cancel());
   });
   const title=useReaderTitle(()=>props.article.title,()=>chromeWidth()-28,()=>props.preset,fonts);
@@ -245,7 +254,7 @@ function ReaderScreenImpl(props:{
     height: actionsHeight,
     render: () => <Show when={pillWidth() >= 32}><View class="absolute"
       style={{ insetL:(chromeContentWidth() - actionWidth()) / 2, width:actionWidth(), height:actionsHeight }}>
-      {!imported() && source.canRead() ? pill(originalLabel, false, source.toggle) : null}
+      {!imported() && !originalRestricted() && source.canRead() ? pill(originalLabel, false, source.toggle) : null}
       {props.llmEnabled ? <View onPress={toggleSummary} focusable
         class="absolute rounded-[16] items-center justify-center active:scale-96"
         style={{ insetL:(actionWidth() - summarySize()) / 2, insetT:(actionsHeight - summarySize()) / 2,
@@ -283,7 +292,7 @@ function ReaderScreenImpl(props:{
   ]);
   const bodyState=()=>bodyRetryFailed()?'failed':readerBodyState(article());
   const bodyNotice=()=>retryingBody()?'正在加载…':bodyState()==='restoring'?'正在从云端恢复':'加载失败可重试';
-  return <><Show when={!bodyState()} fallback={<View debugName="ReaderBodyUnavailable" class="absolute inset-0 items-center justify-center" style={{bgColor:readerColor(props.preset.background.colorArgb)}}><Text class="absolute left-[28] right-[28] top-[42] text-center text-sm" style={{textColor:chrome().content}}>{props.article.title}</Text><View onPress={()=>void retryBody()} focusable={!retryingBody()} accessibilityRole="button" accessibilityLabel="重试加载正文" class="absolute left-[24] right-[24] top-[98] h-[64] items-center justify-center active:scale-96"><Text class="text-sm" style={{textColor:chrome().content}}>{bodyNotice()}</Text><Text class="text-xs" style={{textColor:chrome().content}}>点此重试</Text></View></View>}><ReaderBody pageMode={pageMode()} fitRoundText={fitRoundText()} touchOrigin={props.touchOrigin} onMoving={setMoving} progressStore={props.services.readingProgress} imported={article().importedText&&props.services.loadImportedTextChunk?{handle:article().importedText!,read:index=>props.services.loadImportedTextChunk!(article().importedText!,index)}:undefined} highlight={activeHighlight()} speechPlaying={props.speaking} speechTitleCenter={titleRects().length?22+highlightCenter(titleRects())!:undefined} highlightColor={highlightColor()} onSpeechControls={anchor=>props.onSpeechControls(speechArticle(),anchor)} preset={props.preset} articleId={props.article.id} text={article().content} blocks={article().contentBlocks??[{type:"text",text:article().content,style:"body"}]} offlineMedia={offlineMedia()} baseUrl={article().link} width={props.width} height={props.height} top={0} fontSize={props.fontSize} lineHeight={props.lineHeight} active={props.active&&!webWarning()&&!novelMenu()} autoStart={props.autoStart} keepAwake={props.keepAwake} speed={props.speed} pageSeconds={props.pageSeconds} header={header()} footer={footer()} onMedia={block=>props.onMedia({...article(),offlineMedia:offlineMedia()},block)} onControls={props.onControls} onImportedError={()=>{setHandle(undefined);setBodyRetryFailed(true);}} onError={props.onError} ref={value=>{setHandle(value);props.ref(value);}}/></Show><Show when={novel()}><NovelReadingMenu width={props.width} height={props.height} active={props.active} expanded={novelMenu()} moving={moving()} pageMode={pageMode()} preset={props.preset} onExpanded={value=>{handle()?.pause();setNovelMenu(value);}} onMode={value=>{setPageMode(value);if(value)void hostOperation("ui.toast",{message:"轻点左侧上一页，轻点右侧下一页"}).result.catch(()=>{});}} onSpeak={()=>props.onSpeechControls(speechArticle())}/></Show><Show when={webWarning()}><OriginalWebConfirm width={props.width} height={props.height} onCancel={()=>setWebWarning(false)} onConfirm={()=>{setWebWarning(false);void openBrowserUrl(props.article.link??"","article",props.preset).catch(error=>props.onError(browserOpenFailureMessage(error)));}}/></Show></>;
+  return <><Show when={!bodyState()} fallback={<View debugName="ReaderBodyUnavailable" class="absolute inset-0 items-center justify-center" style={{bgColor:readerColor(props.preset.background.colorArgb)}}><Text class="absolute left-[28] right-[28] top-[42] text-center text-sm" style={{textColor:chrome().content}}>{props.article.title}</Text><View onPress={()=>void retryBody()} focusable={!retryingBody()} accessibilityRole="button" accessibilityLabel="重试加载正文" class="absolute left-[24] right-[24] top-[98] h-[64] items-center justify-center active:scale-96"><Text class="text-sm" style={{textColor:chrome().content}}>{bodyNotice()}</Text><Text class="text-xs" style={{textColor:chrome().content}}>点此重试</Text></View></View>}><ReaderBody pageMode={pageMode()} fitRoundText={fitRoundText()} touchOrigin={props.touchOrigin} onMoving={setMoving} progressStore={props.services.readingProgress} imported={article().importedText&&props.services.loadImportedTextChunk?{handle:article().importedText!,read:index=>props.services.loadImportedTextChunk!(article().importedText!,index)}:undefined} highlight={activeHighlight()} speechPlaying={props.speaking} speechTitleCenter={titleRects().length?22+highlightCenter(titleRects())!:undefined} highlightColor={highlightColor()} onSpeechControls={anchor=>props.onSpeechControls(speechArticle(),anchor)} preset={props.preset} articleId={props.article.id} text={article().content} blocks={blocks()} offlineMedia={offlineMedia()} baseUrl={article().link} width={props.width} height={props.height} top={0} fontSize={props.fontSize} lineHeight={props.lineHeight} active={props.active&&!webWarning()&&!novelMenu()} autoStart={props.autoStart} keepAwake={props.keepAwake} speed={props.speed} pageSeconds={props.pageSeconds} header={header()} footer={footer()} onMedia={block=>props.onMedia({...article(),offlineMedia:offlineMedia()},block)} onControls={props.onControls} onImportedError={()=>{setHandle(undefined);setBodyRetryFailed(true);}} onError={props.onError} ref={value=>{setHandle(value);props.ref(value);}}/></Show><Show when={novel()}><NovelReadingMenu width={props.width} height={props.height} active={props.active} expanded={novelMenu()} moving={moving()} pageMode={pageMode()} preset={props.preset} onExpanded={value=>{handle()?.pause();setNovelMenu(value);}} onMode={value=>{setPageMode(value);if(value)void hostOperation("ui.toast",{message:"轻点左侧上一页，轻点右侧下一页"}).result.catch(()=>{});}} onSpeak={()=>props.onSpeechControls(speechArticle())}/></Show><Show when={webWarning()}><OriginalWebConfirm width={props.width} height={props.height} onCancel={()=>setWebWarning(false)} onConfirm={()=>{setWebWarning(false);void openBrowserUrl(props.article.link??"","article",props.preset).catch(error=>props.onError(browserOpenFailureMessage(error)));}}/></Show></>;
  }}</ArticleSource>;
 }
 
