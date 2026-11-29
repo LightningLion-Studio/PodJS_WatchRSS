@@ -2,13 +2,13 @@ import {expect,spyOn,test} from 'bun:test';
 import {businessAuditBinding,candidates} from '../../src/sync-v2/business';
 import {WatchAccountControl} from '../../src/sync-v2/account-control';
 import {WatchCloudIndex} from '../../src/sync-v2/cloud-index';
-import {IndexObjectCache} from '../../src/sync-v2/index-object-cache';
+import {DiskIndexObjects,INDEX_OBJECT_SCHEMA,IndexObjectCache} from '../../src/sync-v2/index-object-cache';
 import {buildTree} from '../../src/sync-v2/merkle';
 import {canonical,jsonBytes,nextD64} from '../../src/sync-v2/protocol';
 import {objectOid,sealV2} from '../../src/sync-v2/sealed';
 import {signCommit,signedMessage} from '../../src/sync-v2/signing';
 import {b64} from '../../src/sync-v2/wire';
-import {binding,cipher,scope} from './fixture';
+import {SqlFixture,binding,cipher,scope} from './fixture';
 import {approved,keys,p5Fixture} from './p5-fixture';
 import {crypto} from './p2-fixture';
 
@@ -66,6 +66,22 @@ test('a failed batch keeps verified siblings on disk and caps fallback GET concu
   expect((await read()).size).toBe(ids.length);
   expect(routes(f.server.calls,'/objects/')).toBe(0);
  }finally{f.close();}
+});
+
+test('continued row downloads cannot evict the verified tree cache',async()=>{
+ const db=new SqlFixture(),binding='watch-index-retention';
+ try{
+  db.raw.exec(INDEX_OBJECT_SCHEMA);
+  const tree=buildTree(scope,[]),disk=new DiskIndexObjects(db,binding);
+  await disk.write(new Map([[tree.oid,tree.bytes]]));
+  db.raw.query(`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<4100)
+   INSERT INTO syncv2_index_objects SELECT ?, 'state:sha256:'||printf('%064x',n), 'AA==' FROM seq`).run(binding);
+  const latest=jsonBytes({recent:true});
+  await disk.write(new Map([[objectOid('state',latest),latest]]));
+  const reopened=new DiskIndexObjects(db,binding);
+  expect((await reopened.read([tree.oid])).get(tree.oid)).toEqual(tree.bytes);
+  expect((db.raw.query('SELECT COUNT(*) AS entries FROM syncv2_index_objects').get() as {entries:number}).entries).toBeLessThanOrEqual(4096);
+ }finally{db.close();}
 });
 
 test('one remote change in 5,400 authenticated rows applies without reopening unchanged rows',async()=>{

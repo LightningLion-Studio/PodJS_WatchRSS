@@ -5,6 +5,8 @@ import type {ProjectionSql,Statement} from '@podjs/framework/sql-projection';
 export const INDEX_OBJECT_SCHEMA='CREATE TABLE IF NOT EXISTS syncv2_index_objects(scope TEXT NOT NULL,oid TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(scope,oid))';
 const diskBytes=16*1024*1024;
 const diskEntries=4096;
+const treeBytes=12*1024*1024;
+const treeEntries=1024;
 const maxObjectBytes=64*1024;
 const allowed=(id:string)=>/^(tree|meta|state|state-refs):sha256:[a-f0-9]{64}$/.test(id);
 const matches=(id:string,raw:Uint8Array)=>objectOid(id.split(':',1)[0]!,raw)===id;
@@ -37,10 +39,16 @@ export class DiskIndexObjects {
    size+=body.length;
   }
   if(!page.length)return;
+  // A new download of row objects must leave room for the tree that locates
+  // the next unverified row on a later round.
   page.push({sql:`DELETE FROM syncv2_index_objects WHERE rowid IN (
-   SELECT rowid FROM (SELECT rowid,ROW_NUMBER() OVER(ORDER BY rowid DESC) AS n,
-    SUM(length(body)) OVER(ORDER BY rowid DESC) AS bytes FROM syncv2_index_objects WHERE scope=?)
-   WHERE n>? OR bytes>?)`,params:[this.scope,diskEntries,diskBytes]});
+   SELECT rowid FROM (
+    SELECT rowid,oid LIKE 'tree:%' AS tree,ROW_NUMBER() OVER retention AS n,
+     SUM(length(body)) OVER retention AS bytes FROM syncv2_index_objects WHERE scope=?
+    WINDOW retention AS (PARTITION BY oid LIKE 'tree:%' ORDER BY rowid DESC)
+   )
+   WHERE n>CASE WHEN tree THEN ? ELSE ? END OR bytes>CASE WHEN tree THEN ? ELSE ? END)`,
+   params:[this.scope,treeEntries,diskEntries-treeEntries,treeBytes,diskBytes-treeBytes]});
   await flush();
  }
 }
