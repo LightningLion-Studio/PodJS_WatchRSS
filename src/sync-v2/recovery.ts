@@ -22,6 +22,7 @@ export type RecoveryFile={oid:string;path:string;offset:number;length:number;sto
 export interface RecoveryPort {
  /** Independent per-account/repo local key. Never the cloud content key. */
  cipher:LocalCipher;randomId:()=>Promise<string>;trustedNow:()=>number|null;
+ yieldControl?:()=>Promise<void>;
  /** Must authenticate recipe edges/AEAD and return the exact necessary closure.
   * Raw bytes are hashed again below, before a recovery copy can be committed. */
  source:(refs:string[],changes:RecoveryDelta['changes'],archivedArticles?:ReadonlySet<string>)=>Promise<{oid:string;size:number;read:(offset:number,length:number)=>Promise<Uint8Array>}[]>;
@@ -42,16 +43,28 @@ export function recoveryBusiness(kind:Kind,value:Record<string,any>){
  let input=value;if(Object.hasOwn(value,'readingProgressMicros')){if(Object.hasOwn(value,'readingProgress'))throw Error('invalid_schema');uint(value.readingProgressMicros,1000000);input={...value,readingProgress:value.readingProgressMicros/1000000};delete input.readingProgressMicros;}
  const wire=toWire(kind,input);return {...wire.meta,...wire.state};
 }
-export function recoveryDelta(local:Record<string,RecoveryValue>,cloud:Record<string,RecoveryValue>,editBase:SyncState['editBase'],capturedKeys?:string[]):RecoveryDelta {
+function normalizeRecoveryRecord(entry:RecoveryValue|undefined){
+ if(!entry)return null;
+ exact(entry,['kind','value','bodyRefs']);if(!Array.isArray(entry.bodyRefs))throw Error('invalid_schema');
+ return {kind:entry.kind,value:recoveryBusiness(entry.kind,entry.value)};
+}
+function* recoveryChanges(local:Record<string,RecoveryValue>,cloud:Record<string,RecoveryValue>,editBase:SyncState['editBase'],capturedKeys?:string[]):Generator<void,RecoveryDelta>{
  const keys=capturedKeys??[...new Set([...Object.keys(local),...Object.keys(cloud)])],changes:RecoveryDelta['changes']=[],refs=new Set<string>();
  if(new Set(keys).size!==keys.length)throw Error('invalid_schema');
  for(const id of [...keys].sort()){
-  hexId(id,64);const l=local[id],c=cloud[id];for(const entry of [l,c])if(entry){exact(entry,['kind','value','bodyRefs']);recoveryBusiness(entry.kind,entry.value);if(!Array.isArray(entry.bodyRefs))throw Error('invalid_schema');}
-  if(canonical(l?{kind:l.kind,value:recoveryBusiness(l.kind,l.value)}:null)===canonical(c?{kind:c.kind,value:recoveryBusiness(c.kind,c.value)}:null))continue;
-  if(l){changes.push({id,kind:'set',value:recoveryBusiness(l.kind,l.value)});for(const ref of l.bodyRefs){oid(ref,ref.split(':')[0]);if(!/^(recipe|blob):/.test(ref))throw Error('invalid_oid');refs.add(ref);}}
-  else if(c)changes.push({id,kind:'remove'});
+  hexId(id,64);const l=local[id],before=normalizeRecoveryRecord(l),after=normalizeRecoveryRecord(cloud[id]);
+  if(canonical(before)!==canonical(after)){
+   if(l&&before){changes.push({id,kind:'set',value:before.value});for(const ref of l.bodyRefs){oid(ref,ref.split(':')[0]);if(!/^(recipe|blob):/.test(ref))throw Error('invalid_oid');refs.add(ref);}}
+   else if(after)changes.push({id,kind:'remove'});
+  }
+  yield;
  }
  return {version:2,changes,editBase:{...editBase},bodyRefs:[...refs].sort()};
+}
+export function recoveryDelta(local:Record<string,RecoveryValue>,cloud:Record<string,RecoveryValue>,editBase:SyncState['editBase'],capturedKeys?:string[]):RecoveryDelta {
+ const work=recoveryChanges(local,cloud,editBase,capturedKeys);let step=work.next();
+ while(!step.done)step=work.next();
+ return step.value;
 }
 export class WatchRecovery {
  constructor(readonly projection:WatchProjectionStore,readonly cache:WatchSpaceStore,readonly ports:RecoveryPort){}
@@ -105,7 +118,10 @@ export class WatchRecovery {
   const quota=this.ports.choiceQuota;
   const quotaCleanup=quota&&requestId?[quota.clear(requestId)]:[];
   const keep=before.keepDiscardedLocalChanges7Days;
-  const delta=recoveryDelta(input.local,input.cloud,before.editBase,keep?input.capturedKeys:required?.keys??input.capturedKeys);
+  const work=recoveryChanges(input.local,input.cloud,before.editBase,keep?input.capturedKeys:required?.keys??input.capturedKeys);
+  let deltaStep=work.next(),processed=0;
+  while(!deltaStep.done){if(++processed%32===0)await this.ports.yieldControl?.();deltaStep=work.next();}
+  const delta=deltaStep.value;
   const incomingBody=input.incomingBody;
   if(incomingBody){
    const id=input.capturedKeys?.[0],record=id?input.local[id]:undefined;

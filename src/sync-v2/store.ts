@@ -161,7 +161,16 @@ export class WatchProjectionStore {
  /** Base of an unsent edit kept in state.cloud.editBases. A large base (a long
   * note) is a chunked ref; the caller commits `statements` with the state. */
  async editBaseEntry(entity:string,base:any){const sealed=await this.sealSpilled('edit-base',entity,this.aad('edit-base',entity),base);if(!sealed.ref)return {value:base,statements:[]};return {value:{[CHUNKED_REF_KEY]:sealed.ref},statements:sealed.statements.filter(s=>!s.sql.startsWith('DELETE'))};}
- async editBases(state:SyncState):Promise<Record<string,any>>{const out:Record<string,any>={};for(const [id,v] of Object.entries(state.cloud?.editBases??{})){const ref=chunkedRef(v);out[id]=ref?(ref.owner!==id?(()=>{throw Error('authentication_required');})():parseCanonicalJson(await this.chunks('edit-base').read(ref,this.aad('edit-base',id)))):v;}return out;}
+ async editBases(state:SyncState,keys?:readonly string[]):Promise<Record<string,any>>{
+  const out:Record<string,any>={},bases=state.cloud?.editBases??{};
+  for(const id of keys??Object.keys(bases)){
+   if(!Object.hasOwn(bases,id))continue;
+   const value=bases[id],ref=chunkedRef(value);
+   if(ref&&ref.owner!==id)throw Error('authentication_required');
+   out[id]=ref?parseCanonicalJson(await this.chunks('edit-base').read(ref,this.aad('edit-base',id))):value;
+  }
+  return out;
+ }
  /** Drops edit-base chunk rows no longer referenced by `state`. */
  async sweepEditBases(state:SyncState){if(!this.cipher.blocks)return;const keep=new Set(Object.values(state.cloud?.editBases??{}).map(v=>chunkedRef(v)).filter(Boolean).map(r=>r!.owner+'\0'+r!.version)),binding=this.scopeKey+'#edit-base';
   const rows=await this.db.query('SELECT DISTINCT owner,version FROM podjs_sql_value_chunks WHERE binding=?',[binding]),drop=rows.filter(r=>!keep.has(String(r.owner)+'\0'+String(r.version)));

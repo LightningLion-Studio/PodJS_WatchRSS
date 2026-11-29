@@ -45,6 +45,25 @@ test('N07 a native article change before archive staging leaves the cloud choice
   expect(await f.db.query('SELECT owner FROM syncv2_legacy_body WHERE scope=?',[binding+'#native-recovery'])).toEqual([]);
  }finally{f.close();}
 });
+
+test('N07 yields during a large recovery diff before committing business changes',async()=>{
+ const f=await fixture();
+ try{
+  const local=Object.fromEntries(Array.from({length:65},(_,n)=>[n.toString(16).padStart(64,'0'),note()]));
+  let turns=0;
+  f.recovery.ports.yieldControl=async()=>{
+   const s=await f.projection.readStableState();
+   expect(s.pendingChoice).not.toBeNull();expect(s.recoveryCopies??[]).toEqual([]);
+   if(++turns===2)throw Error('cloud_sync_suspended');
+  };
+  await expect(f.choice(local,{})).rejects.toThrow('cloud_sync_suspended');
+  expect(turns).toBe(2);
+  expect((await f.projection.readStableState()).hasUnsentEdits).toBe(true);
+  delete f.recovery.ports.yieldControl;
+  const copy=(await f.choice(local,{}))!;
+  expect((await f.recovery.read(copy)).changes).toHaveLength(65);
+ }finally{f.close();}
+});
 for(const [i,v] of vector('eviction').cases.entries())test('P3B fixed eviction vector '+i,()=>{const evicted=planEviction(v.items,v.now,v.needed),freedBytes=v.items.filter((i:any)=>evicted.includes(i.entityKey)).reduce((n:number,i:any)=>n+i.localBytes,0);expect({evicted,freedBytes,placeholderKeys:evicted,promptUser:freedBytes<v.needed}).toEqual(v.expected);});
 test('P3B factory is inert by default',async()=>expect(await watchSpaceV2({host:async()=>{throw Error('unexpected');}} as any)).toBeNull());
 test('P3B auto_evict defaults off and survives reopen',async()=>{const f=await fixture();try{await f.add();expect(await f.space.runWindow(1)).toEqual({status:'disabled',freed:0,scanned:0});expect(f.requests).toBe(0);expect(await new WatchSpaceStore(f.db,cipher,f.cache.files,binding).enabled()).toBe(false);}finally{f.close();}});

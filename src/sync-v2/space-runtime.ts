@@ -33,6 +33,7 @@ export async function watchSpaceV2(options:{enabled?:boolean;host:CloudHostReque
   source:(refs,changes,articles)=>closures.source(refs,changes,articles),
   acknowledge:(delta,read,check)=>closures.acknowledgeRecovery(delta,read,options.trustedNow,check),
   reserve:options.recovery?.reserve??reserve,
+  yieldControl:async()=>{await host('runtime.delay',{milliseconds:1});},
   choiceQuota,cipher:localProjectionCipher(host,'recovery:'+options.accountScope+':'+binding),trustedNow:options.trustedNow,randomId,
  });
  const adopt=async(body:CachedBody)=>{if(body.status!=='ready')throw Error('content_not_ready');const descriptor=await content.derivedBody(body.item.entityKey,body.item.bodyRevision);if(body.plaintextSha256!==descriptor.recipe.plaintextSha256||body.item.recipeOid!==descriptor.recipeOid||body.item.localBytes!==descriptor.recipe.totalPlainBytes)throw Error('hash_mismatch');for(let at=0;at<descriptor.resources.length;at+=32)await store.register(descriptor.resources.slice(at,at+32));await store.add(body,descriptor.resources.map(r=>r.id));};

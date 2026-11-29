@@ -16,7 +16,7 @@ import {verifyCommit,type SigningPort} from './signing';
 import type {EnvelopeCrypto} from './sealed';
 import type {ApprovedKey} from './head-pins';
 import {PAGE_BYTES,type WatchProjectionStore,type SourceRecord} from './store';
-import {arrayRecordFeed,recordFact,type RecordFact,type RecordFeed,type StatementFeed} from './record-feed';
+import {recordFact,type RecordFact,type RecordFeed,type StatementFeed} from './record-feed';
 import type {WatchCloudIndex} from './cloud-index';
 import {PublicationLookupUnavailable,type WatchIndexPublisher,type BodyResolver} from './publisher';
 import type {WatchRecovery,ChoiceRecoveryValue,NativeArticleSource,RecoveryValue} from './recovery';
@@ -29,6 +29,7 @@ const clone=<T>(v:T):T=>JSON.parse(canonical(v));
 type RecordRow={entityKey:string;rowSequence:string;candidate:any;manifest?:any;row?:any;metadataOnly?:true;archivedBody?:true};
 type CachedChoiceRows={rowBasis:string;local:RecordRow[];cloud:RecordRow[]};
 const choiceRowBasis=(s:SyncState)=>canonical([s.businessRevision??null,s.cloud?.current??null,s.cloud?.unopenableNotes??null]);
+const CHOICE_PAGE_ROWS=32;
 export type CloudChoiceProgress=(value:{done:number;total:number})=>void;
 export type CloudChoicePreviewProgress=(value:{stage:'prepare'|'local'|'cloud'|'compare';rows:number}|{stage:'verify';rows:number;total:number})=>void;
 export interface AccountBusinessPort {
@@ -221,11 +222,17 @@ export class WatchAccountControl {
  private async prepareRecordPlan(state:SyncState,records:SourceRecord[],effects:Statement[]=[],basis=state,after:Statement[]=[]){
   const business=this.o.business,store=this.o.store;
   if(!business.prepareFeed)return store.prepareAccountProjection(state,records,[...effects,...await business.prepare(records,basis),...after]);
-  const hash=store.inputHasher(),byKey=new Map<string,SourceRecord>();
-  for(const r of records){hash.add(r);byKey.set(store.entityKeyFor(r.kind,r.logicalId),r);}
+  const hash=store.inputHasher(),byKey=new Map<string,SourceRecord>(),keys:string[]=[],facts:RecordFact[]=[];
+  for(let at=0;at<records.length;at+=CHOICE_PAGE_ROWS){
+   for(const r of records.slice(at,at+CHOICE_PAGE_ROWS)){
+    const key=store.entityKeyFor(r.kind,r.logicalId);
+    hash.add(r);byKey.set(key,r);keys.push(key);facts.push(recordFact(r));
+   }
+   if(at+CHOICE_PAGE_ROWS<records.length)await this.o.yieldControl?.();
+  }
   const inputHash=hash.finish(),binding=digest(['explicit',inputHash,digest(effects),digest(basis),...(after.length?[digest(after)]:[])]);
   return store.preparePagedProjection(state,async()=>{
-   const feed={...arrayRecordFeed(records,r=>store.entityKeyFor(r.kind,r.logicalId)),inputHash};
+   const feed:RecordFeed={keys,facts,inputHash,read:async(at,n)=>records.slice(at,at+n)};
    const native=business.prepareFeed!(feed,basis);
    return {records:feed,business:{async *run(){if(effects.length)yield effects;yield* native.run();if(after.length)yield after;}}};
   },async keys=>keys.map(k=>byKey.get(k)!),{},binding);
@@ -362,6 +369,8 @@ export class WatchAccountControl {
   // and writer lease identify the one operation whose reservation we can clear.
   await this.o.recovery.reclaimChoiceQuota(intent.requestId);
   checkCapture(await this.o.store.readState(),capture);
+  const round=this.o.progress?.();
+  round?.stage('choice');
   // Only an unmodified native projection and the same authenticated cloud view
   // can reuse the private preview. A reopened journal reads from SQLite.
   const rows=!intent.legacyKey&&cached?.rowBasis===choiceRowBasis(s)?cached:undefined;
@@ -379,7 +388,7 @@ export class WatchAccountControl {
   const legacy=intent.legacyKey?await this.o.store.legacyChoiceEntry(intent.legacyKey):null;
   if(legacy){if(digest(legacy)!==intent.legacyHash)throw Error('choice_stale');applyRows=localRows;localRows=await this.legacyOverlay(localRows,legacy.entry,cloudRows);capturedKeys=legacy.entry.entityKeys;decision=await this.o.store.prepareLegacyDecision(s,intent.legacyKey,'discarded-for-cloud');}
   const retained=intent.legacyKey?null:await this.retainUnsentNotes(s,localRows,cloudRows);
-  const records=this.records(retained?.rows??applyRows),next=decision?decision.next:this.applied(s,capture.accountOid,capture.accountRevision,capture.generation,intent.requestId);next.cloud.pendingCloudChoice=null;
+  const next=decision?decision.next:this.applied(s,capture.accountOid,capture.accountRevision,capture.generation,intent.requestId);next.cloud.pendingCloudChoice=null;
   if(retained?.recheck.length){
    next.hasUnsentEdits=true;next.localChangeRevision=nextD64(s.localChangeRevision);
    // These candidates were retained in the account apply, which also advances
@@ -390,31 +399,35 @@ export class WatchAccountControl {
   const nativeArticles=new Map<string,NativeArticleSource>();
   const cloudByKey=new Map(cloudRows.map(row=>[row.entityKey,row]));
   const total=localRows.length+cloudRows.length;
-  const round=this.o.progress?.();
-  round?.stage('choice');
   let done=0;
   const report=()=>{
-   if(!total||done%32!==0&&done!==total)return;
+   if(!total)return;
    round?.plan('items',total,done);
    try{progress?.({done,total});}catch{/* Progress observers cannot interrupt the choice. */}
   };
   report();
-  for(const r of localRows){
-   if(!selected||selected.has(r.entityKey)){
+  // Interleave the two verified inputs. Reading the cloud values in one
+  // synchronous burst would make the observed count jump past most of the work.
+  const pages=Math.ceil(Math.max(localRows.length,cloudRows.length)/CHOICE_PAGE_ROWS);
+  let localAt=0,cloudAt=0;
+  for(let page=1;page<=pages;page++){
+   const localEnd=Math.floor(localRows.length*page/pages),cloudEnd=Math.floor(cloudRows.length*page/pages);
+   for(;localAt<localEnd;localAt++){
+    const r=localRows[localAt]!;
+    if(selected&&!selected.has(r.entityKey))continue;
     const {nativeArticle,...value}=await this.recoveryRow(r,cloudByKey.get(r.entityKey),legacy?legacy.entry.bodyRefsByEntity?.[r.entityKey]??[]:undefined);
-    local[r.entityKey]=value;
-    if(nativeArticle)nativeArticles.set(r.entityKey,nativeArticle);
+    local[r.entityKey]=value;if(nativeArticle)nativeArticles.set(r.entityKey,nativeArticle);
    }
-   done++;report();
-  }
-  for(const r of cloudRows){
-   if(!selected||selected.has(r.entityKey))cloud[r.entityKey]={kind:r.candidate.meta.kind,value:fromWire(r.candidate.meta.kind,r.candidate.meta.payload,r.candidate.state.payload),bodyRefs:[]};
-   done++;report();
-   if(done%256===0)await this.o.yieldControl?.();
+   for(;cloudAt<cloudEnd;cloudAt++){
+    const r=cloudRows[cloudAt]!;
+    if(!selected||selected.has(r.entityKey))cloud[r.entityKey]={kind:r.candidate.meta.kind,value:fromWire(r.candidate.meta.kind,r.candidate.meta.payload,r.candidate.state.payload),bodyRefs:[]};
+   }
+   done=localAt+cloudAt;report();
+   if(page<pages)await this.o.yieldControl?.();
   }
   // Verify recovery before spending time or quota on the replacement plan.
   round?.stage('write');
-  const statements=decision?decision.statements:await this.prepareRecordPlan(s,records);
+  const statements=decision?decision.statements:await this.prepareRecordPlan(s,await this.choiceRecords(retained?.rows??applyRows,cloud,cloudByKey));
   let release:undefined|(()=>Promise<void>)=await this.reserveProjection(statements,intent.requestId);
   const releaseProjection=async()=>{await release?.();release=undefined;};
   try{
@@ -424,10 +437,24 @@ export class WatchAccountControl {
   }finally{await releaseProjection();}
   if(!intent.legacyKey)await this.flushApplied();await this.o.store.dropInactiveCloudRows(s.cloud.current.treeRoot);return {applied:!intent.legacyKey,commit:null,...(intent.legacyKey?{discarded:true}: {})};
  }
+ private async choiceRecords(rows:RecordRow[],cloud:Record<string,RecoveryValue>,cloudByKey:ReadonlyMap<string,RecordRow>){
+  const records:SourceRecord[]=[];
+  for(let at=0;at<rows.length;at+=CHOICE_PAGE_ROWS){
+   for(const row of rows.slice(at,at+CHOICE_PAGE_ROWS)){
+    const value=cloudByKey.get(row.entityKey)===row?cloud[row.entityKey]?.value:undefined;
+    if(!value){records.push(...this.records([row]));continue;}
+    const {meta,addedAtMillis}=row.candidate;
+    records.push({kind:meta.kind,logicalId:meta.logicalId,value,...(meta.addedAtSource==='original'?{addedAtMillis}:{})});
+   }
+   if(at+CHOICE_PAGE_ROWS<rows.length)await this.o.yieldControl?.();
+  }
+  return records;
+ }
  private async recoveryRow(row:RecordRow,cloud:RecordRow|null|undefined,legacyRefs?:string[]):Promise<ChoiceRecoveryValue>{
   const kind=row.candidate.meta.kind,value=fromWire(kind,row.candidate.meta.payload,row.candidate.state.payload);
   const unchanged=cloud&&canonical(toWire(kind,value))===canonical({meta:cloud.candidate.meta.payload,state:cloud.candidate.state.payload});
   if(unchanged||legacyRefs)return {kind,value,bodyRefs:unchanged?[]:legacyRefs!};
+  if(['folder','source','rss-state','book-reading'].includes(kind))return {kind,value,bodyRefs:[]};
   try{return await this.o.business.recoveryValue(row.entityKey);}
   catch(error){if(error instanceof Error)Object.assign(error,{recoveryKind:kind});throw error;}
  }
@@ -436,15 +463,16 @@ export class WatchAccountControl {
   * overlapping memo gets its own identity so the selected cloud row survives. */
  private async retainUnsentNotes(state:SyncState,local:RecordRow[],cloud:RecordRow[]){
   if(!state.hasUnsentEdits)return null;
-  const bases=await this.o.store.editBases(state),cloudById=new Map(cloud.map(row=>[row.entityKey,row]));
+  const notes=local.filter(row=>row.candidate.meta.kind==='note'&&!row.candidate.state.payload.deleted);
+  const bases=await this.o.store.editBases(state,notes.map(row=>row.entityKey)),cloudById=new Map(cloud.map(row=>[row.entityKey,row]));
   const rows=new Map(cloudById);
   const localById=new Map(local.map(row=>[row.entityKey,row]));
   const unopenable=state.cloud?.unopenableNotes??{};
   const root=state.editBase.accountOid?(await this.o.store.readHeader(state.editBase.accountOid))?.body.treeRoot:null;
   const localOnly:string[]=[],recheck=new Set<string>();
-  for(const row of local){
+  for(const row of notes){
+   await this.o.yieldControl?.();
    const c=row.candidate;
-   if(c.meta.kind!=='note'||c.state.payload.deleted)continue;
    const existing=cloudById.get(row.entityKey),hash=noteEditDigest(c),base=bases[row.entityKey];
    if((existing&&hash===noteEditDigest(existing.candidate))||(base&&hash===digest(base)))continue;
    let selected:RecordRow|null=rows.get(row.entityKey)??row;
@@ -523,7 +551,7 @@ export class WatchAccountControl {
  }
 
  private applied(s:SyncState,commitOid:string,revision:string,generation:string,requestId:string){
-  const next=clone(s);next.pendingChoice=s.pendingChoice?.inboxKeys.length?s.pendingChoice:null;next.activeGeneration=commitOid;next.hasUnsentEdits=false;next.acknowledgedLocalChangeRevision=s.localChangeRevision;next.editBase={accountOid:commitOid,generation};next.cloud={...next.cloud,followDelta:null,editBases:{},editCreates:[],publicationHeld:[],publicationScan:null,pendingApplied:{requestId:digest(['applied',requestId,commitOid,revision]).slice(0,32),commitOid,refRevision:revision,rollbackGeneration:generation}};return next;
+  return {...s,pendingChoice:s.pendingChoice?.inboxKeys.length?s.pendingChoice:null,activeGeneration:commitOid,hasUnsentEdits:false,acknowledgedLocalChangeRevision:s.localChangeRevision,editBase:{accountOid:commitOid,generation},cloud:{...s.cloud,followDelta:null,editBases:{},editCreates:[],publicationHeld:[],publicationScan:null,pendingApplied:{requestId:digest(['applied',requestId,commitOid,revision]).slice(0,32),commitOid,refRevision:revision,rollbackGeneration:generation}}};
  }
  async chooseLocal(proof:object,requestId:string){return this.choose(proof,requestId,false);}
  async chooseMerge(proof:object,requestId:string){return this.choose(proof,requestId,true);}
