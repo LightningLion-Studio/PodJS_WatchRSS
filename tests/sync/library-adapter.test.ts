@@ -275,6 +275,20 @@ test('a recovered native article restores the exact readable body and its regist
  }finally{f.sql.close();}
 });
 
+test('native article recovery does not bring oversized preview metadata into the watch cursor',async()=>{
+ const f=await setup();
+ try{
+  await f.db.execute('INSERT INTO article_previews(article_id,summary) VALUES(1,?)',['预'.repeat(800000)]);
+  const query=f.db.query.bind(f.db);
+  f.db.query=async(sql,params,label)=>{
+   const rows=await query(sql,params,label);
+   if(rows.some(row=>Object.values(row).some(value=>typeof value==='string'&&Buffer.byteLength(value)>2*1024*1024)))throw Error('CursorWindow row exceeds the watch limit');
+   return rows;
+  };
+  expect(await f.repo.cloudArticlePlain(f.id,true)).toEqual({contentHtml:null,contentText:'body'});
+ }finally{f.sql.close();}
+});
+
 test('legacy wire projection reuses body summaries after restart and rebuilds on journal loss',async()=>{
  const f=await setup();
  try{

@@ -12,7 +12,7 @@ import {noteAssetKeys,type NoteAssetStat} from '../notes/cloud-assets';
 import {MemoRepository} from '../notes/repository';
 import type {MemoNote} from '../notes/types';
 import type {SyncBodyCodec} from './article-body';
-import {BODY_CHUNK_SIZE} from './article-export';
+import {BODY_CHUNK_SIZE,type ExportedArticle} from './article-export';
 import {articleProjectionSignature} from './article-register-store';
 import {readNativeArticle} from '../sync-v2/native-article-archive';
 import type {LegacyBodyArchive} from '../sync-v2/legacy-body';
@@ -99,11 +99,11 @@ export class SqlLibraryBodyRepository {
  }
  /** P6 article bytes use the existing verified v1 cache and its native aliases. */
  cloudArticleBody(id:string){return this.run(async()=>{
-  const article=await this.cloudArticleSource(id);
+  const article=await this.cloudArticleSource(id,async itemIds=>(await this.local.cloudRestoreMetadata({ids:[id],itemIds,limit:100},undefined,itemIds===undefined)).articles);
   return article?this.local.cloudArticleBody(article):undefined;
  });}
  cloudArticlePlain(id:string,requireReadable=false){return this.run(async()=>{
-  const article=await this.cloudArticleSource(id),item=article?.cloudReadingItemId;
+  const article=await this.cloudArticleSource(id,itemIds=>this.local.cloudArticleLocators(id,itemIds)),item=article?.cloudReadingItemId;
   return item===undefined?undefined:this.local.cloudArticlePlain(item,requireReadable);
  });}
  /** Prepared after native metadata so the recovered original and its body
@@ -133,14 +133,14 @@ export class SqlLibraryBodyRepository {
    {sql:`UPDATE article_register_state SET body_pending=0,materialized_json=?||COALESCE((SELECT fetched_at FROM articles WHERE id=${item}),0)||? WHERE article_id=?`,params:[JSON.stringify(signature.slice(0,7)).slice(0,-1)+',',id,','+JSON.stringify(signature.slice(8)).slice(1),id]},
   ];
  }
- private async cloudArticleSource(id:string){
-  const direct=await this.local.cloudRestoreMetadata({ids:[id],limit:100},undefined,true);
-  const directExact=direct.articles.filter(a=>a.articleId===id||a.cloudLegacyArticleIds?.includes(id));
+ private async cloudArticleSource<T extends Pick<ExportedArticle,'articleId'|'cloudLegacyArticleIds'|'cloudReadingItemId'>>(id:string,page:(itemIds?:readonly number[])=>Promise<T[]>){
+  const matchesId=(article:T)=>article.articleId===id||article.cloudLegacyArticleIds?.includes(id);
+  const directExact=(await page()).filter(matchesId);
   if(directExact.length>1)throw Error('source_identity_missing');
   if(directExact.length===1)return directExact[0];
   await this.cloudState();const itemIds=await this.local.cloudReadingItemIds([await this.ports.codec.sha256(utf8Encode(id))]);if(itemIds.length>100)throw Error('source_identity_missing');
-  const page=await this.local.cloudRestoreMetadata({ids:[id],itemIds,limit:100}),exact=page.articles.filter(a=>a.articleId===id||a.cloudLegacyArticleIds?.includes(id));
-  const matches=exact.length?exact:page.articles.filter(a=>a.cloudReadingItemId!==undefined&&itemIds.includes(a.cloudReadingItemId));if(matches.length>1)throw Error('source_identity_missing');
+  const articles=await page(itemIds),exact=articles.filter(matchesId);
+  const matches=exact.length?exact:articles.filter(a=>a.cloudReadingItemId!==undefined&&itemIds.includes(a.cloudReadingItemId));if(matches.length>1)throw Error('source_identity_missing');
   return matches[0];
  }
 
