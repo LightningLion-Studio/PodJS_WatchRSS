@@ -12,29 +12,64 @@ export const FOLLOW_PAGES_SCHEMA=[
  'CREATE TRIGGER IF NOT EXISTS wrss_follow_cleanup AFTER UPDATE OF state_version ON syncv2_state WHEN OLD.state_version!=NEW.state_version BEGIN DELETE FROM syncv2_follow_pages WHERE scope=OLD.scope; DELETE FROM syncv2_follow_slot WHERE scope=OLD.scope; END',
 ];
 type Summary={records:number;operations:number;guards:number;inputHash:string;businessHash:string};
-// One disposable encrypted spool per scope. The state CAS retires it. The
-// random build token isolates conflicting writers and incomplete attempts.
+// One encrypted spool per scope and plan binding. Each saved fragment can
+// survive a restart. The state CAS retires the spool with the finished plan.
 export async function followPages(db:ProjectionSql,cipher:LocalCipher,scope:string,aad:string,stateHash:string,
- build:()=>Promise<{records:RecordFeed;business:StatementFeed}>){
+ build:()=>Promise<{records:RecordFeed;business:StatementFeed}>,shouldYield?:()=>boolean){
  const binding=digest(aad);
  const slot=(await db.query('SELECT token,summary FROM syncv2_follow_slot WHERE scope=? AND binding=?',[scope,binding]))[0];
  let token=String(slot?.token??''),summary:Summary;
  const address=(kind:string,start:number,part:number)=>JSON.stringify([aad,token,kind,start,part]);
+ const readPage=async(kind:string,start:number)=>{
+  const chunks:string[]=[];let part=0;
+  for(;;){
+   const rows=await db.query('SELECT part,body FROM syncv2_follow_pages WHERE scope=? AND token=? AND kind=? AND start=? AND part>=? ORDER BY part LIMIT 4',[scope,token,kind,start,part]);
+   if(!rows.length)return {text:chunks.join(''),part,complete:false};
+   for(const [index,row] of rows.entries()){
+    if(Number(row.part)!==part)throw Error('sql_program_incomplete');
+    const v=await cipher.open(address(kind,start,part++),String(row.body));
+    if(typeof v?.text!=='string'||!v.text.length||typeof v.last!=='boolean')throw Error('sql_program_incomplete');
+    chunks.push(v.text);
+    if(v.last){
+     if(index!==rows.length-1)throw Error('sql_program_incomplete');
+     return {text:chunks.join(''),part,complete:true};
+    }
+   }
+  }
+ };
  if(slot?.summary)summary=await cipher.open(address('summary',0,0),String(slot.summary));
  else{
-  token=String((await db.query('SELECT hex(randomblob(16)) AS token'))[0]!.token);
+  if(!slot){
+   token=String((await db.query('SELECT hex(randomblob(16)) AS token'))[0]!.token);
+   await db.transaction([{sql:'DELETE FROM syncv2_follow_pages WHERE scope=?',params:[scope]},
+    {sql:'INSERT OR REPLACE INTO syncv2_follow_slot VALUES(?,?,?,NULL)',params:[scope,token,binding]}]);
+  }
   const guard={sql:'INSERT INTO podjs_sql_cas_guard SELECT CASE WHEN EXISTS(SELECT 1 FROM syncv2_follow_slot WHERE scope=? AND token=?) THEN 1 ELSE 0 END',params:[scope,token]};
   const clear={sql:'DELETE FROM podjs_sql_cas_guard'};
-  await db.transaction([{sql:'DELETE FROM syncv2_follow_pages WHERE scope=?',params:[scope]},
-   {sql:'INSERT OR REPLACE INTO syncv2_follow_slot VALUES(?,?,?,NULL)',params:[scope,token,binding]}]);
+  const saved=slot?await db.query('SELECT kind,MAX(start) AS start FROM syncv2_follow_pages WHERE scope=? AND token=? GROUP BY kind',[scope,token]):[];
+  const savedThrough=new Map(saved.map(row=>[String(row.kind),Number(row.start)]));
+  const check=(kind:string,offset:number)=>{
+   if(shouldYield?.())throw Object.assign(Error('projection_preparing'),{preparation:{phase:'spool-'+kind,offset}});
+  };
   const write=async(kind:string,start:number,rows:readonly unknown[])=>{
+   check(kind,start);
    const raw=JSON.stringify(rows);
-   for(let part=0,at=0;at<raw.length;part++){
+   let part=0,at=0;
+   if(start<=(savedThrough.get(kind)??-1)){
+    const page=await readPage(kind,start);
+    if(!raw.startsWith(page.text)||(page.complete?raw.length!==page.text.length:raw.length===page.text.length))throw Error('sql_program_incomplete');
+    if(page.complete)return;
+    part=page.part;at=page.text.length;
+   }
+   const statements:Statement[]=[];
+   while(at<raw.length){
+    check(kind,start);
     let end=Math.min(at+8192,raw.length);
     if(end<raw.length&&raw.charCodeAt(end-1)>=0xd800&&raw.charCodeAt(end-1)<=0xdbff)end--;
     const body=await cipher.seal(address(kind,start,part),{last:end===raw.length,text:raw.slice(at,end)});
+    statements.push({sql:'INSERT INTO syncv2_follow_pages VALUES(?,?,?,?,?,?)',params:[scope,token,kind,start,part++,body]});
     at=end;
-    await db.transaction([guard,clear,{sql:'INSERT INTO syncv2_follow_pages VALUES(?,?,?,?,?,?)',params:[scope,token,kind,start,part,body]}]);
+    if(statements.length===4||at===raw.length)await db.transaction([guard,clear,...statements.splice(0)]);
    }
   };
   const {records,business}=await build(),hash=new ContentSha256();
@@ -58,14 +93,9 @@ export async function followPages(db:ProjectionSql,cipher:LocalCipher,scope:stri
   if(offset===total)return [];
   const first=(await db.query('SELECT start FROM syncv2_follow_pages WHERE scope=? AND token=? AND kind=? AND start<=? ORDER BY start DESC LIMIT 1',[scope,token,kind,offset]))[0];
   if(!first)throw Error('sql_program_incomplete');
-  const start=Number(first.start),chunks:string[]=[];
-  for(let part=0;;part++){
-   const row=(await db.query('SELECT body FROM syncv2_follow_pages WHERE scope=? AND token=? AND kind=? AND start=? AND part=?',[scope,token,kind,start,part]))[0];
-   if(!row)throw Error('sql_program_incomplete');
-   const v=await cipher.open(address(kind,start,part),String(row.body));
-   chunks.push(v.text);if(v.last)break;
-  }
-  const rows=JSON.parse(chunks.join('')).slice(offset-start,offset-start+limit);
+  const start=Number(first.start),page=await readPage(kind,start);
+  if(!page.complete)throw Error('sql_program_incomplete');
+  const rows=JSON.parse(page.text).slice(offset-start,offset-start+limit);
   if(!rows.length)throw Error('sql_program_incomplete');
   return rows;
  };

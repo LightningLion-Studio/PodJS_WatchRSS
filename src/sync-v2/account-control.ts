@@ -269,7 +269,7 @@ export class WatchAccountControl {
    const feed:RecordFeed={keys,facts,inputHash,read:async(at,n)=>records.slice(at,at+n)};
    const native=business.prepareFeed!(feed,basis,witness);
    return {records:feed,business:{async *run(){if(effects.length)yield effects;yield* native.run();if(after.length)yield after;}}};
-  },async keys=>keys.map(k=>byKey.get(k)!),{},binding);
+  },async keys=>keys.map(k=>byKey.get(k)!),continueChoice?{shouldYield:this.o.choiceShouldYield}:{},binding);
   let checkpoint:string|undefined;
   for(;;){
    try{return await prepare();}catch(error){

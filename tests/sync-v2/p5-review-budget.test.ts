@@ -3,7 +3,7 @@ import {immutableText,fixtureInputs} from '../helpers/immutable-cache';
 import {test,expect} from 'bun:test';
 import {randomBytes} from 'node:crypto';
 import {p5Fixture,dirtyRollback} from './p5-fixture';
-import {noteValue} from './fixture';
+import {noteValue,cipher as cipherForFollow,scope as followScope} from './fixture';
 const id=()=>randomBytes(16).toString('hex');
 const populated=populatedNoteFixture;
 for(const mode of ['cloud','merge'] as const)test('P5R 256 short notes preflight and atomic '+mode+' apply',async()=>{const f=await populated(256);try{await dirtyRollback(f,mode==='merge'?async()=>{await f.db.execute("UPDATE memo_notes SET markdown='safely merged text',plain_text='safely merged text',updated_at=updated_at+1 WHERE note_id='n'");await f.scan();}:undefined);const p=await f.control.pendingChoice();if(mode==='merge'){expect(p?.canMerge).toBe(true);await f.control.chooseMerge(p!.proof,id());}else await f.control.chooseCloud(p!.proof,id());expect((await f.db.query('SELECT COUNT(*) AS n FROM memo_notes'))[0]!.n).toBe(mode==='cloud'?257:256);expect((await f.projection.readStableState()).pendingChoice).toBeNull();expect((await f.projection.readState()).hasUnsentEdits).toBe(mode==='cloud');if(mode==='merge')expect((await f.db.query("SELECT markdown FROM memo_notes WHERE note_id='n'"))[0]!.markdown).toBe('safely merged text');}finally{f.close();}},180000);
@@ -39,3 +39,37 @@ test('reopened follow plan reads indexed pages without regenerating its business
   throw Error('preparation did not finish');
  }finally{f.close();}
 },30000);
+
+test('interrupted native write spool keeps authenticated pages when reopened',async()=>{
+ const f=await p5Fixture();
+ try{
+  const {followPages}=await import('../../src/sync-v2/follow-pages');
+  const {digest,canonical}=await import('../../src/sync-v2/protocol');
+  const ops=Array.from({length:65},(_,i)=>({sql:'SELECT ?',params:[String(i)+':'+('正文'.repeat(i===0?17000:100))]}));
+  const records={keys:[],facts:[],inputHash:digest('verified records'),read:async()=>[]};
+  const build=async()=>({records,business:{async *run(){yield ops;}}});
+  const resume=()=>followPages(f.db,cipherForFollow,canonical(followScope),'write-fixture',digest('stable state'),build);
+  const transaction=f.db.transaction.bind(f.db);
+  let interrupted=false;
+  f.db.transaction=async statements=>{
+   if(!interrupted&&statements.some(s=>s.sql.startsWith('INSERT INTO syncv2_follow_pages')&&s.params?.[2]==='ops'&&s.params[3]===0&&Number(s.params[4])>=4)){
+    interrupted=true;
+    throw Error('interrupted_write_spool');
+   }
+   return transaction(statements);
+  };
+  await expect(resume()).rejects.toThrow('interrupted_write_spool');
+  const saved=await f.db.query('SELECT token,start,part,body FROM syncv2_follow_pages ORDER BY start,part');
+  expect(saved).toHaveLength(4);
+  const page=await resume();
+  const persisted=await f.db.query("SELECT token,start,part,body FROM syncv2_follow_pages WHERE kind='ops' ORDER BY start,part");
+  expect(persisted.slice(0,4)).toEqual(saved);
+  const read=[];
+  for(let at=0;at<page.operations;){
+   const group=await page.statements(at);
+   read.push(...group);
+   at+=group.length;
+  }
+  expect(read).toEqual(ops);
+ }finally{f.close();}
+});

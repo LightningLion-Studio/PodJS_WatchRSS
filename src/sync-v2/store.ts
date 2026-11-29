@@ -318,8 +318,8 @@ export class WatchProjectionStore {
  /** The account-apply input digest, one record at a time (R4 feeds compute it
   * while they are built, so preparation needs no extra pass). */
  inputHasher(){const h=new ContentSha256();return {add:(r:SourceRecord)=>updateSha256Parts(h,[jsonBytes(candidates(r.kind,r.logicalId,entityKey(this.key,this.scope.repoId,r.kind,r.logicalId),r.value,r.addedAtMillis,this.segmentOptions()))]),finish:()=>h.finish()};}
- async preparePagedProjection(before:SyncState,build:()=>Promise<{records:RecordFeed;business:StatementFeed}>,read:(keys:readonly string[])=>Promise<SourceRecord[]>,budget:{maxSteps?:number;maxMillis?:number}={},inputBinding='follow'){
-  const stateHash=digest(before),pages=await followPages(this.db,this.cipher,this.scopeKey,this.aad('follow-pages-v1',digest([stateHash,this.segmentOptions(),inputBinding])),stateHash,build);
+ async preparePagedProjection(before:SyncState,build:()=>Promise<{records:RecordFeed;business:StatementFeed}>,read:(keys:readonly string[])=>Promise<SourceRecord[]>,budget:{maxSteps?:number;maxMillis?:number;shouldYield?:()=>boolean}={},inputBinding='follow'){
+  const stateHash=digest(before),pages=await followPages(this.db,this.cipher,this.scopeKey,this.aad('follow-pages-v2',digest([stateHash,this.segmentOptions(),inputBinding])),stateHash,build,budget.shouldYield);
   const records:RecordFeed={keys:[],facts:[],inputHash:pages.inputHash,read:async(at,n)=>read(await pages.keys(at,n))};
   return this.prepareAccountProjection(before,records,[],budget,pages);
  }
