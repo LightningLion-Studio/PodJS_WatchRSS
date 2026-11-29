@@ -19,6 +19,7 @@ import {PAGE_BYTES,type WatchProjectionStore,type SourceRecord} from './store';
 import {recordFact,type RecordFact,type RecordFeed,type StatementFeed} from './record-feed';
 import type {WatchCloudIndex} from './cloud-index';
 import {PublicationLookupUnavailable,type WatchIndexPublisher,type BodyResolver} from './publisher';
+import type {BookArchivePlan} from '../books/archive-restore';
 import type {WatchRecovery,ChoiceRecoveryValue,NativeBodySource,RecoveryValue} from './recovery';
 import type {RecoveryRowWitness} from './business-closure';
 import type {SyncV2Http} from './http';
@@ -63,7 +64,7 @@ export interface AccountControlOptions {
  /** Product entries authenticate the winning head before reconciling an intent. */
  preserveStalePublication?:boolean;
  prepareArchivedAsset?:(key:string,archive:LegacyBodyArchive)=>Promise<Statement[]>;
- prepareArchivedBook?:(book:BookState,archive:LegacyBodyArchive)=>Promise<Statement[]>;
+ prepareArchivedBook?:(book:BookState,archive:LegacyBodyArchive,native?:true)=>Promise<Statement[]|BookArchivePlan>;
  prepareArchivedArticle?:(article:Record<string,any>,archive:LegacyBodyArchive)=>Promise<Statement[]>;
 }
 export class WatchAccountControl {
@@ -99,7 +100,10 @@ export class WatchAccountControl {
    for(const [id,original] of native??[]){
     const candidate=rows.get(id)?.candidate;
     if(candidate?.meta.kind==='book'&&Object.hasOwn(delta.bookBodies??{},id)&&this.o.prepareArchivedBook){
-     nativeEffects.push(...await this.o.prepareArchivedBook(fromWire('book',candidate.meta.payload,candidate.state.payload) as BookState,original));
+     const plan=await this.o.prepareArchivedBook(fromWire('book',candidate.meta.payload,candidate.state.payload) as BookState,original,true);
+     if(Array.isArray(plan))throw Error('closure_incomplete');
+     effects.push(...plan.before);
+     nativeEffects.push(...plan.after);
     }else if(candidate?.meta.kind==='article'&&Object.hasOwn(delta.articleBodies??{},id)&&this.o.prepareArchivedArticle){
      nativeEffects.push(...await this.o.prepareArchivedArticle(fromWire('article',candidate.meta.payload,candidate.state.payload),original));
     }else throw Error('closure_incomplete');
@@ -113,7 +117,9 @@ export class WatchAccountControl {
   if(row?.candidate.meta.kind==='asset'&&this.o.prepareArchivedAsset)return this.o.prepareArchivedAsset(row.candidate.meta.logicalId,archive);
   if(row?.candidate.meta.kind!=='book'||!prepare)throw Error('closure_incomplete');
   const book=fromWire('book',row.candidate.meta.payload,row.candidate.state.payload) as BookState;
-  return prepare(book,archive);
+  const statements=await prepare(book,archive);
+  if(!Array.isArray(statements))throw Error('closure_incomplete');
+  return statements;
  }
  private async local(report?:(rows:number)=>void){
   const out:RecordRow[]=[];let after='',pages=0;

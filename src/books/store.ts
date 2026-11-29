@@ -453,15 +453,13 @@ export class SqlBookStore {
   * until the revision, lifecycle, chapter rows and receipt commit together. */
  async installBinaryPackage(info:BookFileInfo,incoming:Pick<BookState,'bookId'|'fingerprint'|'deleted'|'instanceId'|'lifecycle'>,stageKey:string,
   scan:(visit:((header:BookPackageHeader,chapter:StreamedBookChapter)=>Promise<void>)|undefined)=>Promise<void>,
-  publish:()=>Promise<BookFileInfo>,boundary:ReceiptBoundary):Promise<void>{
-  await this.capture();
+  publish:()=>Promise<BookFileInfo>,boundary:ReceiptBoundary,restored?:BookState):Promise<void>{
+  if(!restored)await this.capture();
   const revision=await libraryRevision(this.db),id=incoming.bookId;
-  const previous=await this.record(id);
-  if(!previous)throw Error('book_package_identity_or_size');
-  const current=this.state(previous),retained=current.deleted||incoming.deleted||
-   compareLifecycleTokens(current.lifecycle,incoming.lifecycle)!==0;
-  if(current.fingerprint!==incoming.fingerprint||current.instanceId!==incoming.instanceId)throw Error('book_package_identity_or_size');
-  const installed=await this.package(id);
+  const previous=await this.record(id),current=restored??(previous&&this.state(previous));
+  if(!current||current.bookId!==id||current.fingerprint!==incoming.fingerprint||current.instanceId!==incoming.instanceId)throw Error('book_package_identity_or_size');
+  const retained=current.deleted||incoming.deleted||compareLifecycleTokens(current.lifecycle,incoming.lifecycle)!==0;
+  const installed=restored?undefined:await this.package(id);
   const installedDirectory=installed?(await this.db.query('SELECT count(*) AS count FROM sync_book_chapters WHERE book_id=?',[id]))[0]:undefined;
   if(retained||installed&&num(installedDirectory?.count)===current.chapterCount){
    await scan(undefined);
@@ -502,8 +500,10 @@ export class SqlBookStore {
    const channel=old?str(old.channel_url):candidate?root:single?'https://watchrss.local/import-content':header.sourceUrl;
    const article=mapped?str(mapped.article_id):await bookArticleId(id,chapterIndex,this.ports.sha256);
    const wire=old?.article_id?str(old.article_id):await this.ports.stableId(url);
-   const clock=num((await this.db.query('SELECT max(changed_at) AS clock FROM sync_article_deletions WHERE url=?',[chapter.url]))[0]?.clock);
-   if(clock>(current.lifecycle?.startedAt??current.updatedAt)){deletionSet.add(chapterIndex);maxDelete=Math.max(maxDelete,clock);}
+   if(!restored){
+    const clock=num((await this.db.query('SELECT max(changed_at) AS clock FROM sync_article_deletions WHERE url=?',[chapter.url]))[0]?.clock);
+    if(clock>(current.lifecycle?.startedAt??current.updatedAt)){deletionSet.add(chapterIndex);maxDelete=Math.max(maxDelete,clock);}
+   }
    staged.push({sql:'INSERT INTO sync_book_stage(book_id,package_sha256,chapter_index,book_article_id,wire_id,url,channel_url,channel_title,title,content,html,text,deleted,existing_item,chapter_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
     params:[...key,chapterIndex,article,wire,url,channel,single?'导入内容':'',chapter.title,chapter.content,chapter.html,chapter.text,deletionSet.has(chapterIndex)?1:0,old?num(old.id):null,chapter.chapterHash]});
    urls.add(url);stagedBytes+=4*(chapter.title.length+url.length+channel.length)+1024;
@@ -515,9 +515,9 @@ export class SqlBookStore {
   const published=await publish(),deletion=await this.deletionStatements(next,boundary);
   boundary.check?.();
   await this.commitBinary(boundary,this.packageStatements(next,published,stageKey,revision,null,boundary.before,
-   [...deletion.members,...deletion.effects,...this.displayReceiptStatements(id),...boundary.after('merged')],boundary));
+   [...deletion.members,...deletion.effects,...this.displayReceiptStatements(id),...boundary.after('merged')],boundary,restored!==undefined));
  }
- private packageStatements(next:BookState,published:BookFileInfo,stagedSha:string,revision:number,binding:string|null,prefix:readonly Statement[]=[],suffix:readonly Statement[]=[],boundary?:ReceiptBoundary):Statement[]{
+ private packageStatements(next:BookState,published:BookFileInfo,stagedSha:string,revision:number,binding:string|null,prefix:readonly Statement[]=[],suffix:readonly Statement[]=[],boundary?:ReceiptBoundary,restore=false):Statement[]{
   const id=next.bookId;
   const key=[id,stagedSha],where='s.book_id=? AND s.package_sha256=?',join='FROM sync_book_stage s LEFT JOIN channels ch ON ch.url=s.channel_url LEFT JOIN articles a ON a.id=s.existing_item OR (s.existing_item IS NULL AND a.channel_id=ch.id AND a.dedup_key=s.wire_id)';
   const channelTitle=boundary?"CASE WHEN s.channel_title='导入内容' THEN s.channel_title ELSE ? END":'s.channel_title';
@@ -526,7 +526,10 @@ export class SqlBookStore {
    {sql:'INSERT OR IGNORE INTO channels(url,title,created_at,sort_order) SELECT DISTINCT s.channel_url,'+channelTitle+',1,-1 FROM sync_book_stage s WHERE '+where+' AND s.deleted=0',params:boundary?[next.title,...key]:key},
    {sql:'INSERT OR IGNORE INTO source_preferences(channel_id,use_original_content,read_preset) SELECT DISTINCT ch.id,1,\'default\' FROM sync_book_stage s JOIN channels ch ON ch.url=s.channel_url WHERE '+where+' AND s.deleted=0',params:key},
    {sql:'INSERT OR IGNORE INTO articles(channel_id,title,description,content,link,guid,dedup_key,fetched_at) SELECT ch.id,s.title,\'\',s.content,s.url,s.wire_id,s.wire_id,1 FROM sync_book_stage s JOIN channels ch ON ch.url=s.channel_url WHERE '+where+' AND s.deleted=0 AND s.existing_item IS NULL',params:key},
-   {sql:'INSERT OR IGNORE INTO article_sync_content(item_id,content_html,content_text,body_hash,body_bytes,chunk_size,chunk_hashes,content_bytes) SELECT a.id,s.html,s.text,\'\',0,0,\'[]\',0 '+join+' WHERE '+where+' AND s.deleted=0 AND a.id IS NOT NULL',params:key},
+   ...(restore?[{sql:`UPDATE articles SET content=(SELECT s.content FROM sync_book_stage s WHERE ${where} AND s.deleted=0 AND s.existing_item=articles.id) WHERE id IN(SELECT s.existing_item FROM sync_book_stage s WHERE ${where} AND s.deleted=0)`,params:[...key,...key]},
+    ...['article_body_chunks','article_original_chunks','article_original_meta'].map(table=>({sql:`DELETE FROM ${table} WHERE article_id IN(SELECT s.existing_item FROM sync_book_stage s WHERE ${where} AND s.deleted=0)`,params:key})),
+    {sql:`DELETE FROM article_sync_encoding_cache WHERE item_id IN(SELECT s.existing_item FROM sync_book_stage s WHERE ${where} AND s.deleted=0)`,params:key}]:[]),
+   {sql:'INSERT '+(restore?'OR REPLACE':'OR IGNORE')+' INTO article_sync_content(item_id,content_html,content_text,body_hash,body_bytes,chunk_size,chunk_hashes,content_bytes) SELECT a.id,s.html,s.text,\'\',0,0,\'[]\',0 '+join+' WHERE '+where+' AND s.deleted=0 AND a.id IS NOT NULL',params:key},
    {sql:'INSERT OR IGNORE INTO sync_article_ids(article_id,item_id,url) SELECT s.wire_id,a.id,s.url '+join+' WHERE '+where+' AND s.deleted=0 AND a.id IS NOT NULL',params:key},
    {sql:'INSERT INTO sync_book_chapters(book_id,chapter_index,article_id,item_id,url,chapter_hash) SELECT s.book_id,s.chapter_index,s.book_article_id,CASE WHEN s.deleted=1 THEN NULL ELSE a.id END,s.url,s.chapter_hash '+join+' WHERE '+where+' ON CONFLICT(book_id,chapter_index) DO UPDATE SET item_id=excluded.item_id',params:key}];
   for(const field of ['book_article_id','wire_id'])ss.push({sql:'INSERT INTO sync_book_aliases(book_id,chapter_index,article_id,item_id,url,channel_url,wire_identity) SELECT s.book_id,s.chapter_index,s.'+field+',CASE WHEN s.deleted=1 THEN NULL ELSE a.id END,s.url,s.channel_url,'+(field==='wire_id'?'1':'CASE WHEN s.book_article_id=s.wire_id THEN 1 ELSE 0 END')+' '+join+' WHERE '+where+' ON CONFLICT(book_id,chapter_index,article_id) DO UPDATE SET item_id=excluded.item_id,wire_identity=max(wire_identity,excluded.wire_identity)',params:key});

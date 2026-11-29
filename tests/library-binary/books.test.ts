@@ -435,6 +435,36 @@ test('B2 book prepared from the protected archive stays hidden until business co
  }finally{await f.dispose();}
 });
 
+test('N07 archived book can be recovered after Keep Cloud removed its local row',async()=>{
+ const f=await binaryRuntime({fileRefs:true});
+ try{
+  const {repository,files}=await attachBinaryBooks(f);
+  const book=await sampleBook(f,files,CHUNK_BYTES+7),id=book.state.bookId;
+  const archive={ref:{...book.info,owner:'e'.repeat(64)},read:async(visit:(part:Uint8Array,offset:number)=>Promise<void>)=>{
+   for(let offset=0;offset<book.info.size;offset+=CHUNK_BYTES){
+    const {bytes}=await files.readBytes(book.path,offset,CHUNK_BYTES);
+    await visit(bytes,offset);
+   }
+  }};
+  const plan=await prepareArchivedBook(repository.books!,files,book.state,archive,()=>{},true);
+  expect(await repository.books!.transferState(id)).toBeUndefined();
+  expect(await f.db.query('SELECT id FROM articles')).toEqual([]);
+  await f.db.transaction([...plan.before,{sql:'INSERT INTO sync_books(book_id,fingerprint,chapter_count,state_json) VALUES(?,?,?,?)',params:[id,book.state.fingerprint,book.state.chapterCount,JSON.stringify(book.state)]},...plan.after]);
+  expect(await repository.books!.package(id)).toMatchObject(book.info);
+  expect(await f.db.query('SELECT id FROM articles')).toHaveLength(book.state.chapterCount);
+  const original=await f.db.query('SELECT content FROM articles');
+  await f.db.execute("UPDATE articles SET content='different selected body'");
+  await f.db.execute("UPDATE article_sync_content SET content_text='different selected body'");
+  const repeated=await prepareArchivedBook(repository.books!,files,book.state,archive,()=>{},true);
+  expect(await f.db.query('SELECT content FROM articles')).toEqual([{content:'different selected body'}]);
+  await f.db.transaction([...repeated.before,...repeated.after]);
+  const restored=await f.db.query('SELECT content FROM articles');
+  expect(restored).toHaveLength(original.length);
+  expect(restored[0]!.content).not.toBe('different selected body');
+  expect(await repository.books!.package(id)).toMatchObject(book.info);
+ }finally{await f.dispose();}
+});
+
 test('B2 commit after rollback retains verified package bytes without an APPLIED receipt',async()=>{
  const f=await binaryRuntime({fileRefs:true,...v2Identity});let peer:Awaited<ReturnType<typeof receiver>>|undefined;
  try{

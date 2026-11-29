@@ -6,7 +6,10 @@ import type {SqlBookStore} from './store';
 
 /** Produce the same final transaction as B2, with the package and chapters
  * staged first. The caller commits it at the Sync v2 business CAS. */
-export async function prepareArchivedBook(store:SqlBookStore,files:BinaryBookFiles,book:BookState,archive:LegacyBodyArchive,check:()=>void):Promise<Statement[]>{
+export type BookArchivePlan={before:Statement[];after:Statement[]};
+export function prepareArchivedBook(store:SqlBookStore,files:BinaryBookFiles,book:BookState,archive:LegacyBodyArchive,check:()=>void,restore:true):Promise<BookArchivePlan>;
+export function prepareArchivedBook(store:SqlBookStore,files:BinaryBookFiles,book:BookState,archive:LegacyBodyArchive,check:()=>void):Promise<Statement[]>;
+export async function prepareArchivedBook(store:SqlBookStore,files:BinaryBookFiles,book:BookState,archive:LegacyBodyArchive,check:()=>void,restore?:true):Promise<Statement[]|BookArchivePlan>{
  const {size,sha256,owner}=archive.ref,final='books/'+book.bookId+'-'+sha256+'.jsonl';
  if(((await files.stat('books')).usableBytes??0)<size*2+1048576)throw Error('storage_pressure');
  const path=(await files.createTemp('books')).path;
@@ -26,8 +29,9 @@ export async function prepareArchivedBook(store:SqlBookStore,files:BinaryBookFil
   },{
    check,before:[],after:outcome=>{if(outcome==='retainedLocal')throw Error('body_revision_changed');return [];},
    transaction:async plan=>{statements=plan;},
-  });
-  if(!statements)throw Error('closure_incomplete');
-  return statements;
+  },restore?book:undefined);
+  if(!statements?.length)throw Error('closure_incomplete');
+  // Native recovery first checks the snapshot, then publishes after metadata.
+  return restore?{before:statements.slice(0,1),after:statements.slice(1)}:statements;
  }finally{await files.remove(path).catch(()=>{});}
 }
