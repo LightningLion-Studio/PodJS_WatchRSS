@@ -83,9 +83,16 @@ export class SqlDomainDefinitions {
   for(const d of SYNC_DOMAINS){
    const deps=dependencies[d],owned=desired.get(d)!;
    const layout=deps.map(t=>[t,tableMap.get(t)?.sql??null,columns.get(t)??[]]);
-   const effectiveTriggers=triggers.filter(t=>deps.includes(String(t.tbl_name))&&!String(t.name).startsWith('sync_fast_')).map(t=>[t.name,t.tbl_name,revisions.get(String(t.name))??t.sql]);
-   const definition=await hashJavaText(JSON.stringify(['watchrss-domain-definition-v2',this.protocolVersion,d,this.encoders[d],schema,layout,effectiveTriggers,[...owned]]),this.codec);
-   const old=stored.get(d),expectedGeneration=old?await hashJavaText('watchrss.ble.library-cache.v1\n'+definition+'\n'+String(old.epoch),this.codec):'',ownedTriggersChanged=[...owned].some(([name,sql])=>actual.get(name)!==sql),revisionTriggersChanged=[...revisions].some(([name,sql])=>deps.includes(String(triggers.find(t=>t.name===name)?.tbl_name))&&actual.get(name)!==sql),valid=old?.generation===expectedGeneration&&old?.definition===definition&&!ownedTriggersChanged&&!revisionTriggersChanged;
+   const priorTriggers=triggers.filter(t=>deps.includes(String(t.tbl_name))&&!String(t.name).startsWith('sync_fast_')).map(t=>[t.name,t.tbl_name,revisions.get(String(t.name))??t.sql]);
+   // Cloud change tracking only records a revision and dirty keys for its own
+   // projection. Installing its triggers does not change the Bluetooth data.
+   const effectiveTriggers=priorTriggers.filter(([name,,sql])=>!String(name).startsWith('syncv2_')||!String(sql).includes('INSERT INTO business_sync_revision('));
+   const fingerprint=(list:unknown[][])=>hashJavaText(JSON.stringify(['watchrss-domain-definition-v2',this.protocolVersion,d,this.encoders[d],schema,layout,list,[...owned]]),this.codec);
+   const old=stored.get(d);let definition=await fingerprint(effectiveTriggers);
+   // Existing receipts may already bind the same definition with the cloud
+   // observers included. Preserve that binding until a real definition change.
+   if(old&&old.definition!==definition&&priorTriggers.length!==effectiveTriggers.length&&await fingerprint(priorTriggers)===old.definition)definition=String(old.definition);
+   const expectedGeneration=old?await hashJavaText('watchrss.ble.library-cache.v1\n'+definition+'\n'+String(old.epoch),this.codec):'',ownedTriggersChanged=[...owned].some(([name,sql])=>actual.get(name)!==sql),revisionTriggersChanged=[...revisions].some(([name,sql])=>deps.includes(String(triggers.find(t=>t.name===name)?.tbl_name))&&actual.get(name)!==sql),valid=old?.generation===expectedGeneration&&old?.definition===definition&&!ownedTriggersChanged&&!revisionTriggersChanged;
    if(valid){next[d]={encoder:this.encoders[d],schema,definition,epoch:String(old.epoch),generation:String(old.generation),seeded:!!Number(old.seeded)};continue;}
    invalidated.push(d);try{this.diagnostic?.({event:'library-work',stage:'definitions-invalidate',outcome:'started',domain:d,definitionChanged:old?.definition===definition?0:1,generationChanged:old?.generation===expectedGeneration?0:1,ownedTriggersChanged:ownedTriggersChanged?1:0,revisionTriggersChanged:revisionTriggersChanged?1:0,durationMillis:0});}catch{}
    const epoch=String((await this.db.query('SELECT lower(hex(randomblob(16))) epoch'))[0]!.epoch),generation=await hashJavaText('watchrss.ble.library-cache.v1\n'+definition+'\n'+epoch,this.codec);

@@ -9,6 +9,7 @@ import {SqlDomainVectorStore,DOMAIN_FAST_PATH_PROFILE} from '../../src/sync/doma
 import {LibraryProjectionCache} from '../../src/sync/projection-cache';
 import {initializeSchema} from '../../src/core/schema';
 import {initializeMemoSchema} from '../../src/notes/repository';
+import {businessRevision,installBusinessRevision} from '../../src/sync-v2/business-revision';
 import type {SqlDatabase} from '../../src/core/types';
 const a='a'.repeat(64),b='b'.repeat(64),hash=async(bytes:Uint8Array)=>new Bun.CryptoHasher('sha256').update(bytes).digest('hex');
 const remote=Object.fromEntries(SYNC_DOMAINS.map(d=>[d,b])),versions=Object.fromEntries(SYNC_DOMAINS.map(d=>[d,{encoder:1,schema:18,definition:b}]));
@@ -41,6 +42,26 @@ test('R47.1 live ADD COLUMN refreshes trigger columns and same-clock writes bump
  await f.db.execute("INSERT INTO memo_notes(note_id,title,markdown,plain_text,content_hash,base_content_hash,base_markdown,created_at,updated_at,modified_by) VALUES('n','N','','','','','',1,1,'watch')");const n=Number((await f.db.query("SELECT revision FROM sync_fast_versions WHERE domain='notes'"))[0]!.revision);
  await f.db.execute("UPDATE memo_notes SET new_state='changed' WHERE note_id='n'");expect(Number((await f.db.query("SELECT revision FROM sync_fast_versions WHERE domain='notes'"))[0]!.revision)).toBe(n+1);
  }finally{f.sql.close();}});
+test('installing cloud change tracking preserves Bluetooth definitions and the captured library revision',async()=>{
+ const f=await fixture();
+ try{
+  await f.db.execute("INSERT INTO channels(id,url,title,created_at) VALUES(1,'https://synthetic.invalid/book','Book',1)");
+  await f.db.execute("INSERT INTO articles(id,channel_id,title,link,dedup_key,fetched_at) VALUES(1,1,'Chapter','https://synthetic.invalid/chapter','chapter',1)");
+  await f.db.execute("INSERT INTO sync_books(book_id,fingerprint,chapter_count,state_json,registration_complete) VALUES('book','fingerprint',1,'{}',1)");
+  await f.db.execute("INSERT INTO sync_book_aliases VALUES('book',1,'chapter',1,'https://synthetic.invalid/chapter','https://synthetic.invalid/book',1)");
+  const defs=new SqlDomainDefinitions(f.db,{sha256:hash}),before=await defs.ensure();
+  await f.db.execute('DELETE FROM sync_book_reading_dirty');
+  await installBusinessRevision(f.db);
+  const capture=await businessRevision(f.db);
+  const after=await defs.ensure();
+  expect(await businessRevision(f.db)).toEqual(capture);
+  expect(after).toEqual(before);
+  expect(await f.db.query('SELECT item_id FROM sync_book_reading_dirty')).toEqual([]);
+  await f.db.execute('UPDATE articles SET reading_progress=.25 WHERE id=1');
+  expect(await businessRevision(f.db)).not.toEqual(capture);
+  expect(await f.db.query('SELECT item_id FROM sync_book_reading_dirty')).toEqual([{item_id:1}]);
+ }finally{f.sql.close();}
+});
 test('R47.1 warm SKIP does not slide TTL, expired/future/legacy receipts fail closed, cleared SKIP never resurrects',async()=>{const f=await fixture();try{
  const known=await prime(f),original=await f.db.query('SELECT domain,verified_at FROM sync_fast_receipts ORDER BY domain');f.now(f.time()+100);
  const v=await f.store().open('phone',DOMAIN_FAST_PATH_PROFILE),s=await v.summary(remote,known,versions);expect(s.skipDomains).toHaveLength(7);await v.stage(s.windowId,remote,[],versions);await v.applied();expect(await f.db.query('SELECT domain,verified_at FROM sync_fast_receipts ORDER BY domain')).toEqual(original);
