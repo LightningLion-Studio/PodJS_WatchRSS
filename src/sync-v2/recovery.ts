@@ -10,9 +10,11 @@ import {chunkedValues,INLINE_VALUE_BYTES,type WatchProjectionStore,type LocalCip
 import {CHUNKED_REF_KEY,chunkedRef} from '@podjs/framework/chunked-aead';
 import type {WatchSpaceStore} from './space-store';
 import {SEVEN_DAYS} from './eviction';
-import type {LegacyBodyArchive,LegacyBodyRef} from './legacy-body';
+import {LEGACY_BODY_SCHEMA,WatchLegacyBody,type LegacyBodyArchive,type LegacyBodyRef,type LegacyBodySource} from './legacy-body';
 export type RecoveryValue={kind:Kind;value:Record<string,any>;bodyRefs:string[]};
-export type RecoveryDelta={version:2;changes:({id:string;kind:'set';value:Record<string,any>}|{id:string;kind:'remove'})[];editBase:SyncState['editBase'];bodyRefs:string[]};
+export type NativeArticleSource=Pick<LegacyBodySource,'size'|'sha256'>&{open:()=>Promise<LegacyBodySource>};
+export type ChoiceRecoveryValue=RecoveryValue&{nativeArticle?:NativeArticleSource};
+export type RecoveryDelta={version:2;changes:({id:string;kind:'set';value:Record<string,any>}|{id:string;kind:'remove'})[];editBase:SyncState['editBase'];bodyRefs:string[];articleBodies?:Record<string,LegacyBodyRef>};
 export type RecoveryCopy={copyId:string;header:any;nonce:string;ciphertext:string};
 export type RecoveryPin={copyId:string;bodyRefs:string[];expiresAtMillis:number};
 export type RecoveryEditPin={editId:string;localChangeRevision:string;copy:RecoveryCopy};
@@ -22,7 +24,7 @@ export interface RecoveryPort {
  cipher:LocalCipher;randomId:()=>Promise<string>;trustedNow:()=>number|null;
  /** Must authenticate recipe edges/AEAD and return the exact necessary closure.
   * Raw bytes are hashed again below, before a recovery copy can be committed. */
- source:(refs:string[],changes:RecoveryDelta['changes'])=>Promise<{oid:string;size:number;read:(offset:number,length:number)=>Promise<Uint8Array>}[]>;
+ source:(refs:string[],changes:RecoveryDelta['changes'],archivedArticles?:ReadonlySet<string>)=>Promise<{oid:string;size:number;read:(offset:number,length:number)=>Promise<Uint8Array>}[]>;
  /** Reserves worst-case persistent quota, released after commit or failure. */
  reserve:(bytes:number)=>Promise<()=>Promise<void>>;
  /** Both phases of a journaled cloud choice use the same quota owner. */
@@ -53,6 +55,7 @@ export function recoveryDelta(local:Record<string,RecoveryValue>,cloud:Record<st
 }
 export class WatchRecovery {
  constructor(readonly projection:WatchProjectionStore,readonly cache:WatchSpaceStore,readonly ports:RecoveryPort){}
+ private nativeBodies(){return new WatchLegacyBody(this.cache.journal.db,this.ports.cipher,this.cache.binding+'#native-recovery');}
  async reclaimChoiceQuota(requestId:string){
   const quota=this.ports.choiceQuota;
   if(quota)await this.cache.journal.db.transaction([quota.clear(requestId)]);
@@ -82,14 +85,16 @@ export class WatchRecovery {
   return {sql:'DELETE FROM podjs_sql_value_chunks WHERE binding=?'+(keep.length?' AND owner NOT IN ('+keep.map(()=>'?').join(',')+')':''),params:[this.cache.binding+'#recovery',...keep]};}
  private async checkRecords(state:SyncState){
   const copies=state.recoveryCopies??[],pins=state.recoveryPins??[],ids=new Set<string>();if(copies.length!==pins.length)throw Error('recovery_inconsistent');
-  for(const c of copies){hexId(c.copyId,32);if(ids.has(c.copyId)||c.copyId!==c.header.copyId)throw Error('recovery_inconsistent');ids.add(c.copyId);const pin=pins.filter(p=>p.copyId===c.copyId);if(pin.length!==1||pin[0].expiresAtMillis!==c.header.expiresAtMillis||c.header.expiresAtMillis!==c.header.createdAtMillis+SEVEN_DAYS)throw Error('recovery_inconsistent');const delta=await this.read(c);if(canonical(delta.bodyRefs)!==canonical(pin[0].bodyRefs))throw Error('recovery_inconsistent');}
+  const nativeRefs=new Map<string,LegacyBodyRef[]>();
+  for(const c of copies){hexId(c.copyId,32);if(ids.has(c.copyId)||c.copyId!==c.header.copyId)throw Error('recovery_inconsistent');ids.add(c.copyId);const pin=pins.filter(p=>p.copyId===c.copyId);if(pin.length!==1||pin[0].expiresAtMillis!==c.header.expiresAtMillis||c.header.expiresAtMillis!==c.header.createdAtMillis+SEVEN_DAYS)throw Error('recovery_inconsistent');const delta=await this.read(c);if(canonical(delta.bodyRefs)!==canonical(pin[0].bodyRefs))throw Error('recovery_inconsistent');if(delta.articleBodies)nativeRefs.set(c.copyId,Object.values(delta.articleBodies));}
   const edits=new Set<string>();for(const p of state.recoveryEditPins??[]){if(edits.has(p.editId)||p.editId!==digest({copyId:p.copy.copyId,revision:p.localChangeRevision})||compareD64(p.localChangeRevision,state.localChangeRevision)>0)throw Error('recovery_inconsistent');edits.add(p.editId);await this.read(p.copy);if(!await this.cache.journal.row('edit-recovery:'+p.editId))throw Error('recovery_inconsistent');}
+  return nativeRefs;
  }
  /** The caller supplies already prepared business apply/ACK statements. All
   * changes, recovery reference and pins commit at the prepared SQL snapshot.
   * Journal validity uses only the authenticated head and local business edits.
   * This entry must be invoked only after explicit choices/cloud confirmation. */
- async applyCloud(input:{capture:Capture;local:Record<string,RecoveryValue>;cloud:Record<string,RecoveryValue>;capturedKeys?:string[];requiredRecovery?:{keys:string[];copyId:string};explicitCloudChoice:true;next:SyncState;statements:Statement[];incomingBody?:LegacyBodyRef;incomingMetadata?:true;releaseProjection?:()=>Promise<void>}){
+ async applyCloud(input:{capture:Capture;local:Record<string,RecoveryValue>;cloud:Record<string,RecoveryValue>;capturedKeys?:string[];requiredRecovery?:{keys:string[];copyId:string};explicitCloudChoice:true;next:SyncState;statements:Statement[];incomingBody?:LegacyBodyRef;incomingMetadata?:true;nativeArticles?:ReadonlyMap<string,NativeArticleSource>;releaseProjection?:()=>Promise<void>}){
   if(input.explicitCloudChoice!==true)throw Error('choice_pending');const before=await this.projection.readState();checkCapture(before,input.capture);await this.checkRecords(before);
   const next={...input.next,recoveryCopies:[...before.recoveryCopies??[]],recoveryPins:[...before.recoveryPins??[]],recoveryClock:before.recoveryClock??0,recoveryEditPins:[...before.recoveryEditPins??[]]};
   // The caller cannot alter recovery references through next state.
@@ -114,10 +119,17 @@ export class WatchRecovery {
   const now=this.ports.trustedNow();if(now===null||!Number.isSafeInteger(now)||now<(before.recoveryClock??0)||now>Number.MAX_SAFE_INTEGER-SEVEN_DAYS)throw Error('clock_unknown');
   const copyId=required?.copyId??await this.ports.randomId();hexId(copyId,32);if(next.recoveryCopies.some(c=>c.copyId===copyId)||next.recoveryPins.some(p=>p.copyId===copyId))throw Error('idempotency_conflict');
   if(incomingBody)await this.projection.legacyBodies.verify(incomingBody);
+  const native=delta.changes.flatMap(change=>{
+   const source=change.kind==='set'&&input.local[change.id]?.kind==='article'?input.nativeArticles?.get(change.id):undefined;
+   return source?[{id:change.id,source,ref:{owner:digest([copyId,change.id,source.sha256]),size:source.size,sha256:source.sha256}}]:[];
+  });
+  if(native.length)delta.articleBodies=Object.fromEntries(native.map(body=>[body.id,body.ref]));
   // The separately authenticated transport bytes have no cloud recipe. Every
   // ordinary recipe named by the recovery delta still requires its closure.
-  const sources=(incomingBody||input.incomingMetadata)&&!delta.bodyRefs.length?[]:await this.ports.source(delta.bodyRefs,delta.changes);if(canonical(sources.map(s=>s.oid).sort())!==canonical(delta.bodyRefs))throw Error('closure_incomplete');
+  const sources=(incomingBody||input.incomingMetadata)&&!delta.bodyRefs.length?[]:await this.ports.source(delta.bodyRefs,delta.changes,new Set(native.map(body=>body.id)));if(canonical(sources.map(s=>s.oid).sort())!==canonical(delta.bodyRefs))throw Error('closure_incomplete');
   let worst=jsonBytes(delta).length*3+16384;for(const source of sources){uint(source.size);if(source.size>266264)throw Error('object_too_large');worst+=source.size*3+16384;}
+  for(const body of native){uint(body.ref.size);hexId(body.ref.sha256,64);worst+=body.ref.size*3+16384;}
+  uint(worst);
   // The projection was prepared and budgeted before recovery. Release its
   // reservation before staging recovery, while keeping their final CAS atomic.
   await input.releaseProjection?.();
@@ -126,8 +138,12 @@ export class WatchRecovery {
    if(!input.releaseProjection)throw error;
    throw Object.assign(Error('storage_pressure'),{cause:error});
   }
-  const resources:Resource[]=[],files:RecoveryFile[]=[];let committed=false;
+  const resources:Resource[]=[],files:RecoveryFile[]=[],nativeStore=this.nativeBodies();let committed=false;
   try{
+   if(native.length){
+    await this.cache.journal.db.transaction([{sql:LEGACY_BODY_SCHEMA},nativeStore.discardIncomplete()]);
+    for(const {source,ref} of native){await nativeStore.stage(ref,await source.open(),()=>{});await nativeStore.verify(ref);}
+   }
    for(const source of sources){const hash=new ContentSha256();for(let at=0;at<source.size;at+=65536){const length=Math.min(65536,source.size-at),part=await source.read(at,length);if(part.length!==length)throw Error('closure_incomplete');hash.update(part);
      const id=digest({copyId,oid:source.oid,offset:at}),path=this.cache.binding+'/'+id+'.recovery',aad=canonical({domain:'wrss.sync.v2/local-recovery-body',binding:this.cache.binding,copyId,oid:source.oid,offset:at,length}),sealed=await this.ports.cipher.seal(aad,{dataBase64:encodeBase64(part)}),data=bytes(sealed);
      const resource={id,path,bytes:data.length};await this.cache.register([resource]);resources.push(resource);
@@ -139,9 +155,10 @@ export class WatchRecovery {
    if(canonical(await this.read(copy))!==canonical(delta))throw Error('storage_error');
    // Body files are durable before state CAS. Uncommitted files carry no pin.
    next.recoveryCopies.push(copy);next.recoveryPins.push({copyId,bodyRefs:delta.bodyRefs,expiresAtMillis:header.expiresAtMillis});next.recoveryClock=now;
-   const bodyRecord=await this.cache.cipher.seal(this.cache.aad('recovery-files:'+copyId),files),statements=[...chunkGuards,...(incomingBody?this.projection.legacyBodies.guard(incomingBody):[]),this.cache.journal.insert('recovery:'+copyId,'z:'+copyId,bodyRecord),...this.cache.journal.attach('recovery:'+copyId,resources.map(r=>r.id)),...input.statements];
+   const bodyRecord=await this.cache.cipher.seal(this.cache.aad('recovery-files:'+copyId),files),statements=[...chunkGuards,...(incomingBody?this.projection.legacyBodies.guard(incomingBody):[]),...native.flatMap(body=>nativeStore.activation(body.ref)),this.cache.journal.insert('recovery:'+copyId,'z:'+copyId,bodyRecord),...this.cache.journal.attach('recovery:'+copyId,resources.map(r=>r.id)),...input.statements];
    await this.projection.choiceUpdate(before,next,[...statements,...quotaCleanup],'choice_apply',input.next.stateVersion);committed=true;return copy;
   }finally{
+   if(native.length&&!committed)try{await this.cache.journal.db.transaction([nativeStore.discardIncomplete()]);}catch{}
    try{await this.cache.unstage(resources);}finally{await release();}
    if(!committed)try{await this.cache.collect();}catch{}
   }
@@ -149,21 +166,29 @@ export class WatchRecovery {
  /** Trusted time watermark is durable. Expiry removes ciphertext references and
   * pins at one CAS. Physical release follows the committed reference deletion. */
  async purgeRecovery(trustedNow:number|null){
-  const before=await this.projection.readStableState();await this.checkRecords(before);if(trustedNow===null||!Number.isSafeInteger(trustedNow)||trustedNow<(before.recoveryClock??0))return {purged:0};
+  const before=await this.projection.readStableState(),nativeRefs=await this.checkRecords(before);if(trustedNow===null||!Number.isSafeInteger(trustedNow)||trustedNow<(before.recoveryClock??0))return {purged:0};
   const expired=(before.recoveryCopies??[]).filter(c=>c.header.expiresAtMillis<=trustedNow),ids=new Set(expired.map(c=>c.copyId));
   const next={...before,recoveryClock:trustedNow,recoveryCopies:(before.recoveryCopies??[]).filter(c=>!ids.has(c.copyId)),recoveryPins:(before.recoveryPins??[]).filter(p=>!ids.has(p.copyId))};
   const statements:Statement[]=[];for(const id of ids){statements.push(this.cache.journal.detach('recovery:'+id),{sql:'DELETE FROM podjs_resource_rows WHERE binding=? AND id=?',params:[this.cache.binding,'recovery:'+id]});}
   for(const copy of expired)if(copy.header.incomingBody)statements.push(this.projection.legacyBodies.drop(copy.header.incomingBody));
+  const nativeStore=this.nativeBodies();
+  for(const id of ids)for(const ref of nativeRefs.get(id)??[])statements.push(nativeStore.drop(ref));
   statements.push(this.sweep(next));await this.projection.controlUpdateStable(before,next,statements);await this.releaseAcknowledgedEdits();const freed=await this.cache.collect();return {purged:expired.length,...freed};
  }
  /** Explicit user restore creates new pending edits under the current account.
   * The prepare callback returns SQL only; it must not mutate before the CAS. */
- async restoreAsEdits(copyId:string,prepare:(delta:RecoveryDelta,archive?:LegacyBodyArchive)=>Promise<Statement[]>){
+ async restoreAsEdits(copyId:string,prepare:(delta:RecoveryDelta,archive?:LegacyBodyArchive,articles?:ReadonlyMap<string,LegacyBodyArchive>)=>Promise<Statement[]>){
   const before=await this.projection.readState();await this.checkRecords(before);const copy=before.recoveryCopies?.find(c=>c.copyId===copyId);if(!copy||!before.account)throw Error('object_missing');const delta=await this.read(copy);
   for(const ref of delta.bodyRefs)await this.readBody(copy,ref);
   const ref=copy.header.incomingBody as LegacyBodyRef|undefined;
   const archive:LegacyBodyArchive|undefined=ref?{ref,read:visit=>this.projection.legacyBodies.verify(ref,visit)}:undefined;
-  const statements=await prepare(delta,archive),revision=nextD64(before.localChangeRevision),next={...before,localChangeRevision:revision,hasUnsentEdits:true,recoveryEditPins:[...before.recoveryEditPins??[]],editBase:before.hasUnsentEdits||before.pendingChoice?before.editBase:{accountOid:before.account.oid,generation:before.account.generation}};
+  const nativeStore=this.nativeBodies(),articles=new Map<string,LegacyBodyArchive>(),restoredIds=new Set(delta.changes.filter(change=>change.kind==='set').map(change=>change.id));
+  for(const [id,ref] of Object.entries(delta.articleBodies??{})){
+   hexId(id,64);
+   if(!restoredIds.has(id))throw Error('recovery_inconsistent');
+   articles.set(id,{ref,read:visit=>nativeStore.verify(ref,visit)});
+  }
+  const statements=await prepare(delta,archive,articles),revision=nextD64(before.localChangeRevision),next={...before,localChangeRevision:revision,hasUnsentEdits:true,recoveryEditPins:[...before.recoveryEditPins??[]],editBase:before.hasUnsentEdits||before.pendingChoice?before.editBase:{accountOid:before.account.oid,generation:before.account.generation}};
   if(delta.bodyRefs.length){
    const row=await this.cache.journal.row('recovery:'+copyId);if(!row)throw Error('object_missing');
    const files:RecoveryFile[]=await this.cache.cipher.open(this.cache.aad('recovery-files:'+copyId),row.value),editId=digest({copyId,revision});

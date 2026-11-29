@@ -12,6 +12,7 @@ import {migrateLocalDeletionJournal} from '../../src/sync/deletion-journal.ts';
 import {libraryRevision} from '../../src/sync/revision.ts';
 import {reconcileSnapshotLog} from '../../src/sync/snapshot-log.ts';
 import {createApplicationActionHandler} from '../../src/sync/application-actions.ts';
+import {nativeArticleSource} from '../../src/sync-v2/native-article-archive';
 const codec:SyncBodyCodec={sha256:async b=>createHash('sha256').update(b).digest('hex'),encode:async b=>gzipSync(encodeBodyJson(b)),decode:async b=>gunzipSync(b).toString()};
 const text:SyncTextPort={parseUri:async value=>{const u=new URL(value);return {valid:true,scheme:u.protocol.slice(0,-1),host:u.hostname,rawPath:u.pathname,rawQuery:u.search.slice(1)||null};},htmlText:async s=>s};
 async function setup(){const sql=new Database(':memory:');sql.exec('PRAGMA foreign_keys=ON');const sizes:number[]=[],db:SqlDatabase={query:async(q,p=[])=>sql.query(q).all(...p as any[]) as any,execute:async(q,p=[])=>{sql.query(q).run(...p as any[]);},transaction:async ss=>{expect(ss.length).toBeLessThanOrEqual(2048);sizes.push(ss.length);sql.transaction(()=>{for(const s of ss)sql.query(s.sql).run(...(s.params??[]) as any[]);})();},transactionChanges:async ss=>sql.transaction(()=>ss.map(s=>{sql.query(s.sql).run(...(s.params??[]) as any[]);return (sql.query('SELECT changes() AS n').get() as {n:number}).n;}))()};await initializeSchema(db);await new SyncSavedStateStore(db).initializeDevice('local');const cleaned:RemovedLibraryContent[]=[];
@@ -254,6 +255,23 @@ test('P6 article body adapter reads the verified v1 cache using native and canon
   expect(await f.repo.cloudArticleBody('missing')).toBeUndefined();
   await f.db.execute("UPDATE articles SET content=NULL,description='仅预览' WHERE id=1");
   expect(await f.repo.cloudArticlePlain(f.id)).toBeUndefined();
+ }finally{f.sql.close();}
+});
+
+test('a recovered native article restores the exact readable body and its register witness',async()=>{
+ const f=await setup();
+ try{
+  const original={contentHtml:'<p>原文</p>',contentText:'原文'};
+  const source=nativeArticleSource(original,async()=>original),reader=await source.open();
+  const archive={ref:{owner:'a'.repeat(64),size:source.size,sha256:source.sha256},read:async(visit:(bytes:Uint8Array,offset:number)=>Promise<void>)=>visit(await reader.read(0,source.size),0)};
+  await f.db.execute('CREATE TABLE podjs_sql_cas_guard(id INTEGER NOT NULL CHECK(id=1))');
+  await f.db.execute("INSERT INTO article_register_state(article_id,item_id,state_json,raw_json,body_pending) VALUES(?,1,'{}','{}',1)",[f.id]);
+  const statements=await f.repo.prepareArchivedArticle({articleId:f.id,url:'https://example.com/item',title:'Article',updatedAt:100},archive);
+  await f.db.transaction(statements);
+  expect(await f.repo.cloudArticlePlain(f.id,true)).toEqual(original);
+  const [row]=await f.db.query('SELECT r.body_pending,r.materialized_json,c.body_hash FROM article_register_state r JOIN article_sync_content c ON c.item_id=r.item_id');
+  expect(row!.body_pending).toBe(0);
+  expect(JSON.parse(String(row!.materialized_json)).slice(7,9)).toEqual([100,row!.body_hash]);
  }finally{f.sql.close();}
 });
 

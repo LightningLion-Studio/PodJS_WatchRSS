@@ -4,10 +4,47 @@ import {join} from 'node:path';
 import {planEviction,SEVEN_DAYS} from '../../src/sync-v2/eviction';
 import {WatchSpaceStore} from '../../src/sync-v2/space-store';
 import {recoveryDelta} from '../../src/sync-v2/recovery';
+import {nativeArticleSource,readNativeArticle} from '../../src/sync-v2/native-article-archive';
 import {watchSpaceV2} from '../../src/sync-v2/space-runtime';
 import {canonical,digest} from '../../src/sync-v2/protocol';
 import {vector,cipher} from './fixture';
 import {fixture,body,item,id,now,binding,note,sha} from './p3b-fixture';
+
+test('N07 a replaced native article remains recoverable without a transport recipe',async()=>{
+ const f=await fixture();
+ try{
+  const original={contentHtml:'<main>'+('original local 正文\n').repeat(6000)+'</main>',contentText:'Original article'};
+  const source=nativeArticleSource(original,async()=>original);
+  const local={kind:'article' as const,value:{articleId:'rss',url:'https://synthetic.invalid/rss',title:'Local'},bodyRefs:[]};
+  f.recovery.ports.source=async(refs,changes,archived)=>{
+   expect(refs).toEqual([]);expect(changes.map(change=>change.id)).toEqual([id]);expect(archived).toEqual(new Set([id]));return [];
+  };
+  const copy=(await f.choice({[id]:local},{[id]:{...local,value:{...local.value,title:'Cloud'}}},{nativeArticles:new Map([[id,source]])}))!;
+  expect((await f.projection.readState()).activeGeneration).toBe('cloud');
+  const blocks=await f.db.query("SELECT body,live FROM syncv2_legacy_body WHERE scope=?",[binding+'#native-recovery']);
+  expect(blocks.length).toBeGreaterThan(1);
+  expect(blocks.every(block=>block.live===1&&!String(block.body).includes('original local'))).toBe(true);
+  await f.recovery.restoreAsEdits(copy.copyId,async(delta,archive,articles)=>{
+   expect(archive).toBeUndefined();expect(delta.changes).toHaveLength(1);
+   expect(await readNativeArticle(articles!.get(id)!)).toEqual(original);
+   return [];
+  });
+  expect((await f.recovery.purgeRecovery(now+SEVEN_DAYS)).purged).toBe(1);
+  expect(await f.db.query('SELECT owner FROM syncv2_legacy_body WHERE scope=?',[binding+'#native-recovery'])).toEqual([]);
+ }finally{f.close();}
+});
+
+test('N07 a native article change before archive staging leaves the cloud choice pending',async()=>{
+ const f=await fixture();
+ try{
+  const source=nativeArticleSource({contentHtml:null,contentText:'old'},async()=>({contentHtml:null,contentText:'new'}));
+  const local={kind:'article',value:{articleId:'rss',url:'https://synthetic.invalid/rss',title:'Local'},bodyRefs:[]};
+  await expect(f.choice({[id]:local},{},{nativeArticles:new Map([[id,source]])})).rejects.toThrow('body_revision_changed');
+  const state=await f.projection.readState();
+  expect(state.hasUnsentEdits).toBe(true);expect(state.pendingChoice).not.toBeNull();expect(state.recoveryCopies??[]).toEqual([]);
+  expect(await f.db.query('SELECT owner FROM syncv2_legacy_body WHERE scope=?',[binding+'#native-recovery'])).toEqual([]);
+ }finally{f.close();}
+});
 for(const [i,v] of vector('eviction').cases.entries())test('P3B fixed eviction vector '+i,()=>{const evicted=planEviction(v.items,v.now,v.needed),freedBytes=v.items.filter((i:any)=>evicted.includes(i.entityKey)).reduce((n:number,i:any)=>n+i.localBytes,0);expect({evicted,freedBytes,placeholderKeys:evicted,promptUser:freedBytes<v.needed}).toEqual(v.expected);});
 test('P3B factory is inert by default',async()=>expect(await watchSpaceV2({host:async()=>{throw Error('unexpected');}} as any)).toBeNull());
 test('P3B auto_evict defaults off and survives reopen',async()=>{const f=await fixture();try{await f.add();expect(await f.space.runWindow(1)).toEqual({status:'disabled',freed:0,scanned:0});expect(f.requests).toBe(0);expect(await new WatchSpaceStore(f.db,cipher,f.cache.files,binding).enabled()).toBe(false);}finally{f.close();}});

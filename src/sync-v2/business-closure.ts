@@ -10,9 +10,9 @@ import {fromWire} from './business';
 import {canonical,entityKey,hexId,type Kind} from './protocol';
 import type {WatchProjectionStore} from './store';
 import type {WatchContentEngine} from './content-engine';
-import {recoveryBusiness,type RecoveryDelta,type RecoveryValue} from './recovery';
+import {recoveryBusiness,type ChoiceRecoveryValue,type NativeArticleSource,type RecoveryDelta} from './recovery';
 import type {CachedBody} from './space-store';
-export type NativeArticleRecoveryProof=(logicalId:string,entityKey:string,expectedRevision:string|null)=>Promise<boolean>;
+export type NativeArticleRecoveryProof=(logicalId:string,entityKey:string,expectedRevision:string|null)=>Promise<boolean|NativeArticleSource>;
 export class WatchBusinessClosure {
  constructor(readonly projection:WatchProjectionStore,readonly content:WatchContentEngine,private readonly nativeArticleRecovery?:NativeArticleRecoveryProof){}
  private async record(id:string,cloudOnly=false,readOnly=false){
@@ -32,7 +32,11 @@ export class WatchBusinessClosure {
   else {
    if(kind==='article'&&this.nativeArticleRecovery){
     const selected=cloud&&!cloud.row.deleted&&sameIndependentIdentity('article',record.entry,cloud)?cloud.row.bodyRevision:null;
-    try{if(await this.nativeArticleRecovery(logicalId,id,selected))return;}
+    try{
+     const native=await this.nativeArticleRecovery(logicalId,id,selected);
+     if(native===true)return;
+     if(native)return {nativeArticle:native,objects:[]};
+    }
     catch(error){if(error instanceof Error)Object.assign(error,{recoverySource:'native-unreadable'});throw error;}
    }
    if(!cloud||canonical(recoveryBusiness(cloud.meta.kind,fromWire(cloud.meta.kind,cloud.meta.payload,cloud.state.payload)))!==canonical(recoveryBusiness(kind,value))||!cloud.row.recipeOid)throw Object.assign(Error('closure_incomplete'),{recoverySource:kind==='article'&&this.nativeArticleRecovery?'native-replacement':'missing-binding'});
@@ -44,10 +48,11 @@ export class WatchBusinessClosure {
   if(binding&&closure.item.sourceBinding!==undefined&&closure.item.sourceBinding!==binding.sourceBinding)throw Error('body_revision_changed');
   return closure;
  }
- private async collect(id:string,expected:Record<string,any>|undefined,verifyBytes:boolean,seen:Set<string>,objects:Map<string,any>,attachment=false){
+ private async collect(id:string,expected:Record<string,any>|undefined,verifyBytes:boolean,seen:Set<string>,objects:Map<string,any>,attachment=false,archivedArticles?:ReadonlySet<string>):Promise<Awaited<ReturnType<WatchBusinessClosure['record']>>&{nativeArticle?:NativeArticleSource}>{
   const record=await this.record(id);
   if(expected&&canonical(recoveryBusiness(record.kind,record.value))!==canonical(recoveryBusiness(record.kind,expected)))throw Error('choice_stale');
   if(!attachment&&(isBodyTombstone(record.entry)||record.kind==='article'&&record.value.deleted===true))return record;
+  if(record.kind==='article'&&archivedArticles?.has(id))return record;
   if(seen.has(id))return record;seen.add(id);
   if(record.kind==='note'){
    // Note Markdown is authenticated inline state. Only its necessary image
@@ -61,7 +66,12 @@ export class WatchBusinessClosure {
     await this.collect(assetKey,undefined,verifyBytes,seen,objects,true);
    }
   }else if(['article','book','asset'].includes(record.kind)){
-   const closure=await this.body(record,verifyBytes);for(const object of closure?.objects??[])objects.set(object.oid,object);
+   const closure=await this.body(record,verifyBytes);
+   if(closure&&'nativeArticle' in closure){
+    if(verifyBytes)throw Error('closure_incomplete');
+    return {...record,nativeArticle:closure.nativeArticle};
+   }
+   for(const object of closure?.objects??[])objects.set(object.oid,object);
   }else if(!['folder','source','rss-state','book-reading'].includes(record.kind))throw Error('unsupported_feature');
   return record;
  }
@@ -73,10 +83,10 @@ export class WatchBusinessClosure {
   const row=r.cloud.row,body=await this.content.authenticatedClosure(id,row.bodyRevision,row.recipeOid,false),kind=r.kind==='asset'?'memo':r.kind==='book'||body.item.importedFile?'import':'rss';
   return {item:{entityKey:id,bodyRevision:row.bodyRevision,recipeOid:row.recipeOid,scope:this.content.remote.http.scope,kind,...(r.kind==='asset'?{parentKind:'memo'}:{}),addedAtMillis:row.addedAtMillis,addedAtSource:r.cloud.meta.addedAtSource,localBytes:row.contentBytes,...access},metadata:{businessId:r.logicalId,addedAt:row.addedAtMillis,title:r.value.title??r.value.originalFilename??''},status:'ready',plaintextSha256:body.recipe.plaintextSha256};
  }
- async recoveryValue(id:string):Promise<RecoveryValue>{const objects=new Map<string,any>(),record=await this.collect(id,undefined,false,new Set(),objects);if(!record)throw Error('source_identity_missing');return {kind:record.kind,value:recoveryBusiness(record.kind,record.value),bodyRefs:[...objects.keys()].sort()};}
- async source(refs:string[],changes:RecoveryDelta['changes']){
+ async recoveryValue(id:string):Promise<ChoiceRecoveryValue>{const objects=new Map<string,any>(),record=await this.collect(id,undefined,false,new Set(),objects);return {kind:record.kind,value:recoveryBusiness(record.kind,record.value),bodyRefs:[...objects.keys()].sort(),...(record.nativeArticle?{nativeArticle:record.nativeArticle}:{})};}
+ async source(refs:string[],changes:RecoveryDelta['changes'],archivedArticles?:ReadonlySet<string>){
   const before=await this.projection.readState(),objects=new Map<string,any>(),seen=new Set<string>();
-  for(const change of changes)if(change.kind==='set')await this.collect(change.id,change.value,true,seen,objects);
+  for(const change of changes)if(change.kind==='set')await this.collect(change.id,change.value,true,seen,objects,false,archivedArticles);
   const required=[...objects.keys()].sort();if(canonical(refs)!==canonical(required))throw Error('closure_incomplete');
   const after=await this.projection.readState();if(canonical(before)!==canonical(after))throw Error('choice_stale');
   return required.map(id=>objects.get(id)!);

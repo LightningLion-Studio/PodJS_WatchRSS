@@ -12,6 +12,10 @@ import {noteAssetKeys,type NoteAssetStat} from '../notes/cloud-assets';
 import {MemoRepository} from '../notes/repository';
 import type {MemoNote} from '../notes/types';
 import type {SyncBodyCodec} from './article-body';
+import {BODY_CHUNK_SIZE} from './article-export';
+import {articleProjectionSignature} from './article-register-store';
+import {readNativeArticle} from '../sync-v2/native-article-archive';
+import type {LegacyBodyArchive} from '../sync-v2/legacy-body';
 import type {ArticleReceiveFiles} from './article-receiver';
 import {migrateLocalDeletionJournal} from './deletion-journal';
 import {FullSyncPerf} from './full-sync-perf';
@@ -102,6 +106,33 @@ export class SqlLibraryBodyRepository {
   const article=await this.cloudArticleSource(id),item=article?.cloudReadingItemId;
   return item===undefined?undefined:this.local.cloudArticlePlain(item,requireReadable);
  });}
+ /** Prepared after native metadata so the recovered original and its body
+  * witness become visible together under the same recovery SQL commit. */
+ async prepareArchivedArticle(article:Record<string,any>,archive:LegacyBodyArchive):Promise<{sql:string;params?:SqlParams}[]>{
+  const id=article.articleId;
+  if(typeof id!=='string'||!id||article.deleted)throw Error('invalid_schema');
+  const original=await readNativeArticle(archive),codec=this.ports.codec;
+  const encoded=await codec.encode(original),hash=await codec.sha256(encoded),chunkHashes:string[]=[];
+  for(let offset=0;offset<encoded.length;offset+=BODY_CHUNK_SIZE)chunkHashes.push(await codec.sha256(encoded.subarray(offset,offset+BODY_CHUNK_SIZE)));
+  if(!chunkHashes.length)throw Error('invalid_schema');
+  const store=(text:string|null,field:string)=>text===null||text.length<=50000?text:this.ports.files.storeText(archive.ref.owner+'-'+field,text);
+  const html=await store(original.contentHtml,'html'),text=await store(original.contentText,'text'),body=html??text;
+  const item='(SELECT item_id FROM article_register_state WHERE article_id=?)';
+  const saved=['favorite','watchLater'].filter(key=>Object.hasOwn(article,key+'Saved')).map(key=>({save_type:key,saved:+article[key+'Saved'],changed_at:article[key+'ChangedAt'],sort_order:-article[key+'SortOrder']}));
+  const signature=JSON.parse(articleProjectionSignature({title:article.title??'',description:article.excerpt??'',image_url:article.imageUrl??null,link:article.url,is_read:+!!article.isRead,is_saved:+!!article.favoriteSaved,reading_progress:article.readingProgress??0,body_hash:hash},
+   {progress:article.readingProgress??0,changed_at:article.readingPositionChangedAt??0,position_bytes:article.readingPositionBytes??0,position_hash:article.readingPositionContentHash??''},saved,undefined)) as unknown[];
+  return [
+   {sql:`INSERT INTO podjs_sql_cas_guard SELECT CASE WHEN EXISTS(SELECT 1 FROM articles WHERE id=${item}) THEN 1 ELSE 0 END`,params:[id]},
+   {sql:'DELETE FROM podjs_sql_cas_guard'},
+   {sql:`UPDATE articles SET content=? WHERE id=${item}`,params:[body,id]},
+   ...['article_body_chunks','article_original_chunks'].map(table=>({sql:`DELETE FROM ${table} WHERE article_id=${item}`,params:[id]})),
+   {sql:`INSERT INTO article_original_chunks(article_id,chunk_index,body) VALUES(${item},0,?)`,params:[id,body]},
+   {sql:`INSERT INTO article_original_meta(article_id,source_url,fetched_at) VALUES(${item},?,?) ON CONFLICT(article_id) DO UPDATE SET source_url=excluded.source_url,fetched_at=excluded.fetched_at`,params:[id,article.url,article.updatedAt??0]},
+   {sql:`INSERT INTO article_sync_content(item_id,content_html,content_text,body_hash,body_bytes,chunk_size,chunk_hashes,content_bytes) VALUES(${item},?,?,?,?,?,?,?) ON CONFLICT(item_id) DO UPDATE SET content_html=excluded.content_html,content_text=excluded.content_text,body_hash=excluded.body_hash,body_bytes=excluded.body_bytes,chunk_size=excluded.chunk_size,chunk_hashes=excluded.chunk_hashes,content_bytes=excluded.content_bytes`,params:[id,html,text,hash,encoded.length,BODY_CHUNK_SIZE,JSON.stringify(chunkHashes),utf8Encode(original.contentHtml??original.contentText).length]},
+   {sql:`INSERT INTO article_sync_encoding_cache(item_id,body_hash,content_hash) VALUES(${item},?,?) ON CONFLICT(item_id) DO UPDATE SET body_hash=excluded.body_hash,content_hash=excluded.content_hash`,params:[id,hash,article.contentHash??null]},
+   {sql:`UPDATE article_register_state SET body_pending=0,materialized_json=?||COALESCE((SELECT fetched_at FROM articles WHERE id=${item}),0)||? WHERE article_id=?`,params:[JSON.stringify(signature.slice(0,7)).slice(0,-1)+',',id,','+JSON.stringify(signature.slice(8)).slice(1),id]},
+  ];
+ }
  private async cloudArticleSource(id:string){
   const direct=await this.local.cloudRestoreMetadata({ids:[id],limit:100},undefined,true);
   const directExact=direct.articles.filter(a=>a.articleId===id||a.cloudLegacyArticleIds?.includes(id));

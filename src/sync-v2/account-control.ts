@@ -19,7 +19,7 @@ import {PAGE_BYTES,type WatchProjectionStore,type SourceRecord} from './store';
 import {arrayRecordFeed,recordFact,type RecordFact,type RecordFeed,type StatementFeed} from './record-feed';
 import type {WatchCloudIndex} from './cloud-index';
 import {PublicationLookupUnavailable,type WatchIndexPublisher,type BodyResolver} from './publisher';
-import type {WatchRecovery,RecoveryValue} from './recovery';
+import type {WatchRecovery,ChoiceRecoveryValue,NativeArticleSource,RecoveryValue} from './recovery';
 import type {SyncV2Http} from './http';
 import {parseNetwork} from './http';
 import type {LegacyBodyArchive,LegacyBodyRef} from './legacy-body';
@@ -39,7 +39,7 @@ export interface AccountBusinessPort {
  prepareFeed?(records:RecordFeed,before:SyncState):StatementFeed;
  prepareDelta?(records:SourceRecord[],before:SyncState):Promise<Statement[]|null>;
  /** Authenticated complete local recovery closure, including note attachments. */
- recoveryValue(entityKey:string):Promise<RecoveryValue>;
+ recoveryValue(entityKey:string):Promise<ChoiceRecoveryValue>;
  /** Verify the complete target recipe/blob closure without changing the DB. */
  verifyBody(row:any,windowId:string):Promise<void|{objects:{oid:string;storedBytes:number}[]}>;
  /** Actual persistent capacity reservation, kept until apply finishes. */
@@ -59,6 +59,7 @@ export interface AccountControlOptions {
  preserveStalePublication?:boolean;
  prepareArchivedAsset?:(key:string,archive:LegacyBodyArchive)=>Promise<Statement[]>;
  prepareArchivedBook?:(book:BookState,archive:LegacyBodyArchive)=>Promise<Statement[]>;
+ prepareArchivedArticle?:(article:Record<string,any>,archive:LegacyBodyArchive)=>Promise<Statement[]>;
 }
 export class WatchAccountControl {
  private plans=new WeakMap<object,CachedChoiceRows&{capture:Capture;localBodiesReady:boolean;merge:any;mergedRows?:RecordRow[];release?:()=>Promise<void>;legacyKey?:string;legacyHash?:string;legacyMerge?:any;applyPlan?:import('@podjs/framework/sql-program').SqlProgramRef}>();
@@ -79,7 +80,7 @@ export class WatchAccountControl {
  async recoveryCopies(){await this.o.recovery.purgeRecovery(this.o.trustedNow());return (await this.o.store.readState()).recoveryCopies?.map(c=>({copyId:c.copyId,createdAtMillis:c.header.createdAtMillis,expiresAtMillis:c.header.expiresAtMillis}))??[];}
  async restoreRecovery(copyId:string){
   await this.gate('choice');await this.o.recovery.purgeRecovery(this.o.trustedNow());
-  return this.o.recovery.restoreAsEdits(copyId,async(delta,archive)=>{
+  return this.o.recovery.restoreAsEdits(copyId,async(delta,archive,articles)=>{
    const before=await this.o.store.readState(),rows=new Map((await this.local()).map(r=>[r.entityKey,r]));
    for(const change of delta.changes){
     if(change.kind==='remove'){rows.delete(change.id);continue;}
@@ -88,8 +89,14 @@ export class WatchAccountControl {
     rows.set(change.id,{entityKey:change.id,rowSequence:nextD64(before.localChangeRevision),candidate:candidates(identity.kind,identity.logicalId,change.id,value,undefined,this.o.store.segmentOptions())});
    }
    const effects=archive?await this.prepareArchivedChoice(delta.changes.map(c=>c.id),rows,archive):[];
+   const restoredArticles:Statement[]=[];
+   for(const [id,original] of articles??[]){
+    const article=rows.get(id)?.candidate;
+    if(article?.meta.kind!=='article'||!this.o.prepareArchivedArticle)throw Error('closure_incomplete');
+    restoredArticles.push(...await this.o.prepareArchivedArticle(fromWire('article',article.meta.payload,article.state.payload),original));
+   }
    const records=this.records([...rows.values()]);
-   return this.prepareRecordPlan({...before,localChangeRevision:nextD64(before.localChangeRevision)},records,effects,before);
+   return this.prepareRecordPlan({...before,localChangeRevision:nextD64(before.localChangeRevision)},records,effects,before,restoredArticles);
   });
  }
  private async prepareArchivedChoice(keys:readonly string[],rows:Map<string,RecordRow>,archive:LegacyBodyArchive){
@@ -211,16 +218,16 @@ export class WatchAccountControl {
    out.push({...r,manifest:tombstoneBodyDescription(r.candidate,current)});
   }return out;
  }
- private async prepareRecordPlan(state:SyncState,records:SourceRecord[],effects:Statement[]=[],basis=state){
+ private async prepareRecordPlan(state:SyncState,records:SourceRecord[],effects:Statement[]=[],basis=state,after:Statement[]=[]){
   const business=this.o.business,store=this.o.store;
-  if(!business.prepareFeed)return store.prepareAccountProjection(state,records,[...effects,...await business.prepare(records,basis)]);
+  if(!business.prepareFeed)return store.prepareAccountProjection(state,records,[...effects,...await business.prepare(records,basis),...after]);
   const hash=store.inputHasher(),byKey=new Map<string,SourceRecord>();
   for(const r of records){hash.add(r);byKey.set(store.entityKeyFor(r.kind,r.logicalId),r);}
-  const inputHash=hash.finish(),binding=digest(['explicit',inputHash,digest(effects),digest(basis)]);
+  const inputHash=hash.finish(),binding=digest(['explicit',inputHash,digest(effects),digest(basis),...(after.length?[digest(after)]:[])]);
   return store.preparePagedProjection(state,async()=>{
    const feed={...arrayRecordFeed(records,r=>store.entityKeyFor(r.kind,r.logicalId)),inputHash};
    const native=business.prepareFeed!(feed,basis);
-   return {records:feed,business:{async *run(){if(effects.length)yield effects;yield* native.run();}}};
+   return {records:feed,business:{async *run(){if(effects.length)yield effects;yield* native.run();if(after.length)yield after;}}};
   },async keys=>keys.map(k=>byKey.get(k)!),{},binding);
  }
  private async prepareApply(state:SyncState,rows:RecordRow[],effects:Statement[]=[]){
@@ -380,6 +387,7 @@ export class WatchAccountControl {
    next.cloud.publicationHeld=retained.recheck;
   }
   const local:Record<string,RecoveryValue>={},cloud:Record<string,RecoveryValue>={},selected=capturedKeys?new Set(capturedKeys):null;
+  const nativeArticles=new Map<string,NativeArticleSource>();
   const cloudByKey=new Map(cloudRows.map(row=>[row.entityKey,row]));
   const total=localRows.length+cloudRows.length;
   const round=this.o.progress?.();
@@ -393,7 +401,9 @@ export class WatchAccountControl {
   report();
   for(const r of localRows){
    if(!selected||selected.has(r.entityKey)){
-    local[r.entityKey]=await this.recoveryRow(r,cloudByKey.get(r.entityKey),legacy?legacy.entry.bodyRefsByEntity?.[r.entityKey]??[]:undefined);
+    const {nativeArticle,...value}=await this.recoveryRow(r,cloudByKey.get(r.entityKey),legacy?legacy.entry.bodyRefsByEntity?.[r.entityKey]??[]:undefined);
+    local[r.entityKey]=value;
+    if(nativeArticle)nativeArticles.set(r.entityKey,nativeArticle);
    }
    done++;report();
   }
@@ -410,11 +420,11 @@ export class WatchAccountControl {
   try{
    const incomingBody=legacy?.entry.transferBody as LegacyBodyRef|undefined;
    const requiredRecovery=retained?.localOnly.length?{keys:retained.localOnly,copyId:digest(['retain-unsent-notes',capture.accountOid,intent.requestId]).slice(0,32)}:undefined;
-   checkCapture(await this.o.store.readStableState(),capture);await this.o.recovery.applyCloud({capture,local,cloud,requiredRecovery,...(capturedKeys?{capturedKeys}:{}),...(incomingBody?{incomingBody}:{}),...(legacy?.entry.localTransfer&&!incomingBody?{incomingMetadata:true}:{}),explicitCloudChoice:true,next,statements,releaseProjection});
+   checkCapture(await this.o.store.readStableState(),capture);await this.o.recovery.applyCloud({capture,local,cloud,requiredRecovery,...(capturedKeys?{capturedKeys}:{}),...(incomingBody?{incomingBody}:{}),...(legacy?.entry.localTransfer&&!incomingBody?{incomingMetadata:true}:{}),explicitCloudChoice:true,next,statements,nativeArticles,releaseProjection});
   }finally{await releaseProjection();}
   if(!intent.legacyKey)await this.flushApplied();await this.o.store.dropInactiveCloudRows(s.cloud.current.treeRoot);return {applied:!intent.legacyKey,commit:null,...(intent.legacyKey?{discarded:true}: {})};
  }
- private async recoveryRow(row:RecordRow,cloud:RecordRow|null|undefined,legacyRefs?:string[]){
+ private async recoveryRow(row:RecordRow,cloud:RecordRow|null|undefined,legacyRefs?:string[]):Promise<ChoiceRecoveryValue>{
   const kind=row.candidate.meta.kind,value=fromWire(kind,row.candidate.meta.payload,row.candidate.state.payload);
   const unchanged=cloud&&canonical(toWire(kind,value))===canonical({meta:cloud.candidate.meta.payload,state:cloud.candidate.state.payload});
   if(unchanged||legacyRefs)return {kind,value,bodyRefs:unchanged?[]:legacyRefs!};
