@@ -8,11 +8,54 @@ import {initializeSchema} from '../../src/core/schema';
 import type {SqlDatabase} from '../../src/core/types';
 import {fromWire} from '../../src/sync-v2/business';
 import {watchSyncV2UiState} from '../../src/sync-v2/ui-state';
+import {WatchProjectionStore} from '../../src/sync-v2/store';
+import {ProjectionGate} from '../../src/sync-v2/gate';
+import {cipher,idKey,libraryId,scope} from './fixture';
 const id=()=>randomBytes(16).toString('hex');
 async function receive(f:Awaited<ReturnType<typeof p5Fixture>>,cursor:string,title:string){const r=(await f.projection.candidatePage())[0]!,value=fromWire(r.candidate.meta.kind,r.candidate.meta.payload,r.candidate.state.payload);await f.projection.receiveLegacy({peer:'p5-peer',version:14,cursor,entityKeys:[r.entityKey],body:{[r.entityKey]:{identity:'n',...value,title}},bodyRefsByEntity:{[r.entityKey]:[]}},null);return canonical(['p5-peer',14,cursor]);}
 test('P5 legacy cloud captures only the incoming set and never changes native rows or applied ACK',async()=>{const f=await p5Fixture();try{await dirtyRollback(f);const a=await receive(f,'one','incoming one'),b=await receive(f,'two','incoming two'),proof=await f.control.pendingLegacyChoice(a),before=(await f.db.query('SELECT title FROM memo_notes'))[0]!.title;await f.control.chooseCloud(proof.proof,id());const s=await f.projection.readStableState();expect((await f.db.query('SELECT title FROM memo_notes'))[0]!.title).toBe(before);expect(s.pendingChoice!.inboxKeys).toEqual([b]);expect(s.applied['p5-peer']).toBeUndefined();const incoming=await f.projection.legacyChoiceEntry(a);expect(incoming.entry.route).toBe('discarded-for-cloud');expect(incoming.entry.applied).toBe(false);expect(incoming.entry.body).toBe('{}');const delta=await f.recovery.read(s.recoveryCopies![0]!);expect((delta.changes[0] as any).value.title).toBe('incoming one');expect(delta.changes).toHaveLength(1);}finally{f.close();}});
 test('P5 legacy local second entry cannot advance applied ACK over the first gap',async()=>{const f=await p5Fixture();try{await dirtyRollback(f);const a=await receive(f,'opaque-first','first'),b=await receive(f,'opaque-second','second');await f.control.chooseLocal((await f.control.pendingLegacyChoice(b)).proof,id());let s=await f.projection.readStableState();expect(s.pendingChoice!.inboxKeys).toEqual([a]);expect(s.applied['p5-peer']).toBeUndefined();expect((await f.db.query('SELECT title FROM memo_notes'))[0]!.title).toBe('second');await f.control.chooseLocal((await f.control.pendingLegacyChoice(a)).proof,id());s=await f.projection.readStableState();expect(s.applied['p5-peer']).toBe('opaque-second');expect(s.pendingChoice).toBeNull();}finally{f.close();}});
 test('P5 account-wide action refuses a legacy-only preview without consuming input',async()=>{const f=await p5Fixture();try{await dirtyRollback(f);const key=await receive(f,'one','incoming'),p=await f.control.pendingChoice();await expect(f.control.chooseCloud(p!.proof,id())).rejects.toThrow('legacy_choice_required');expect((await f.projection.legacyChoiceEntry(key)).entry.route).toBe('pendingChoice');expect(f.server.choiceCalls).toBe(0);}finally{f.close();}});
+
+test('a legacy cloud choice reads only the entities in the incoming manifest',async()=>{
+ const f=await p5Fixture();
+ try{
+  await dirtyRollback(f);
+  const key=await receive(f,'targeted','incoming title');
+  f.projection.candidatePage=async()=>{throw Error('whole local library scanned');};
+  f.projection.cloudRows=async()=>{throw Error('whole cloud library scanned');};
+  const preview=await f.control.pendingLegacyChoice(key);
+  expect(preview.legacyPreview.local).toEqual([{title:'incoming title',kind:'edit'}]);
+  await expect(f.control.chooseCloud(preview.proof,id())).resolves.toMatchObject({discarded:true});
+  expect((await f.projection.legacyChoiceEntry(key)).entry.route).toBe('discarded-for-cloud');
+  expect(await f.db.query('SELECT title FROM memo_notes')).toEqual([{title:'offline edit'}]);
+ }finally{f.close();}
+});
+
+test('discarding a late legacy manifest preserves an unapplied same-generation account conflict',async()=>{
+ const f=await p5Fixture();
+ try{
+  const previous=await f.publish();
+  await f.edit('confirmed local edit');
+  const state=await f.projection.readState();
+  expect(state.hasUnsentEdits).toBe(true);
+  expect(state.editBase.generation).toBe(state.rollbackGeneration);
+  await f.projection.controlUpdate(state,{...state,activeGeneration:null,pendingChoice:{generation:state.rollbackGeneration,inboxKeys:[]}});
+  const row=(await f.projection.candidatePage())[0]!;
+  const value=fromWire(row.candidate.meta.kind,row.candidate.meta.payload,row.candidate.state.payload);
+  const input={peer:'legacy-phone',version:14 as const,cursor:'late',records:[{kind:'note' as const,logicalId:'n',value:{...value,title:'incoming title'}}]};
+  const intake=new WatchProjectionStore(f.db,cipher,new ProjectionGate(true),scope,libraryId,idKey,undefined,{localIntake:true});
+  expect(await intake.protectLocalInput(input)).toBe(true);
+  const key=canonical([input.peer,input.version,input.cursor]);
+  const preview=await f.control.pendingLegacyChoice(key);
+  await expect(f.control.chooseCloud(preview.proof,id())).resolves.toMatchObject({discarded:true});
+  const after=await f.projection.readStableState();
+  expect(after.account?.oid).toBe(previous.account.commitOid);
+  expect(after.pendingChoice?.inboxKeys).toEqual([]);
+  expect(after.hasUnsentEdits).toBe(true);
+  expect(await f.db.query('SELECT title FROM memo_notes')).toEqual([{title:'confirmed local edit'}]);
+ }finally{f.close();}
+});
 
 test('a deferred local manifest leaves an accepted account-wide cloud choice resumable',async()=>{
  const f=await p5Fixture();

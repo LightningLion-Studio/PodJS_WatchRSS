@@ -130,6 +130,17 @@ export class WatchAccountControl {
   }
   return rows;
  }
+ private async legacyRows(s:SyncState,keys:readonly string[]){
+  if(!s.account||s.cloud?.current?.commitOid!==s.account.oid)throw Error('choice_stale');
+  const local:RecordRow[]=[],cloud:RecordRow[]=[];
+  for(const [index,key] of keys.entries()){
+   local.push(...await this.o.store.candidateBatch([key]));
+   const saved=await this.o.store.cloudRow(s.cloud.current.treeRoot,key),row=saved&&await this.openable(saved);
+   if(row)cloud.push(row);
+   if((index+1)%CHOICE_PAGE_ROWS===0)await this.o.yieldControl?.();
+  }
+  return {local,cloud};
+ }
  /** F1: a cloud row this device cannot open is never applied. The local note
   * keeps its prior version; a remote tombstone still deletes it, using only the
   * authenticated non-text metadata. Without a local note the entity is absent. */
@@ -162,17 +173,21 @@ export class WatchAccountControl {
    else if(existing&&canonical(entry.candidate.meta.payload)===canonical(existing.candidate.meta.payload))entry.manifest=existing.manifest;
   }
  }
- /** Private process-local handle; copied/replayed handles are never trusted. */
- async pendingChoice(diagnostic?:(value:string)=>void,progress?:CloudChoicePreviewProgress){
-  const started=Date.now();
-  const report=(phase:'start'|'local'|'cloud'|'ready',rows?:number)=>diagnostic?.(JSON.stringify({event:'preview',phase,durationMillis:Date.now()-started,...(rows===undefined?{}:{rows})}));
-  report('start');
+ private async choiceSnapshot(){
   if(this.activePreview)await this.closePreview(this.activePreview);
   if(!this.o.preserveStalePublication||(await this.o.store.readState()).cloud?.preparingPublication)await this.o.publisher.detachPublication?.();let state=await this.o.store.readState();if(!state.pendingChoice)return null;
   // An audit-only cloud intent cannot authorize a newer local window. Reopening
   // retires only that stale intent, so every choice remains available again.
   if(await this.retireStaleCloudChoice())state=await this.o.store.readState();
   const cp=await this.o.store.checkpoint();if(cp?.phase!=='complete'||!sameBusinessRevision(cp.businessRevision,state.businessRevision))throw Error('projection_incomplete');
+  return state;
+ }
+ /** Private process-local handle; copied/replayed handles are never trusted. */
+ async pendingChoice(diagnostic?:(value:string)=>void,progress?:CloudChoicePreviewProgress){
+  const started=Date.now();
+  const report=(phase:'start'|'local'|'cloud'|'ready',rows?:number)=>diagnostic?.(JSON.stringify({event:'preview',phase,durationMillis:Date.now()-started,...(rows===undefined?{}:{rows})}));
+  report('start');
+  const state=await this.choiceSnapshot();if(!state)return null;
   const capture=captureChoice(state,currentAccount(state));
   progress?.({stage:'local',rows:0});
   const local=await this.local(rows=>progress?.({stage:'local',rows}));
@@ -292,23 +307,34 @@ export class WatchAccountControl {
  }
  private async checked(proof:object){const p=this.plans.get(proof);if(!p)throw Error('choice_stale');const s=await this.o.store.readState();checkCapture(s,p.capture);if(p.legacyKey&&digest(await this.o.store.legacyChoiceEntry(p.legacyKey))!==p.legacyHash)throw Error('choice_stale');return {p,s};}
  async pendingLegacyChoice(key:string){
-  const view=await this.pendingChoice();if(!view)throw Error('choice_stale');const p=this.plans.get(view.proof)!;checkCapture(await this.o.store.readState(),p.capture,key);
-  try{
-   const incoming=await this.o.store.legacyChoiceEntry(key);if(incoming.entry.route!=='pendingChoice')throw Error('choice_stale');p.local=await this.legacyOverlay(p.local,incoming.entry,p.cloud);p.legacyKey=key;p.legacyHash=digest(incoming);
-   let can=false;
-   if(!incoming.entry.transferBody&&incoming.entry.wire===undefined)try{p.legacyMerge=await this.o.store.equivalentLegacy().planLegacyMerge(key);can=true;}catch(error){if((error as Error).message!=='merge_not_safe')throw error;}
-   const local=new Map(p.local.map(r=>[r.entityKey,r])),cloud=new Map(p.cloud.map(r=>[r.entityKey,r]));
-   const side=(r:RecordRow|undefined,other:RecordRow|undefined)=>{
-    const candidate=(r??other)?.candidate,meta=candidate?.meta.payload;
-    const title=[meta?.title,meta?.name,meta?.originalFilename].find(v=>typeof v==='string'&&v.length)??null;
-    const kind=!r||candidate.state.payload.deleted===true?'delete':!other?'add':'edit';
-    return {title,kind} as {title:string|null;kind:'add'|'edit'|'delete'};
-   };
-   const keys=incoming.entry.entityKeys as string[];
-   const legacyPreview={local:keys.map(id=>side(local.get(id),cloud.get(id))),cloud:keys.map(id=>side(cloud.get(id),local.get(id)))};
-   checkCapture(await this.o.store.readState(),p.capture,key);
-   return {...view,canMerge:can,reason:can?null:'missing_base',inboxKey:key,legacyPreview};
-  }catch(error){await this.closePreview(view.proof);throw error;}
+  const state=await this.choiceSnapshot();if(!state)throw Error('choice_stale');
+  const capture=captureChoice(state,currentAccount(state));checkCapture(state,capture,key);
+  const incoming=await this.o.store.legacyChoiceEntry(key);if(incoming.entry.route!=='pendingChoice')throw Error('choice_stale');
+  const keys=incoming.entry.entityKeys as string[],original=await this.legacyRows(state,keys);
+  const overlay=await this.legacyOverlay(original.local,incoming.entry,original.cloud);
+  const local=new Map(overlay.map(r=>[r.entityKey,r])),cloud=new Map(original.cloud.map(r=>[r.entityKey,r]));
+  const sameRow=(r:RecordRow)=>{
+   const incoming=local.get(r.entityKey);
+   if(!incoming)return false;
+   const business=(row:RecordRow)=>{const {noteConflicts,...payload}=row.candidate.state.payload;return [row.candidate.meta.payload,payload];};
+   return canonical(business(r))===canonical(business(incoming));
+  };
+  let legacyMerge;
+  if(!incoming.entry.transferBody&&incoming.entry.wire===undefined&&state.editBase.generation===capture.generation&&original.local.length===keys.length&&original.local.every(sameRow)){
+   try{legacyMerge=await this.o.store.equivalentLegacy().planLegacyMerge(key);}catch(error){if((error as Error).message!=='merge_not_safe')throw error;}
+  }
+  const side=(r:RecordRow|undefined,other:RecordRow|undefined)=>{
+   const candidate=(r??other)?.candidate,meta=candidate?.meta.payload;
+   const title=[meta?.title,meta?.name,meta?.originalFilename].find(v=>typeof v==='string'&&v.length)??null;
+   const kind=!r||candidate.state.payload.deleted===true?'delete':!other?'add':'edit';
+   return {title,kind} as {title:string|null;kind:'add'|'edit'|'delete'};
+  };
+  const legacyPreview={local:keys.map(id=>side(local.get(id),cloud.get(id))),cloud:keys.map(id=>side(cloud.get(id),local.get(id)))};
+  checkCapture(await this.o.store.readStableState(),capture,key);
+  const canMerge=!!legacyMerge,reason=canMerge?null:'missing_base';
+  const proof=Object.freeze({capture,canMerge,reason});this.activePreview=proof;
+  this.plans.set(proof,{capture,local:overlay,cloud:original.cloud,rowBasis:choiceRowBasis(state),localBodiesReady:false,merge:{canMerge,reason},legacyKey:key,legacyHash:digest(incoming),legacyMerge});
+  return {...state.pendingChoice,accountOid:capture.accountOid,accountRevision:capture.accountRevision,selectedLocalChangeRevision:capture.localChangeRevision,...proof,proof,inboxKey:key,legacyPreview};
  }
  private async legacyOverlay(rows:RecordRow[],entry:any,cloud:RecordRow[]){
   const body=JSON.parse(entry.body),removed=entry.removedEntityKeys??[],keys=entry.entityKeys;if(!body||Object.getPrototypeOf(body)!==Object.prototype||!Array.isArray(removed)||!Array.isArray(keys)||new Set(keys).size!==keys.length||canonical([...new Set([...Object.keys(body),...removed])].sort())!==canonical([...keys].sort())||removed.some((id:string)=>Object.hasOwn(body,id)))throw Error('invalid_schema');
@@ -394,8 +420,11 @@ export class WatchAccountControl {
   // can reuse the private preview. A reopened journal reads from SQLite.
   const rowBasis=choiceRowBasis(s);
   if(this.verifiedChoice&&(this.verifiedChoice.requestId!==intent.requestId||this.verifiedChoice.rows.rowBasis!==rowBasis))this.verifiedChoice=undefined;
-  const rows=!intent.legacyKey?(this.verifiedChoice?.rows??(cached?.rowBasis===rowBasis?cached:undefined)):undefined;
-  if(!rows&&!intent.legacyKey){
+  const legacy=intent.legacyKey?await this.o.store.legacyChoiceEntry(intent.legacyKey):null;
+  if(legacy&&digest(legacy)!==intent.legacyHash)throw Error('choice_stale');
+  const capturedKeys=legacy?.entry.entityKeys as string[]|undefined;
+  const rows=capturedKeys?await this.legacyRows(s,capturedKeys):this.verifiedChoice?.rows??(cached?.rowBasis===rowBasis?cached:undefined);
+  if(!rows){
    // Fail early on missing recovery closure in the first page of a reopened
    // choice, before reading thousands of unrelated cloud records.
    for(const row of await this.o.store.candidatePage('',32)){
@@ -405,15 +434,14 @@ export class WatchAccountControl {
   }
   let localRows=rows?.local??await this.local();
   const cloudRows=rows?.cloud??await this.cloud(s);
+  if(legacy)localRows=await this.legacyOverlay(localRows,legacy.entry,cloudRows);
   const verification:ChoiceVerification=this.verifiedChoice??{requestId:intent.requestId,rows:{rowBasis,local:localRows,cloud:cloudRows},page:0,localAt:0,cloudAt:0,local:{},cloud:{},nativeArticles:new Map()};
   if(!intent.legacyKey){
    const current=await this.o.store.readStableState();checkCapture(current,capture);
    if(choiceRowBasis(current)!==rowBasis)throw Error('choice_stale');
    this.verifiedChoice=verification;
   }
-  let applyRows=cloudRows,capturedKeys:string[]|undefined,decision:Awaited<ReturnType<WatchProjectionStore['prepareLegacyDecision']>>|undefined;
-  const legacy=intent.legacyKey?await this.o.store.legacyChoiceEntry(intent.legacyKey):null;
-  if(legacy){if(digest(legacy)!==intent.legacyHash)throw Error('choice_stale');applyRows=localRows;localRows=await this.legacyOverlay(localRows,legacy.entry,cloudRows);capturedKeys=legacy.entry.entityKeys;decision=await this.o.store.prepareLegacyDecision(s,intent.legacyKey,'discarded-for-cloud');}
+  const decision=legacy?await this.o.store.prepareLegacyDecision(s,intent.legacyKey,'discarded-for-cloud'):undefined;
   const retained=intent.legacyKey?null:await this.retainUnsentNotes(s,localRows,cloudRows);
   const next=decision?decision.next:this.applied(s,capture.accountOid,capture.accountRevision,capture.generation,intent.requestId);next.cloud.pendingCloudChoice=null;
   if(retained?.recheck.length){
@@ -454,7 +482,7 @@ export class WatchAccountControl {
   if(this.o.choiceShouldYield?.())throw new CloudChoiceYielded();
   // Verify recovery before spending time or quota on the replacement plan.
   round?.stage('write');
-  const statements=decision?decision.statements:await this.prepareRecordPlan(s,await this.choiceRecords(retained?.rows??applyRows,cloud,cloudByKey),{continueChoice:true});
+  const statements=decision?decision.statements:await this.prepareRecordPlan(s,await this.choiceRecords(retained?.rows??cloudRows,cloud,cloudByKey),{continueChoice:true});
   let release:undefined|(()=>Promise<void>)=await this.reserveProjection(statements,intent.requestId);
   const releaseProjection=async()=>{await release?.();release=undefined;};
   try{
@@ -589,7 +617,12 @@ export class WatchAccountControl {
   await this.gate('choice');const {p,s}=await this.checked(proof);if(s.cloud?.pendingPublish||s.cloud?.pendingCloudChoice)throw Error('publication_pending');if(s.pendingChoice!.inboxKeys.length&&!p.legacyKey)throw Error('legacy_choice_required');if(merge&&p.legacyKey){if(!p.legacyMerge)throw Object.assign(Error('merge_unavailable'),{reason:'missing_base'});const result=await this.o.store.equivalentLegacy().resolveLegacyMerge(p.legacyKey,p.legacyMerge);await this.closePreview(proof);return result;}let rows=p.local;
   const legacy=p.legacyKey?(await this.o.store.legacyChoiceEntry(p.legacyKey)).entry:null,ref=legacy?.transferBody as LegacyBodyRef|undefined;
   if(legacy?.wire!==undefined)throw Error('closure_incomplete');
-  if(merge){if(!p.merge.canMerge)throw Object.assign(Error('merge_unavailable'),{reason:p.merge.reason});const checked=this.merge(s,p.local,p.cloud,await this.o.store.editBases(s));if(!checked.canMerge||canonical(checked)!==canonical(p.merge))throw Object.assign(Error('merge_unavailable'),{reason:checked.reason??'missing_base'});
+  if(legacy){
+   // Only keeping the incoming data needs the complete publication input.
+   rows=await this.local();const cloud=await this.cloud(s);
+   await this.describeChoiceBodies(rows,cloud);
+   rows=await this.legacyOverlay(rows,legacy,cloud);
+  }else if(merge){if(!p.merge.canMerge)throw Object.assign(Error('merge_unavailable'),{reason:p.merge.reason});const checked=this.merge(s,p.local,p.cloud,await this.o.store.editBases(s));if(!checked.canMerge||canonical(checked)!==canonical(p.merge))throw Object.assign(Error('merge_unavailable'),{reason:checked.reason??'missing_base'});
    rows=p.mergedRows!;if(!rows)throw Error('merge_unavailable');
   }else if(!p.localBodiesReady)await this.describeChoiceBodies(rows,p.cloud);
   rows=await this.retainTombstoneBodies(s,rows);

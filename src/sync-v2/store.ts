@@ -469,7 +469,9 @@ export class WatchProjectionStore {
   const selected=await this.legacyChoiceEntry(key);checkCapture(before,captureChoice(before,before.account!),key);if(selected.entry.route!=='pendingChoice'||selected.entry.applied)throw Error('choice_stale');
   const rows=await this.db.query('SELECT inbox_key FROM syncv2_legacy_inbox WHERE scope=? ORDER BY rowid',[this.scopeKey]);
   const value={...selected.entry,route,applied:route==='resolve-local'};if(route==='discarded-for-cloud'){value.body='{}';value.bodyRefsByEntity={};delete value.transferBody;value.discardedInputHash=selected.inputHash;}
-  const next=JSON.parse(canonical(before)) as SyncState,remaining=next.pendingChoice!.inboxKeys.filter(k=>k!==key);next.pendingChoice=remaining.length||before.hasUnsentEdits&&before.editBase.generation!==before.rollbackGeneration?{...next.pendingChoice!,inboxKeys:remaining}:null;
+  const next=JSON.parse(canonical(before)) as SyncState,remaining=next.pendingChoice!.inboxKeys.filter(k=>k!==key);
+  const unappliedAccount=before.editBase.generation!==before.rollbackGeneration||route==='discarded-for-cloud'&&before.activeGeneration!==before.account?.oid;
+  next.pendingChoice=remaining.length||before.hasUnsentEdits&&unappliedAccount?{...next.pendingChoice!,inboxKeys:remaining}:null;
   const streams=new Map<string,{peer:string;cursor?:string;stopped:boolean}>();
   const counts=new Map<string,number>();
   for(const row of rows){
