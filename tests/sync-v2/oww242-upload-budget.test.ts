@@ -174,6 +174,43 @@ test('a 503 during state-refs registration resumes after the last accepted refer
  }finally{await opened?.close();f.db.close();}
 });
 
+for(const persistent of [false,true])test('object completion 503 retries once with the same immutable request (persistent='+persistent+')',async()=>{
+ const f=await fixture();
+ await addFolders(f.db,4);
+ const waits:number[]=[],attempts:string[]=[],puts=new Map<string,number>();
+ let target='',opened:Awaited<ReturnType<typeof openApplicationSyncV2>>=null;
+ const transport={async request(r:Parameters<typeof f.options.transport.request>[0]){
+  const path=pathOf(r.url);
+  if(putBytes(path))puts.set(path,(puts.get(path)??0)+1);
+  if(!path.endsWith('/complete'))return f.server.request(r);
+  target ||= path;
+  if(path!==target)return f.server.request(r);
+  attempts.push(parseCanonicalJson(r.body!).requestId);
+  if(!persistent&&attempts.length>1)return f.server.request(r);
+  const error={code:'temporarily_unavailable',retryable:true,retryAfterMillis:640,details:{}};
+  return {status:503,headers:{},body:new TextEncoder().encode(JSON.stringify({error}))};
+ }};
+ const host=async<T>(method:string,args:Record<string,unknown>):Promise<T>=>{
+  if(method==='runtime.delay'&&args.milliseconds===640)waits.push(640);
+  return await f.options.host(method,args) as T;
+ };
+ try{
+  const run=openApplicationSyncV2({...f.options,host,transport});
+  if(persistent){
+   await expect(run).rejects.toMatchObject({code:'temporarily_unavailable',status:503});
+   expect(f.server.publishedBodies).toHaveLength(0);
+  }else{
+   opened=await run;
+   expect(opened!.initialResult.completionError).toBeNull();
+   expect(f.server.publishedBodies).toHaveLength(1);
+  }
+  expect(waits).toEqual([640]);
+  expect(attempts).toHaveLength(2);
+  expect(attempts[0]).toBe(attempts[1]!);
+  expect([...puts.values()].every(n=>n===1)).toBe(true);
+ }finally{await opened?.close();f.db.close();}
+});
+
 test('six v2 uploads reserve only six device temp handles and clean response files',async()=>{
  const input=new Set<string>(),output=new Set<string>();
  let seq=0,active=0,peakNetwork=0,peakHandles=0;
