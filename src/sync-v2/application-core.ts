@@ -237,9 +237,10 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
    }
   };
   const scanLocalChanges=async()=>{
-   await ensureR0Scan(local);
+   const shouldPause=()=>roundDeadline!==0&&remaining()<20_000;
+   if(await ensureR0Scan(local,shouldPause)==='paused')return false;
    const checkpoint=await local.store.beginTailWindow();
-   if(checkpoint.phase==='tail')await ensureR0Scan(local);
+   return checkpoint.phase!=='tail'||await ensureR0Scan(local,shouldPause)!=='paused';
   };
   let roundSchemaVersion=-1;
   const round=async(continuationReserve:number)=>{
@@ -248,16 +249,17 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
    await runtime.http.refreshClosedReadGate();
    await refreshAssets();roundSchemaVersion=await local.refreshSource();
    await runtime.refreshTrustedTime();const resumed=await flush();
-   if(resumed?.choicePaused)return {chunked:true,choicePaused:true};
+   if(resumed?.choicePaused)return {chunked:true,localWorkPaused:true};
    if(resumed?.uploadPaused)return {chunked:true};
    if(resumed===true){
     options.progress?.()?.stage('compare');
     const state=await local.store.readState(),pending=state.cloud?.pendingPublish,settings=await control.settings();
     if(state.cloud?.pendingCloudChoice&&!settings.choice_apply||pending?.explicit&&(pending.kind==='rollback'?!settings.history_restore:!settings.choice_apply)){await runtime.pullReadOnly();return {readOnly:true};}
-    await scanLocalChanges();return runtime.refreshAccount();
+    if(!await scanLocalChanges())return {chunked:true,localWorkPaused:true};
+    return runtime.refreshAccount();
    }
    options.progress?.()?.stage('compare');
-   await scanLocalChanges();
+   if(!await scanLocalChanges())return {chunked:true,localWorkPaused:true};
    let pulled:any,publishedAny=!!resumed?.account,chunked=!!resumed?.chunked;
    const yieldAfterChunk=()=>chunked&&remaining()<=continuationReserve;
    for(;;){
@@ -343,7 +345,7 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
   const synchronize=async():Promise<SyncV2RoundResult>=>{
    const result=await sync();
    if(result?.unchanged)return {completionError:result.completionError};
-   if(result?.choicePaused)return {completionError:'cloud_v2_pending',chunked:true};
+   if(result?.localWorkPaused)return {completionError:'cloud_v2_pending',chunked:true};
    let completionError:string|null=null;
    const state=await local.store.readState();
    if(state.pendingChoice)completionError='choice_pending';
