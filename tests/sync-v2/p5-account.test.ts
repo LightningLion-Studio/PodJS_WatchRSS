@@ -20,6 +20,21 @@ test('P5 unavailable merge previews do not resolve local bodies before keeping c
   expect((await f.projection.readStableState()).pendingChoice).toBeNull();
  }finally{f.close();}
 });
+test('P5 immediately keeping cloud reuses the rows authenticated for the same choice window',async()=>{
+ const f=await p5Fixture();
+ try{
+  await dirtyRollback(f);
+  const preview=await f.control.pendingChoice();
+  const candidatePage=f.projection.candidatePage.bind(f.projection),cloudRows=f.projection.cloudRows.bind(f.projection);
+  let reads=0;
+  f.projection.candidatePage=(...args)=>{reads++;return candidatePage(...args);};
+  f.projection.cloudRows=(...args)=>{reads++;return cloudRows(...args);};
+  await f.control.chooseCloud(preview!.proof,id());
+  expect(reads).toBe(0);
+  expect((await f.projection.readStableState()).pendingChoice).toBeNull();
+  expect(f.server.acks).toHaveLength(1);
+ }finally{f.close();}
+});
 test('P5 cloud choice commits the selected note, unpublished local edit, recovery and ACK',async()=>{
  const f=await p5Fixture();
  try{

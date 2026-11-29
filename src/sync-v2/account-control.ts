@@ -27,6 +27,8 @@ import type {BookState} from '../books/protocol';
 import {carrierBodyRevision} from './body-channel-codec';
 const clone=<T>(v:T):T=>JSON.parse(canonical(v));
 type RecordRow={entityKey:string;rowSequence:string;candidate:any;manifest?:any;row?:any;metadataOnly?:true;archivedBody?:true};
+type CachedChoiceRows={rowBasis:string;local:RecordRow[];cloud:RecordRow[]};
+const choiceRowBasis=(s:SyncState)=>canonical([s.businessRevision??null,s.cloud?.current??null,s.cloud?.unopenableNotes??null]);
 export type CloudChoiceProgress=(value:{done:number;total:number})=>void;
 export type CloudChoicePreviewProgress=(value:{stage:'prepare'|'local'|'cloud'|'compare';rows:number})=>void;
 export interface AccountBusinessPort {
@@ -58,7 +60,7 @@ export interface AccountControlOptions {
  prepareArchivedBook?:(book:BookState,archive:LegacyBodyArchive)=>Promise<Statement[]>;
 }
 export class WatchAccountControl {
- private plans=new WeakMap<object,{capture:Capture;local:RecordRow[];cloud:RecordRow[];localBodiesReady:boolean;merge:any;mergedRows?:RecordRow[];release?:()=>Promise<void>;legacyKey?:string;legacyHash?:string;legacyMerge?:any;applyPlan?:import('@podjs/framework/sql-program').SqlProgramRef}>();
+ private plans=new WeakMap<object,CachedChoiceRows&{capture:Capture;localBodiesReady:boolean;merge:any;mergedRows?:RecordRow[];release?:()=>Promise<void>;legacyKey?:string;legacyHash?:string;legacyMerge?:any;applyPlan?:import('@podjs/framework/sql-program').SqlProgramRef}>();
  private activePreview?:object;
  private cloudChoiceResume?:ReturnType<WatchAccountControl['resumeCloudChoiceOnce']>;
  constructor(private readonly o:AccountControlOptions){}
@@ -176,7 +178,7 @@ export class WatchAccountControl {
 
   if(canonical(await this.o.store.readStableState())!==canonical(state)){await release?.();throw Error('choice_stale');}
   report('ready');
-  const proof=Object.freeze({capture,canMerge:merge.canMerge,reason:merge.canMerge?null:merge.reason});this.activePreview=proof;this.plans.set(proof,{capture,local,cloud,localBodiesReady,merge,mergedRows,release,applyPlan});return {...state.pendingChoice,accountOid:capture.accountOid,accountRevision:capture.accountRevision,selectedLocalChangeRevision:capture.localChangeRevision,...proof,proof};
+  const proof=Object.freeze({capture,canMerge:merge.canMerge,reason:merge.canMerge?null:merge.reason});this.activePreview=proof;this.plans.set(proof,{capture,local,cloud,rowBasis:choiceRowBasis(state),localBodiesReady,merge,mergedRows,release,applyPlan});return {...state.pendingChoice,accountOid:capture.accountOid,accountRevision:capture.accountRevision,selectedLocalChangeRevision:capture.localChangeRevision,...proof,proof};
  }
  async closePreview(proof:object){const p=this.plans.get(proof);if(p){this.plans.delete(proof);if(!p.applyPlan||!await this.o.store.planOwned(p.applyPlan.id))await p.release?.();}}
  /** The UI can project a preview from the same rows the planner validated. */
@@ -294,7 +296,7 @@ export class WatchAccountControl {
  async chooseCloud(proof:object,requestId:string,choiceId=requestId,progress?:CloudChoiceProgress){
   await this.gate('choice');hexId(requestId,32);hexId(choiceId,32);const {p,s}=await this.checked(proof);if(s.pendingChoice!.inboxKeys.length&&!p.legacyKey)throw Error('legacy_choice_required');if(s.cloud?.pendingPublish||s.cloud?.pendingCloudChoice)throw Error('publication_pending');
   const next=clone(s);next.cloud={...next.cloud,pendingCloudChoice:{requestId,choiceId,...(p.legacyKey?{legacyKey:p.legacyKey,legacyHash:p.legacyHash}:{}),accountOid:p.capture.accountOid,accountRevision:p.capture.accountRevision,generation:p.capture.generation,localChangeRevision:p.capture.localChangeRevision,guardVersion:nextD64(s.stateVersion)}};
-  await this.o.store.controlUpdate(s,next);await this.closePreview(proof);return this.resumeCloudChoice(progress);
+  await this.o.store.controlUpdate(s,next);await this.closePreview(proof);return this.resumeChoice(progress,p);
  }
  /** The request ID and capture fence survive process loss before/after audit.
   * A journal authorizes only its original window; it never captures new edits. */
@@ -319,13 +321,14 @@ export class WatchAccountControl {
    try{await this.o.store.controlUpdate(before,next);return;}catch(error){if((error as Error).message!=='choice_stale'||attempt>=3)throw error;}
   }
  }
- async resumeCloudChoice(progress?:CloudChoiceProgress){
+ resumeCloudChoice(progress?:CloudChoiceProgress){return this.resumeChoice(progress);}
+ private async resumeChoice(progress?:CloudChoiceProgress,cached?:CachedChoiceRows){
   // Foreground sync and explicit actions can resume the same journal.
-  const attempt=this.cloudChoiceResume??=this.resumeCloudChoiceOnce(progress);
+  const attempt=this.cloudChoiceResume??=this.resumeCloudChoiceOnce(progress,cached);
   try{return await attempt;}
   finally{if(this.cloudChoiceResume===attempt)this.cloudChoiceResume=undefined;}
  }
- private async resumeCloudChoiceOnce(progress?:CloudChoiceProgress){
+ private async resumeCloudChoiceOnce(progress?:CloudChoiceProgress,cached?:CachedChoiceRows){
   await this.gate('choice');const s=await this.o.store.readState(),intent=s.cloud?.pendingCloudChoice;if(!intent){await this.flushApplied();return {applied:false,commit:null};}
   const capture=this.cloudChoiceCapture(intent);checkCapture(s,capture);
   const {window,fingerprint}=await this.observationWindow(),current=await this.o.store.readState();
@@ -338,19 +341,25 @@ export class WatchAccountControl {
   await this.acceptCloudChoice(intent.requestId,reply);
   for(let attempt=0;;attempt++){
    const before=await this.o.store.readState();
-   try{return await this.applyAcceptedCloudChoice(progress);}catch(error){
+   try{return await this.applyAcceptedCloudChoice(progress,cached);}catch(error){
     if((error as {code?:string})?.code==='ENOSPC'||/ENOSPC|SQLITE_FULL|database or disk is full/.test(String(error)))throw Object.assign(Error('storage_pressure'),{cause:error});
     const after=await this.o.store.readState();if((error as Error).message!=='choice_stale'||attempt>=3||canonical(before)===canonical(after)||!choiceCurrent(after,capture))throw error;
    }
   }
  }
- private async applyAcceptedCloudChoice(progress?:CloudChoiceProgress){
+ private async applyAcceptedCloudChoice(progress?:CloudChoiceProgress,cached?:CachedChoiceRows){
   await this.gate('choice');const s=await this.o.store.readStableState(),intent=s.cloud?.pendingCloudChoice;if(intent?.phase!=='accepted')throw Error('choice_stale');
   const capture=this.cloudChoiceCapture(intent);checkCapture(s,capture);
   // A restarted writer may have stopped in either quota phase. The journal
   // and writer lease identify the one operation whose reservation we can clear.
   await this.o.recovery.reclaimChoiceQuota(intent.requestId);
-  checkCapture(await this.o.store.readState(),capture);let localRows=await this.local(),cloudRows=await this.cloud(s),applyRows=cloudRows,capturedKeys:string[]|undefined,decision:Awaited<ReturnType<WatchProjectionStore['prepareLegacyDecision']>>|undefined;
+  checkCapture(await this.o.store.readState(),capture);
+  // Only an unmodified native projection and the same authenticated cloud view
+  // can reuse the private preview. A reopened journal reads from SQLite.
+  const rows=!intent.legacyKey&&cached?.rowBasis===choiceRowBasis(s)?cached:undefined;
+  let localRows=rows?.local??await this.local();
+  const cloudRows=rows?.cloud??await this.cloud(s);
+  let applyRows=cloudRows,capturedKeys:string[]|undefined,decision:Awaited<ReturnType<WatchProjectionStore['prepareLegacyDecision']>>|undefined;
   const legacy=intent.legacyKey?await this.o.store.legacyChoiceEntry(intent.legacyKey):null;
   if(legacy){if(digest(legacy)!==intent.legacyHash)throw Error('choice_stale');applyRows=localRows;localRows=await this.legacyOverlay(localRows,legacy.entry,cloudRows);capturedKeys=legacy.entry.entityKeys;decision=await this.o.store.prepareLegacyDecision(s,intent.legacyKey,'discarded-for-cloud');}
   const retained=intent.legacyKey?null:await this.retainUnsentNotes(s,localRows,cloudRows);
