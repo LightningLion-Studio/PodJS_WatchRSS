@@ -147,11 +147,12 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
   };
   const crypto=createSyncV2Crypto(guardedHost),current=await content.current(),keys={id:unhex(installed.idKeyHex),content:current.key,version:current.version,readContentKey:async(v:number)=>(await content.at(v)).key};
   held.add(keys.id);
-  const readArticlePlain=async(id:string)=>{
+  const readArticlePlain=async(id:string,requireReadable=false)=>{
    if(repository.cloudArticlePlain){
-    const body=await repository.cloudArticlePlain(id);
+    const body=await repository.cloudArticlePlain(id,requireReadable);
     return body&&articleBodyBytes(body);
    }
+   if(requireReadable)throw Error('closure_incomplete');
    const prepared=await repository.cloudArticleBody(id);
    return prepared?.manifest.bodyAvailable?articleBodyBytes(prepared.article):undefined;
   };
@@ -167,7 +168,12 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
   // No content worker is started and contentWrite remains false on this HTTP port.
   const ports=contentHostPorts(guardedHost,new AuthenticatedContentSessions()),db=projectionSql(guardedHost),binding={scope:fetched.scope,accountScope,libraryId},store=new WatchContentStore(db,localProjectionCipher(guardedHost,'content:'+digest(binding)),ports.files,binding);await store.init();
   const engine=new WatchContentEngine(store,new WatchContentHttp(runtime.http,crypto,options.now??Date.now,true),crypto,keys,{source:async()=>{throw Error('feature_disabled');},approved:runtime.approved,alias:'',assertCurrent:async()=>{await assertCurrent();},signals:async()=>ports.signals(false),yieldControl:()=>guardedHost('runtime.delay',{milliseconds:1})});
-  const space=await watchSpaceV2({enabled:true,host:guardedHost,projection:local.store,content:engine,accountScope,trustedNow:()=>clock.now()});if(!space)throw Error('feature_disabled');
+  const space=await watchSpaceV2({enabled:true,host:guardedHost,projection:local.store,content:engine,accountScope,trustedNow:()=>clock.now(),nativeArticleRecovery:async(id,entity,selected)=>{
+   const plain=await readArticlePlain(id,true);
+   // An absent original needs no byte archive. A byte-identical account body
+   // stays native and the local recovery copy only needs the business state.
+   return !plain||selected===articleBodyRevision(entity,plain);
+  }});if(!space)throw Error('feature_disabled');
   const business=new WatchAccountBusinessSql(db,local.store,fetched.scope,keys.id,space.closures,accountBodyVerifier(runtime.http,crypto,keys,runtime.approved),space.recovery.ports.reserve,async(id,entity)=>{
    const plain=await readArticlePlain(id);
    return plain?articleBodyRevision(entity,plain):undefined;

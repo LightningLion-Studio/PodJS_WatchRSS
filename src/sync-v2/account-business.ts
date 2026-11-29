@@ -52,7 +52,7 @@ export class WatchAccountBusinessSql implements AccountBusinessPort {
   const cloudArticleRevision=async(id:string,entity:string,contentHash:unknown):Promise<string|undefined>=>{
    if(!this.articleLocalRevision||!current||current.commitOid!==before.account?.oid)return;
    const cloud=await this.projection.cloudRow(current.treeRoot,entity);
-   if(cloud?.meta.kind==='article'&&cloud.meta.logicalId===id&&cloud.meta.payload.contentHash===contentHash&&!cloud.row.deleted&&cloud.row.recipeOid)return cloud.row.bodyRevision;
+   if(cloud?.meta.kind==='article'&&cloud.meta.logicalId===id&&cloud.meta.payload.contentHash===contentHash&&!cloud.row.deleted)return cloud.row.bodyRevision??undefined;
   };
   for(let at=0;at<facts.length;at+=32){
    const page=facts.slice(at,at+32).map(f=>({f,entity:entityKey(this.idKey,this.scope.repoId,f.kind,f.logicalId)}));
@@ -144,7 +144,7 @@ export class WatchAccountBusinessSql implements AccountBusinessPort {
     const sameRegister=old?.state_json!=null&&JSON.parse(String(old.state_json)).value?.contentHash===v.contentHash;
     const registered=sameRegister&&Number(old.body_pending)===0&&!!old.body_hash&&!!old.materialized_json&&JSON.parse(String(old.materialized_json))[8]===old.body_hash;
     let sameBody=accepted||sameRegister,ready=accepted||registered;
-    if(old?.body_hash&&!v.deleted&&this.articleLocalRevision){
+    if(old?.item_id&&!v.deleted&&this.articleLocalRevision){
      const entity=entityKey(this.idKey,this.scope.repoId,'article',v.articleId);
      const revision=onlyCheckBody?unchangedArticleRecipes.get(r.logicalId):await cloudArticleRevision(v.articleId,entity,v.contentHash);
      // The authenticated account binding takes precedence over the v1 receipt.

@@ -33,6 +33,27 @@ test('P3B standalone deleted assets recover their deletion without requiring byt
   expect(await s.closures.source([],[{id:asset.id,kind:'set',value:value.value}])).toEqual([]);
  }finally{s.close();}
 });
+test('P3B native metadata-only articles recover without substituting a different original',async()=>{
+ const s=await setup(records=>records.splice(1),false);
+ try{
+  const [article]=s.records;
+  await expect(s.closures.recoveryValue(article.id)).rejects.toThrow('closure_incomplete');
+  const calls:(string|null)[]=[];
+  let originalRetainedOrAbsent=false;
+  const native=new WatchBusinessClosure(s.projection,s.f.e,async(id,entity,selected)=>{
+   expect(id).toBe(article.logicalId);
+   expect(entity).toBe(article.id);
+   calls.push(selected);
+   return originalRetainedOrAbsent;
+  });
+  await expect(native.recoveryValue(article.id)).rejects.toThrow('closure_incomplete');
+  originalRetainedOrAbsent=true;
+  const value=await native.recoveryValue(article.id);
+  expect(value.bodyRefs).toEqual([]);
+  expect(await native.source([],[{id:article.id,kind:'set',value:value.value}])).toEqual([]);
+  expect(calls).toEqual([null,null,null]);
+ }finally{s.close();}
+});
 test('P3B product note closure preserves current/base/resolved-conflict image mappings',async()=>{const s=await setup();try{const r=s.records.find(r=>r.kind==='note'),v=await s.closures.recoveryValue(r.id),sources=await s.closures.source(v.bodyRefs,[{id:r.id,kind:'set',value:r.value}]);expect(sources.length).toBe(9);expect(v.bodyRefs.filter(r=>r.startsWith('recipe:')).length).toBe(3);await expect(s.closures.source(v.bodyRefs.slice(1),[{id:r.id,kind:'set',value:r.value}])).rejects.toThrow('closure_incomplete');}finally{s.close();}});
 for(const name of ['missing-blob','corrupt-blob','missing-recipe','partial-blob','wrong-body-version','wrong-business-value','missing-image','missing-image-binding'])test('P3B product source rejects '+name,async()=>{const s=await setup();try{const record=s.records.find(r=>name.startsWith('missing-image')?r.kind==='note':r.logicalId==='rss'),v=await s.closures.recoveryValue(record.id),selected=name.startsWith('missing-image')?s.records.find(r=>r.logicalId==='base.png'):record,b=await s.f.e.businessBinding(selected.id),plan=(await s.f.store.get('body:'+digest([selected.id,b.bodyRevision])))!.value,path=s.f.store.path(name==='missing-recipe'?plan.recipeObject.cache:'prepared:'+digest([selected.id,b.bodyRevision])+':0');
  if(name==='missing-blob'||name==='missing-recipe'||name==='partial-blob')writeFileSync(s.f.host.path(path),new Uint8Array(name==='partial-blob'?8:0));if(name==='corrupt-blob'){const data=readFileSync(s.f.host.path(path));data[data.length-1]^=1;writeFileSync(s.f.host.path(path),data);}if(name==='wrong-body-version')await s.f.e.bindBusiness(selected.id,selected.kind,selected.logicalId,'0'.repeat(32),b.sourceBinding,b.bodyWitness);if(name==='missing-image')await s.f.db.execute('DELETE FROM syncv2_candidates WHERE entity_key=?',[selected.id]);if(name==='missing-image-binding')await s.f.db.execute('DELETE FROM sync2_content_projection WHERE id=?',['business:'+selected.id]);const value=name==='wrong-business-value'?{...record.value,title:'unrelated'}:record.value;

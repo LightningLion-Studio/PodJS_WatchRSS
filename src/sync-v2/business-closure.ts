@@ -3,7 +3,7 @@
 import {openV2} from './sealed';
 import {recipe} from './content-schema';
 import {signedAvailability} from './service-key';
-import {businessBodyWitness,isBodyTombstone} from './body-binding';
+import {businessBodyWitness,isBodyTombstone,sameIndependentIdentity} from './body-binding';
 import {noteAssetKeys} from '../notes/cloud-assets';
 import {conflictTexts,validateSet} from './note-conflict-set';
 import {fromWire} from './business';
@@ -12,8 +12,9 @@ import type {WatchProjectionStore} from './store';
 import type {WatchContentEngine} from './content-engine';
 import {recoveryBusiness,type RecoveryDelta,type RecoveryValue} from './recovery';
 import type {CachedBody} from './space-store';
+export type NativeArticleRecoveryProof=(logicalId:string,entityKey:string,expectedRevision:string|null)=>Promise<boolean>;
 export class WatchBusinessClosure {
- constructor(readonly projection:WatchProjectionStore,readonly content:WatchContentEngine){}
+ constructor(readonly projection:WatchProjectionStore,readonly content:WatchContentEngine,private readonly nativeArticleRecovery?:NativeArticleRecoveryProof){}
  private async record(id:string,cloudOnly=false,readOnly=false){
   hexId(id,64);const state=await(readOnly?this.projection.readStableState():this.projection.readState()),current=state.cloud?.current;
   const cloud=state.account&&current?.commitOid===state.account.oid?await this.projection.cloudRow(current.treeRoot,id):null;
@@ -28,7 +29,14 @@ export class WatchBusinessClosure {
   const {id,kind,logicalId,value,cloud}=record,binding=await this.content.businessBinding(id);
   let revision:string,recipeOid:string|undefined;
   if(binding){if(binding.entityKey!==id||binding.kind!==kind||binding.logicalId!==logicalId||binding.bodyWitness!==businessBodyWitness(kind,value))throw Error('source_identity_missing');revision=binding.bodyRevision;}
-  else {if(!cloud||canonical(recoveryBusiness(cloud.meta.kind,fromWire(cloud.meta.kind,cloud.meta.payload,cloud.state.payload)))!==canonical(recoveryBusiness(kind,value))||!cloud.row.recipeOid)throw Error('closure_incomplete');revision=cloud.row.bodyRevision;recipeOid=cloud.row.recipeOid;}
+  else {
+   if(kind==='article'&&this.nativeArticleRecovery){
+    const selected=cloud&&!cloud.row.deleted&&sameIndependentIdentity('article',record.entry,cloud)?cloud.row.bodyRevision:null;
+    if(await this.nativeArticleRecovery(logicalId,id,selected))return;
+   }
+   if(!cloud||canonical(recoveryBusiness(cloud.meta.kind,fromWire(cloud.meta.kind,cloud.meta.payload,cloud.state.payload)))!==canonical(recoveryBusiness(kind,value))||!cloud.row.recipeOid)throw Error('closure_incomplete');
+   revision=cloud.row.bodyRevision;recipeOid=cloud.row.recipeOid;
+  }
   const closure=await this.content.authenticatedClosure(id,revision,recipeOid,verifyBytes);
   if(binding&&closure.item.sourceBinding!==undefined&&closure.item.sourceBinding!==binding.sourceBinding)throw Error('body_revision_changed');
   return closure;
@@ -36,7 +44,7 @@ export class WatchBusinessClosure {
  private async collect(id:string,expected:Record<string,any>|undefined,verifyBytes:boolean,seen:Set<string>,objects:Map<string,any>,attachment=false){
   const record=await this.record(id);
   if(expected&&canonical(recoveryBusiness(record.kind,record.value))!==canonical(recoveryBusiness(record.kind,expected)))throw Error('choice_stale');
-  if(!attachment&&isBodyTombstone(record.entry))return record;
+  if(!attachment&&(isBodyTombstone(record.entry)||record.kind==='article'&&record.value.deleted===true))return record;
   if(seen.has(id))return record;seen.add(id);
   if(record.kind==='note'){
    // Note Markdown is authenticated inline state. Only its necessary image
@@ -50,7 +58,7 @@ export class WatchBusinessClosure {
     await this.collect(assetKey,undefined,verifyBytes,seen,objects,true);
    }
   }else if(['article','book','asset'].includes(record.kind)){
-   const closure=await this.body(record,verifyBytes);for(const object of closure.objects)objects.set(object.oid,object);
+   const closure=await this.body(record,verifyBytes);for(const object of closure?.objects??[])objects.set(object.oid,object);
   }else if(!['folder','source','rss-state','book-reading'].includes(record.kind))throw Error('unsupported_feature');
   return record;
  }

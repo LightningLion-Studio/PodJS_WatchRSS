@@ -98,9 +98,9 @@ export class SqlLibraryBodyRepository {
   const article=await this.cloudArticleSource(id);
   return article?this.local.cloudArticleBody(article):undefined;
  });}
- cloudArticlePlain(id:string){return this.run(async()=>{
+ cloudArticlePlain(id:string,requireReadable=false){return this.run(async()=>{
   const article=await this.cloudArticleSource(id),item=article?.cloudReadingItemId;
-  return item===undefined?undefined:this.local.cloudArticlePlain(item);
+  return item===undefined?undefined:this.local.cloudArticlePlain(item,requireReadable);
  });}
  private async cloudArticleSource(id:string){
   const direct=await this.local.cloudRestoreMetadata({ids:[id],limit:100},undefined,true);
