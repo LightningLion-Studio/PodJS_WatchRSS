@@ -35,7 +35,8 @@ export type ChoiceWriteWitness={
  cloud:ReadonlyMap<string,Pick<RecordRow,'verifiedCloud'>>;
 };
 type CachedChoiceRows={rowBasis:string;local:RecordRow[];cloud:RecordRow[]};
-type ChoiceVerification={requestId:string;rows:CachedChoiceRows;page:number;localAt:number;cloudAt:number;local:Record<string,RecoveryValue>;cloud:Record<string,RecoveryValue>;nativeBodies:Map<string,NativeBodySource>};
+type ChoiceWriteInput={stateVersion:string;feed:RecordFeed;byKey:Map<string,SourceRecord>;binding:string};
+type ChoiceVerification={requestId:string;rows:CachedChoiceRows;page:number;localAt:number;cloudAt:number;local:Record<string,RecoveryValue>;cloud:Record<string,RecoveryValue>;nativeBodies:Map<string,NativeBodySource>;writeInput?:ChoiceWriteInput};
 const choiceRowBasis=(s:SyncState)=>canonical([s.businessRevision??null,s.cloud?.current??null,s.cloud?.unopenableNotes??null]);
 const CHOICE_PAGE_ROWS=32;
 export class CloudChoiceYielded extends Error {constructor(){super('projection_preparing');}}
@@ -253,21 +254,33 @@ export class WatchAccountControl {
    out.push({...r,manifest:tombstoneBodyDescription(r.candidate,current)});
   }return out;
  }
- private async prepareRecordPlan(state:SyncState,records:SourceRecord[],{effects=[],basis=state,after=[],continueChoice=false,witness}:{effects?:Statement[];basis?:SyncState;after?:Statement[];continueChoice?:boolean;witness?:ChoiceWriteWitness}={}){
+ private async prepareRecordPlan(state:SyncState,source:SourceRecord[]|(()=>Promise<SourceRecord[]>),{effects=[],basis=state,after=[],continueChoice=false,witness}:{effects?:Statement[];basis?:SyncState;after?:Statement[];continueChoice?:boolean;witness?:ChoiceWriteWitness}={}){
   const business=this.o.business,store=this.o.store;
-  if(!business.prepareFeed)return store.prepareAccountProjection(state,records,[...effects,...await business.prepare(records,basis),...after]);
-  const hash=store.inputHasher(),byKey=new Map<string,SourceRecord>(),keys:string[]=[],facts:RecordFact[]=[];
-  for(let at=0;at<records.length;at+=CHOICE_PAGE_ROWS){
-   if(continueChoice&&this.o.choiceShouldYield?.())throw new CloudChoiceYielded();
-   for(const r of records.slice(at,at+CHOICE_PAGE_ROWS)){
-    const key=store.entityKeyFor(r.kind,r.logicalId);
-    hash.add(r);byKey.set(key,r);keys.push(key);facts.push(recordFact(r));
-   }
-   if(at+CHOICE_PAGE_ROWS<records.length)await this.o.yieldControl?.();
+  const readRecords=()=>Array.isArray(source)?source:source();
+  if(!business.prepareFeed){
+   const records=await readRecords();
+   return store.prepareAccountProjection(state,records,[...effects,...await business.prepare(records,basis),...after]);
   }
-  const inputHash=hash.finish(),binding=digest(['explicit',inputHash,digest(effects),digest(basis),...(after.length?[digest(after)]:[])]);
+  // The accepted request and its authenticated rows own this in-memory input.
+  // A new state version rebuilds the feed before it can enter the SQL spool.
+  const choice=continueChoice&&witness?this.verifiedChoice:undefined;
+  let input=choice?.writeInput;
+  if(input?.stateVersion!==state.stateVersion){
+   const records=await readRecords(),hash=store.inputHasher(),byKey=new Map<string,SourceRecord>(),keys:string[]=[],facts:RecordFact[]=[];
+   for(let at=0;at<records.length;at+=CHOICE_PAGE_ROWS){
+    if(continueChoice&&this.o.choiceShouldYield?.())throw new CloudChoiceYielded();
+    for(const r of records.slice(at,at+CHOICE_PAGE_ROWS)){
+     const key=store.entityKeyFor(r.kind,r.logicalId);
+     hash.add(r);byKey.set(key,r);keys.push(key);facts.push(recordFact(r));
+    }
+    if(at+CHOICE_PAGE_ROWS<records.length)await this.o.yieldControl?.();
+   }
+   const inputHash=hash.finish(),binding=digest(['explicit',inputHash,digest(effects),digest(basis),...(after.length?[digest(after)]:[])]);
+   input={stateVersion:state.stateVersion,feed:{keys,facts,inputHash,read:async(at,n)=>records.slice(at,at+n)},byKey,binding};
+   if(choice)choice.writeInput=input;
+  }
+  const {feed,byKey,binding}=input;
   const prepare=()=>store.preparePagedProjection(state,async()=>{
-   const feed:RecordFeed={keys,facts,inputHash,read:async(at,n)=>records.slice(at,at+n)};
    const native=business.prepareFeed!(feed,basis,witness);
    return {records:feed,business:{async *run(){if(effects.length)yield effects;yield* native.run();if(after.length)yield after;}}};
   },async keys=>keys.map(k=>byKey.get(k)!),continueChoice?{shouldYield:this.o.choiceShouldYield}:{},binding);
@@ -499,7 +512,7 @@ export class WatchAccountControl {
   // The account-wide verification already opened both snapshots under this
   // exact business revision. The legacy subset is not a complete witness.
   const witness=legacy?undefined:{basis:s,local:new Map(localRows.map(row=>[row.entityKey,row] as const)),cloud:cloudByKey};
-  const statements=decision?decision.statements:await this.prepareRecordPlan(s,await this.choiceRecords(retained?.rows??cloudRows,cloud,cloudByKey),{continueChoice:true,witness});
+  const statements=decision?decision.statements:await this.prepareRecordPlan(s,()=>this.choiceRecords(retained?.rows??cloudRows,cloud,cloudByKey),{continueChoice:true,witness});
   let release:undefined|(()=>Promise<void>)=await this.reserveProjection(statements,intent.requestId);
   const releaseProjection=async()=>{await release?.();release=undefined;};
   try{

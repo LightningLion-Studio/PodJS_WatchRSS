@@ -67,6 +67,32 @@ test('P5 an accepted choice resumes verified rows and advances a saved write pla
   expect(f.server.choiceCalls).toBe(1);expect(f.server.acks).toHaveLength(1);
  }finally{f.close();}
 });
+test('an accepted cloud choice reuses its verified write input on a warm resume',async()=>{
+ const f=await p5Fixture();
+ try{
+  await dirtyRollback(f);
+  const {CloudChoiceYielded,WatchAccountControl}=await import('../../src/sync-v2/account-control');
+  const options=(f.control as any).o;
+  let pause=false;
+  const control=new WatchAccountControl({...options,choiceShouldYield:()=>pause,business:{...options.business,prepareFeed:f.native.prepareFeed.bind(f.native)}});
+  const preview=await control.pendingChoice();
+  const hash=f.projection.inputHasher.bind(f.projection),prepare=f.projection.preparePagedProjection.bind(f.projection);
+  let inputs=0,first=true;
+  f.projection.inputHasher=()=>{inputs++;return hash();};
+  f.projection.preparePagedProjection=(...args)=>{
+   if(first){first=false;pause=true;throw Object.assign(Error('projection_preparing'),{preparation:{phase:'spool-ops',offset:64}});}
+   return prepare(...args);
+  };
+  await expect(control.chooseCloud(preview!.proof,'a'.repeat(32))).rejects.toBeInstanceOf(CloudChoiceYielded);
+  expect(inputs).toBe(1);
+  expect(f.server.acks).toHaveLength(0);
+  pause=false;
+  await control.resumeCloudChoice();
+  expect(inputs).toBe(1);
+  expect((await f.projection.readStableState()).pendingChoice).toBeNull();
+  expect(f.server.acks).toHaveLength(1);
+ }finally{f.close();}
+});
 test('P5 native replacement reads unchanged candidates in bounded groups',async()=>{
  const f=await p5Fixture();
  try{
