@@ -32,12 +32,15 @@ export class WatchBusinessClosure {
   else {
    if(kind==='article'&&this.nativeArticleRecovery){
     const selected=cloud&&!cloud.row.deleted&&sameIndependentIdentity('article',record.entry,cloud)?cloud.row.bodyRevision:null;
-    if(await this.nativeArticleRecovery(logicalId,id,selected))return;
+    try{if(await this.nativeArticleRecovery(logicalId,id,selected))return;}
+    catch(error){if(error instanceof Error)Object.assign(error,{recoverySource:'native-unreadable'});throw error;}
    }
-   if(!cloud||canonical(recoveryBusiness(cloud.meta.kind,fromWire(cloud.meta.kind,cloud.meta.payload,cloud.state.payload)))!==canonical(recoveryBusiness(kind,value))||!cloud.row.recipeOid)throw Error('closure_incomplete');
+   if(!cloud||canonical(recoveryBusiness(cloud.meta.kind,fromWire(cloud.meta.kind,cloud.meta.payload,cloud.state.payload)))!==canonical(recoveryBusiness(kind,value))||!cloud.row.recipeOid)throw Object.assign(Error('closure_incomplete'),{recoverySource:kind==='article'&&this.nativeArticleRecovery?'native-replacement':'missing-binding'});
    revision=cloud.row.bodyRevision;recipeOid=cloud.row.recipeOid;
   }
-  const closure=await this.content.authenticatedClosure(id,revision,recipeOid,verifyBytes);
+  let closure:Awaited<ReturnType<WatchContentEngine['authenticatedClosure']>>;
+  try{closure=await this.content.authenticatedClosure(id,revision,recipeOid,verifyBytes);}
+  catch(error){if(error instanceof Error)Object.assign(error,{recoverySource:'cached-closure'});throw error;}
   if(binding&&closure.item.sourceBinding!==undefined&&closure.item.sourceBinding!==binding.sourceBinding)throw Error('body_revision_changed');
   return closure;
  }
