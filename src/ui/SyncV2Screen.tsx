@@ -4,6 +4,7 @@ import {delay, type HostOperation} from '@podjs/framework/services';
 import type {Scroller} from '@pocketjs/framework/kinetics';
 import {createEffect, createMemo, createSignal, onCleanup, untrack} from 'solid-js';
 import type {ChoicePreview, ChoiceSummary, SyncV2UiState} from '../sync-v2/ui-state.ts';
+import type {CloudChoicePreviewProgress} from '../sync-v2/account-control.ts';
 import {formatSyncTime} from './cloud-sync-view.ts';
 import {PHONE_PAGE} from './phone-connection-layout.ts';
 import {ScrollEntries, type ScrollEntry} from './ScrollEntries.tsx';
@@ -32,6 +33,7 @@ export function SyncV2Screen(props: {
   const [state, setState] = createSignal<SyncV2UiState>();
   const [choiceSummary, setChoiceSummary] = createSignal<ChoiceSummary>();
   const [preview, setPreview] = createSignal<ChoicePreview>();
+  const [previewRead, setPreviewRead] = createSignal<Parameters<CloudChoicePreviewProgress>[0]>();
   const [history, setHistory] = createSignal<{items: SyncV2HistoryItem[]; pageToken: string | null}>();
   const [busy, setBusy] = createSignal(false);
   const [checked, setChecked] = createSignal<{done:number;total:number}>();
@@ -74,7 +76,9 @@ export function SyncV2Screen(props: {
         // Opening notifies subscribers before the proof reaches this screen.
         openingChoice = true;
         try {
-          const opened = await props.port.openChoice();
+          const opened = await props.port.openChoice(value => {
+            if (!disposed && props.active() && props.target() === target) setPreviewRead(value);
+          });
           if (!disposed && props.active() && props.target() === target) setPreview(opened);
           else void props.port.closeChoice(opened).catch(() => {});
         } catch (reason) {
@@ -118,7 +122,16 @@ export function SyncV2Screen(props: {
   const choiceRows = (rows: ScrollEntry[]) => {
     const s = state(), summary = choiceSummary(), p = preview();
     if (!(summary?.pending ?? !!s?.choice)) { rows.push(centred('已没有待选择的内容。', 1, 17, PHONE_PAGE.secondary)); return; }
-    if (!p) { rows.push(centred('正在读取两边的修改', 1, 17, PHONE_PAGE.secondary)); return; }
+    if (!p) {
+      const progress = previewRead();
+      const detail = progress?.stage === 'local' ? `已读取本机 ${progress.rows} 项`
+        : progress?.stage === 'cloud' ? `已读取云端 ${progress.rows} 项`
+        : progress?.stage === 'compare' ? '正在比对两边的修改'
+        : progress?.stage === 'prepare' ? '正在检查选择状态'
+        : '正在读取两边的修改';
+      if (!message()) rows.push(centred(detail, 1, 17, PHONE_PAGE.secondary));
+      return;
+    }
     for (const option of choiceOptions(p, summary?.keepDiscardedLocalChanges7Days ?? s!.keepDiscardedLocalChanges7Days)) {
       const key = 'choose-' + option.key, isArmed = armed() === key;
       const choose = () => run(() => option.key === 'cloud'

@@ -28,6 +28,7 @@ import {carrierBodyRevision} from './body-channel-codec';
 const clone=<T>(v:T):T=>JSON.parse(canonical(v));
 type RecordRow={entityKey:string;rowSequence:string;candidate:any;manifest?:any;row?:any;metadataOnly?:true;archivedBody?:true};
 export type CloudChoiceProgress=(value:{done:number;total:number})=>void;
+export type CloudChoicePreviewProgress=(value:{stage:'prepare'|'local'|'cloud'|'compare';rows:number})=>void;
 export interface AccountBusinessPort {
  /** Pure preparation against the same business DB. Commit must occur only at
   * WatchProjectionStore's CAS, never inside this callback. */
@@ -95,8 +96,24 @@ export class WatchAccountControl {
   const book=fromWire('book',row.candidate.meta.payload,row.candidate.state.payload) as BookState;
   return prepare(book,archive);
  }
- private async local(){const out:RecordRow[]=[];let after='';for(;;){const page=await this.o.store.candidatePage(after,32);if(!page.length)break;out.push(...page);after=page.at(-1)!.entityKey;}return out;}
- private async cloud(s:SyncState){if(!s.account||s.cloud?.current?.commitOid!==s.account.oid)throw Error('choice_stale');const rows:RecordRow[]=[];let after='';for(;;){const page=await this.o.store.cloudRows(s.cloud.current.treeRoot,after,32);if(!page.length)break;for(const r of page){const row=await this.openable(r);if(row)rows.push(row);}after=page.at(-1)!.row.entityKey;}return rows;}
+ private async local(report?:(rows:number)=>void){
+  const out:RecordRow[]=[];let after='',pages=0;
+  for(;;){
+   const page=await this.o.store.candidatePage(after,32);if(!page.length)break;
+   out.push(...page);after=page.at(-1)!.entityKey;if(++pages%16===0)report?.(out.length);
+  }
+  return out;
+ }
+ private async cloud(s:SyncState,report?:(rows:number)=>void){
+  if(!s.account||s.cloud?.current?.commitOid!==s.account.oid)throw Error('choice_stale');
+  const rows:RecordRow[]=[];let after='',pages=0;
+  for(;;){
+   const page=await this.o.store.cloudRows(s.cloud.current.treeRoot,after,32);if(!page.length)break;
+   for(const r of page){const row=await this.openable(r);if(row)rows.push(row);}
+   after=page.at(-1)!.row.entityKey;if(++pages%16===0)report?.(rows.length);
+  }
+  return rows;
+ }
  /** F1: a cloud row this device cannot open is never applied. The local note
   * keeps its prior version; a remote tombstone still deletes it, using only the
   * authenticated non-text metadata. Without a local note the entity is absent. */
@@ -130,7 +147,7 @@ export class WatchAccountControl {
   }
  }
  /** Private process-local handle; copied/replayed handles are never trusted. */
- async pendingChoice(diagnostic?:(value:string)=>void){
+ async pendingChoice(diagnostic?:(value:string)=>void,progress?:CloudChoicePreviewProgress){
   const started=Date.now();
   const report=(phase:'start'|'local'|'cloud'|'ready',rows?:number)=>diagnostic?.(JSON.stringify({event:'preview',phase,durationMillis:Date.now()-started,...(rows===undefined?{}:{rows})}));
   report('start');
@@ -140,10 +157,14 @@ export class WatchAccountControl {
   // retires only that stale intent, so every choice remains available again.
   if(await this.retireStaleCloudChoice())state=await this.o.store.readState();
   const cp=await this.o.store.checkpoint();if(cp?.phase!=='complete'||!sameBusinessRevision(cp.businessRevision,state.businessRevision))throw Error('projection_incomplete');
-  const capture=captureChoice(state,currentAccount(state)),local=await this.local();
+  const capture=captureChoice(state,currentAccount(state));
+  progress?.({stage:'local',rows:0});
+  const local=await this.local(rows=>progress?.({stage:'local',rows}));
   report('local',local.length);
-  const cloud=await this.cloud(state);
+  progress?.({stage:'cloud',rows:0});
+  const cloud=await this.cloud(state,rows=>progress?.({stage:'cloud',rows}));
   report('cloud',cloud.length);
+  progress?.({stage:'compare',rows:local.length+cloud.length});
   const legacy=state.pendingChoice!.inboxKeys.length>0,bases=legacy?{}:await this.o.store.editBases(state);
   let merge=legacy?{canMerge:false,reason:'missing_base'}:this.merge(state,local,cloud,bases,false),mergedRows:RecordRow[]|undefined,release:(()=>Promise<void>)|undefined;
   const localBodiesReady=legacy||merge.canMerge;

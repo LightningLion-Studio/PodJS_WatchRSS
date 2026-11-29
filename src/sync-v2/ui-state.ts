@@ -7,7 +7,7 @@ import {canonical,compareD64} from './protocol';
 import {conflictNeutral} from './notes-conflict';
 import {SyncV2Error} from './http';
 import type {SyncState,Capture} from './state';
-import type {CloudChoiceProgress,WatchAccountControl} from './account-control';
+import type {CloudChoicePreviewProgress,CloudChoiceProgress,WatchAccountControl} from './account-control';
 /** One ChoicePreview side never exceeds this many rows; the rest is `more`. */
 const PREVIEW_SIDE_LIMIT=50;
 export type SyncV2UiStatePhase='idle'|'syncing'|'awaiting_choice'|'blocked'|'error';
@@ -136,11 +136,13 @@ export class WatchSyncV2UiState {
  });}
  /** Opens the selection preview. The proof handle stays process-local (WeakMap),
   * so a copied/replayed preview object can never drive an apply. */
- async openChoice(){return this.action(async()=>{
+ async openChoice(progress?:CloudChoicePreviewProgress){return this.action(async()=>{
+  const report:CloudChoicePreviewProgress=value=>{try{progress?.(value);}catch{/* An observer cannot interrupt the read. */}};
+  report({stage:'prepare',rows:0});
   await this.o.runtime?.resumeChoice?.();
   const state=await this.o.projection.readState();
   if(!state.pendingChoice)throw Error('choice_stale');
-  const {view,legacyPreview}=await this.choiceView(state);
+  const {view,legacyPreview}=await this.choiceView(state,report);
   if(!view)throw Error('choice_stale');
   let side=legacyPreview;
   if(!side){
@@ -154,9 +156,9 @@ export class WatchSyncV2UiState {
   this.mergeCache={fingerprint:fingerprintOf(state),canMerge:preview.canMerge,reason:preview.reason,localChanges:side.local.length,cloudChanges:side.cloud.length};
   return preview;
  });}
- private async choiceView(state:SyncState){
+ private async choiceView(state:SyncState,progress?:CloudChoicePreviewProgress){
   const key=state.pendingChoice?.inboxKeys[0];
-  if(key===undefined)return {view:await this.o.control!.pendingChoice(this.o.choiceDiagnostic),legacyPreview:undefined};
+  if(key===undefined)return {view:await this.o.control!.pendingChoice(this.o.choiceDiagnostic,progress),legacyPreview:undefined};
   const view=await this.o.control!.pendingLegacyChoice(key);
   return {view,legacyPreview:view.legacyPreview};
  }
