@@ -240,6 +240,7 @@ export class WatchCloudIndex {
    await this.snapshot(head.treeRoot,window.windowId,get,batch,(!signingChanged||migrating)&&oldRoot?id=>this.store.cloudRow(oldRoot,id):undefined,sink,reuse,
     reuse?keys=>this.store.cloudWitnesses(oldRoot,keys):undefined,cache?readObject:undefined,
     uploadId?(id=>ownRefs.get(id)):undefined,{
+     through:resumeThrough,
      witnesses:resumeThrough?keys=>this.store.cloudWitnesses(head.treeRoot,keys.filter(key=>key<=resumeThrough)):undefined,
      afterBatch:async()=>{
       if(lastVerified===resumeThrough||!this.options.shouldPauseDownload?.())return;
@@ -361,10 +362,16 @@ export class WatchCloudIndex {
  /** Authenticated decoded rows. With `sink`, each row is handed over as soon as
   * it is decoded and nothing is accumulated (F2); otherwise rows are returned. */
   async snapshot(treeRoot:string,windowId:string,get?:(id:string)=>Promise<Uint8Array>,batch?:(ids:string[])=>Promise<Map<string,Uint8Array>>,previous?:(entityKey:string)=>Promise<any>,sink?:(row:any)=>Promise<void>,reuseVerifiedRows=false,witnesses?:(keys:string[])=>Promise<Map<string,{id:string;wire:string|null}>>,closureGet?:(id:string)=>Promise<Uint8Array>,localRefs?:(id:string)=>any,
-   resume?:{witnesses?:(keys:string[])=>Promise<Map<string,{id:string;wire:string|null}>>;afterBatch:()=>Promise<void>}){
-   const read=get??(id=>this.http.object(id,undefined,windowId)),direct=closureGet??((id:string)=>this.http.object(id,undefined,windowId)),rows=await readTree(this.scope,treeRoot,read,(this.options.readConcurrency??1)>1?batch:undefined),decoded:any[]=[],progress=this.options.progress?.(),emit=async(r:any)=>{if(sink)await sink(r);else decoded.push(r);progress?.advance(1);};
+   resume?:{through:string;witnesses?:(keys:string[])=>Promise<Map<string,{id:string;wire:string|null}>>;afterBatch:()=>Promise<void>}){
+   const read=get??(id=>this.http.object(id,undefined,windowId)),direct=closureGet??((id:string)=>this.http.object(id,undefined,windowId)),rows=await readTree(this.scope,treeRoot,read,(this.options.readConcurrency??1)>1?batch:undefined),decoded:any[]=[],progress=this.options.progress?.();
+   const through=resume?.through??'',firstUnverified=through?rows.findIndex(row=>row.entityKey>through):0;
+   const emit=async(r:any)=>{
+    if(sink)await sink(r);
+    else decoded.push(r);
+    if(r.row.entityKey>through)progress?.advance(1);
+   };
    const concurrency=Math.min(6,Math.max(1,Math.floor(this.options.readConcurrency??1)));
-   progress?.plan('items',rows.length);
+   progress?.plan('items',rows.length,firstUnverified<0?rows.length:firstUnverified);
    const fetchRefs=(window:string,id:string)=>Promise.resolve(localRefs?.(id)??this.http.stateRefs(window,id));
    for(let at=0;at<rows.length;){
     const chunk=concurrency>1?rows.slice(at,at+16):rows.slice(at,at+1);

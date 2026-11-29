@@ -18,6 +18,7 @@ import {initializeMemoSchema} from '../../src/notes/repository';
 import {SqlBusinessSource} from '../../src/sync-v2/source';
 import {CloudIndexDownloadPaused,WatchCloudIndex} from '../../src/sync-v2/cloud-index';
 import {WatchIndexPublisher} from '../../src/sync-v2/publisher';
+import {SyncProgress} from '../../src/cloud/sync-progress';
 import {observeAccount} from '../../src/sync-v2/state';
 import {candidates,fromWire} from '../../src/sync-v2/business';
 import {crypto,publicBytes,serviceInfo,serverPin,SyntheticIndexBackend,publishingFixture} from './p2-fixture';
@@ -142,15 +143,25 @@ for(const mode of ['deadline','budget','changed-roster'])test('P2 interrupted ac
    }
    return send(request);
   };
-  const reopen=(shouldPauseDownload?:()=>boolean)=>new WatchCloudIndex(readerStore,http,crypto,keys,async deviceId=>({deviceId,keyId:'b'.repeat(32),publicKey:b64(publicBytes)}),async()=>{},()=>100,undefined,{readConcurrency:6,shouldPauseDownload});
+  const starts:number[]=[];
+  const progress=new class extends SyncProgress {
+   override plan(...args:Parameters<SyncProgress['plan']>){
+    super.plan(...args);
+    const count=this.snapshot?.count;
+    if(count)starts.push(count.done);
+   }
+  }(()=>100,()=>()=>{},()=>{});
+  const reopen=(shouldPauseDownload?:()=>boolean)=>new WatchCloudIndex(readerStore,http,crypto,keys,async deviceId=>({deviceId,keyId:'b'.repeat(32),publicKey:b64(publicBytes)}),async()=>{},()=>100,undefined,{readConcurrency:6,shouldPauseDownload,progress:()=>progress});
   const attempt=reopen(mode==='budget'?()=>server.calls[stateRef(31)]===1:undefined).pull(server.window(),false,'same-roster');
   await expect(attempt).rejects.toThrow(mode==='budget'?CloudIndexDownloadPaused:'cloud_sync_deadline_exceeded');
   expect((await readerStore.readState()).account).toBeNull();
   expect(await readerStore.cloudRowCount(treeRoot)).toBe(32);
+  progress.start();
   expect((await reopen().pull(server.window(),false,mode==='changed-roster'?'new-roster':'same-roster')).rows).toBe(48);
   expect((await readerStore.readState()).account?.oid).toBe(plan.commitOid);
   expect(await readerStore.cloudRowCount(treeRoot)).toBe(48);
   expect(tree.slice(0,32).map((_,i)=>server.calls[stateRef(i)])).toEqual(Array(32).fill(mode==='changed-roster'?2:1));
+  expect(starts).toEqual([mode==='changed-roster'?0:32]);
  }finally{publisherDb.close();readerDb.close();}
 });
 

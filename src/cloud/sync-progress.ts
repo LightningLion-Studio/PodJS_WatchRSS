@@ -110,9 +110,9 @@ export class SyncProgress implements SyncProgressPort {
   this.current = {metrics, startedAt: at, receivedBytes: 0};
   this.update(true);
  }
- plan(unit: Count['unit'], total: number) {
-  if (!this.current || !Number.isSafeInteger(total) || total <= 0) return;
-  this.current.count = {unit, total, done: 0};
+ plan(unit: Count['unit'], total: number, done = 0) {
+  if (!this.current || !Number.isSafeInteger(total) || total <= 0 || !Number.isSafeInteger(done) || done < 0 || done > total) return;
+  this.current.count = {unit, total, done};
   this.update();
  }
  advance(objects: number, bytes = 0) {
