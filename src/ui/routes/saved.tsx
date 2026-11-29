@@ -1,4 +1,4 @@
-import {isRestrictedMediaUrl} from '../../settings/teen-mode-policy.ts';
+import {allowsRssSource, isRestrictedMediaUrl} from '../../settings/teen-mode-policy.ts';
 import { Show } from "solid-js";
 import { biliVideoTarget, douyinVideoTarget } from "../../reader/media.ts";
 import {
@@ -38,7 +38,8 @@ export function SavedRoutes(props: SavedRoutesProps) {
     const articles=new Map(props.articles().map(article=>[article.id,article]));
     return props.items().filter(item=>{
       const article=articles.get(item.articleId??"");
-      return item.kind==="rss" && !isRestrictedMediaUrl(article?.link) && !isRestrictedMediaUrl(article?.videoUrl);
+      return item.kind === "rss" && !!article?.channelUrl && allowsRssSource(true, article.channelUrl)
+        && !isRestrictedMediaUrl(article.link) && !isRestrictedMediaUrl(article.videoUrl);
     });
   };
   const openItem = (item: SavedDisplayItem) => {

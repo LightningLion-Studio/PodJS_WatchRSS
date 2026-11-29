@@ -1,5 +1,6 @@
 import type { BackgroundContext } from '@podjs/framework/background-handler';
 import { readTeenMode, SETTINGS_KEY } from '../settings/teen-mode-policy.ts';
+import { CLOUD_SYNC_SUSPENDED } from './execution';
 import type { CloudHostRequest } from './host-ports';
 
 const SUSPENDED = 'cloud_teen_mode_disabled';
@@ -13,7 +14,10 @@ export async function backgroundTeenMode(context: BackgroundContext): Promise<bo
  * Fence subsequent HTTP calls before native WorkManager cancellation arrives. */
 export function backgroundCloudRequest(context: BackgroundContext, host: CloudHostRequest): CloudHostRequest {
  return async (method, args) => {
-  if (method === 'http.download' && (await backgroundTeenMode(context) || context.isCancelled())) throw Error(SUSPENDED);
+  if (method === 'http.download') {
+   if (await backgroundTeenMode(context)) throw Error(SUSPENDED);
+   if (context.isCancelled()) throw Error(CLOUD_SYNC_SUSPENDED);
+  }
   return host(method, args);
  };
 }

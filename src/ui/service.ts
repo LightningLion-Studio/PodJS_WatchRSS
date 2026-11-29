@@ -19,6 +19,7 @@ export interface Article {
   id: string;
   channelId?: string;
   channelTitle?: string;
+  channelUrl?: string;
   title: string;
   excerpt?: string;
   searchSnippet?: string;

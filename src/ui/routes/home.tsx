@@ -1,5 +1,3 @@
-import {Text, View} from '@pocketjs/framework/components';
-import {ScrollEntries} from '../ScrollEntries.tsx';
 import {TEEN_CLOUD_DISABLED} from '../../settings/teen-mode-policy.ts';
 import {NetworkRecoveryContext} from '../../network/context';
 import type {NetworkRecovery} from '../../network/recovery';
@@ -170,35 +168,32 @@ export function HomeRoutes(props: HomeRoutesProps) {idleHit(4);
           }}
         />
       </Show>
-      <Show when={props.page() === "cloud-sync" && props.teenMode?.()}>
-        <ScrollEntries height={props.height} ref={value => (props.entry.list = value)} entries={[
-          {height:36,render:()=> <Text class="absolute inset-0 text-center text-[21px] text-[#f5f5f5]">云同步</Text>},
-          {height:42,render:()=> <View class="absolute inset-0 items-center justify-center"><Text class="text-center text-xs text-[#b6b6b6]">{TEEN_CLOUD_DISABLED}</Text></View>},
-        ]}/>
-      </Show>
-      <Show when={props.page() === "cloud-sync" && !props.teenMode?.()}>
-        <CloudSyncScreen
-          width={props.width}
-          height={props.height}
-          active={()=>cloudActive()&&!cloudOwnerChoice()}
-          progress={applicationCloudProgress}
-          keepAwake={keepCloudAwake}
-          load={props.services.readAccountStatus}
-          subscribe={props.services.subscribeAccountStatus}
-          readCloud={readCloudAccountStatus}
-          available={() => readCloudAccountStatus() !== undefined}
-          sync={manualCloud}
-          approval={applicationCloudApproval}
-          approver={applicationCloudApprover}
-          handoff={applicationCloudHandoff}
-          actions={cloudActions}
-          clearLocal={clearLocalPrivateLibrary}
-          onPhone={() => void props.go("phone-connection")}
-          syncV2={applicationSyncV2Ui()}
-          onSyncV2={(target) => { setSyncV2Target(target); void props.go("sync-v2"); }}
-          onError={props.setError}
-          ref={(value) => (props.entry.list = value)}
-        />
+      <Show when={props.page() === "cloud-sync" ? (props.teenMode?.() ? "teen" : "normal") : undefined} keyed>
+        {(mode) => (
+          <CloudSyncScreen
+            width={props.width}
+            height={props.height}
+            active={()=>cloudActive()&&!cloudOwnerChoice()}
+            syncDisabledMessage={mode === "teen" ? TEEN_CLOUD_DISABLED : undefined}
+            progress={mode === "normal" ? applicationCloudProgress : undefined}
+            keepAwake={mode === "normal" ? keepCloudAwake : undefined}
+            load={props.services.readAccountStatus}
+            subscribe={props.services.subscribeAccountStatus}
+            readCloud={mode === "normal" ? readCloudAccountStatus : undefined}
+            available={() => readCloudAccountStatus() !== undefined}
+            sync={manualCloud}
+            approval={mode === "normal" ? applicationCloudApproval : undefined}
+            approver={mode === "normal" ? applicationCloudApprover : undefined}
+            handoff={mode === "normal" ? applicationCloudHandoff : undefined}
+            actions={cloudActions}
+            clearLocal={clearLocalPrivateLibrary}
+            onPhone={() => void props.go("phone-connection")}
+            syncV2={mode === "normal" ? applicationSyncV2Ui() : undefined}
+            onSyncV2={(target) => { setSyncV2Target(target); void props.go("sync-v2"); }}
+            onError={props.setError}
+            ref={(value) => (props.entry.list = value)}
+          />
+        )}
       </Show>
       <Show when={props.page() === "sync-v2" && !props.teenMode?.() && applicationSyncV2Ui()}>
         {(port) => (

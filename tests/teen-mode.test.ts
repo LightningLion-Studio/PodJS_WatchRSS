@@ -51,6 +51,15 @@ test('a worker that is already running fences its next HTTP but can release reso
  expect(calls).toEqual(['http.download','cloud.release']);
 });
 
+test('ordinary worker cancellation fences HTTP with the suspension error',async()=>{
+ const context:BackgroundContext={appId:'fixture',taskId:'cloud',deadlineMs:Date.now()+300000,payload:null,isCancelled:()=>true,request:async()=>({exists:true,value:{teenMode:false}})};
+ const calls:string[]=[];
+ const host=backgroundCloudRequest(context,async method=>{calls.push(method);return undefined as never;});
+ await expect(host('http.download',{})).rejects.toThrow('cloud_sync_suspended');
+ await host('cloud.release',{});
+ expect(calls).toEqual(['cloud.release']);
+});
+
 test('a rapid toggle stops the old owner and waits for worker cancellation before restarting',async()=>{
  const calls:string[]=[];
  let enabled=false;

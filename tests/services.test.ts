@@ -744,6 +744,10 @@ test('teen mode fences custom preview, add, refresh and reads, while the officia
  const previous='https://custom.invalid/pending-add';
  const customChannel=await rss.addChannel(custom);
  const customArticle=(await rss.listArticles({channelId:customChannel.id,pageSize:1}))[0]!;
+ await rss.setSaveState(customArticle.id,'favorite',true);
+ expect(await rss.listArticles({channelId:customChannel.id,saveType:'favorite'})).toMatchObject([
+  {id:customArticle.id,channelUrl:custom},
+ ]);
  const preview=await rss.previewChannel!(previous);
  expect(preview.kind).toBe('ready');
  if(preview.kind!=='ready')throw Error('missing preview');
