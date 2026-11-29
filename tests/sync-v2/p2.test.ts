@@ -1,4 +1,4 @@
-import {test,expect} from 'bun:test';
+import {test,expect,spyOn} from 'bun:test';
 import {createCipheriv,createDecipheriv,createPublicKey,createPrivateKey,generateKeyPairSync,hkdfSync,randomBytes,sign,verify} from 'node:crypto';
 import {gunzipSync} from 'node:zlib';
 import {hex,unhex,lengthPrefixFields} from '@podjs/framework/crypto';
@@ -156,12 +156,15 @@ for(const mode of ['deadline','budget','changed-roster'])test('P2 interrupted ac
   await expect(attempt).rejects.toThrow(mode==='budget'?CloudIndexDownloadPaused:'cloud_sync_deadline_exceeded');
   expect((await readerStore.readState()).account).toBeNull();
   expect(await readerStore.cloudRowCount(treeRoot)).toBe(32);
+  const witnessReads=spyOn(readerStore,'cloudWitnesses');
   progress.start();
   expect((await reopen().pull(server.window(),false,mode==='changed-roster'?'new-roster':'same-roster')).rows).toBe(48);
   expect((await readerStore.readState()).account?.oid).toBe(plan.commitOid);
   expect(await readerStore.cloudRowCount(treeRoot)).toBe(48);
   expect(tree.slice(0,32).map((_,i)=>server.calls[stateRef(i)])).toEqual(Array(32).fill(mode==='changed-roster'?2:1));
   expect(starts).toEqual([mode==='changed-roster'?0:32]);
+  expect(witnessReads.mock.calls.filter(([,ids])=>ids.length).map(([,ids])=>ids.length))
+   .toEqual(mode==='changed-roster'?[]:[32]);
  }finally{publisherDb.close();readerDb.close();}
 });
 

@@ -373,18 +373,26 @@ export class WatchCloudIndex {
    const concurrency=Math.min(6,Math.max(1,Math.floor(this.options.readConcurrency??1)));
    progress?.plan('items',rows.length,firstUnverified<0?rows.length:firstUnverified);
    const fetchRefs=(window:string,id:string)=>Promise.resolve(localRefs?.(id)??this.http.stateRefs(window,id));
+   const witnessPageSize=128;
+   let staged:Map<string,{id:string;wire:string|null}>|undefined;
    for(let at=0;at<rows.length;){
+    if(resume?.witnesses&&at%witnessPageSize===0&&rows[at]!.entityKey<=through){
+     staged=await resume.witnesses(rows.slice(at,at+witnessPageSize).map(row=>row.entityKey));
+    }
     const chunk=concurrency>1?rows.slice(at,at+16):rows.slice(at,at+1);
     at+=chunk.length;
     const reused=new Map<number,any>(),pending:any[]=[],priorKeys=new Set<string>();
-    const chunkKeys=chunk.map(row=>row.entityKey),known=await witnesses?.(chunkKeys),staged=await resume?.witnesses?.(chunkKeys);
-    if(staged?.size||reuseVerifiedRows&&previous){
+    const uncheckedKeys:string[]=[];
+    for(let i=0;i<chunk.length;i++){
+     const row=chunk[i]!,wire=staged?.get(row.entityKey)?.wire;
+     if(wire&&wire===digest(row))reused.set(i,{row,staged:true});
+     else uncheckedKeys.push(row.entityKey);
+    }
+    const known=uncheckedKeys.length?await witnesses?.(uncheckedKeys):undefined;
+    if(reused.size||reuseVerifiedRows&&previous){
      for(let i=0;i<chunk.length;i++){
-      const row=chunk[i]!,witness=known?.get(row.entityKey),stagedWire=staged?.get(row.entityKey)?.wire;
-      if(stagedWire&&stagedWire===digest(row)){
-       reused.set(i,{row,staged:true});
-       continue;
-      }
+      if(reused.has(i))continue;
+      const row=chunk[i]!,witness=known?.get(row.entityKey);
       if(witness?.wire){
        if(witness.wire===digest(row))reused.set(i,{row,reusedId:witness.id,prior:true});
        else pending.push(row);
