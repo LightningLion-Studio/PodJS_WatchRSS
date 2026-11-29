@@ -26,6 +26,15 @@ test('a longer foreground deadline leaves the default round deadline unchanged',
  expect(choice.remainingMillis()).toBe(0);
  expect(choice.check).toThrow('cloud_sync_deadline_exceeded');
 });
+test('accepted work can extend a live budget without moving its start or reviving an expired round',()=>{
+ let now=0;
+ const live=new CloudSyncBudget(()=>now),expired=new CloudSyncBudget(()=>now);
+ now=CLOUD_SYNC_BUDGET_MILLIS-1;
+ live.extendTo(3*CLOUD_SYNC_BUDGET_MILLIS);
+ now++;
+ expect(live.remainingMillis()).toBe(2*CLOUD_SYNC_BUDGET_MILLIS);
+ expect(()=>expired.extendTo(3*CLOUD_SYNC_BUDGET_MILLIS)).toThrow('cloud_sync_deadline_exceeded');
+});
 test('records failure keeps its real lane category even when another snapshot requires an upgrade',async()=>{
  const f=await fixture(),events:any[]=[],records:any[]=[];await f.phone();Object.defineProperty(f.session.client,'requiredFeatures',{get:()=>['future.feature']});
  f.session.records=async()=>({pull:async()=>0,flushInteractions:async()=>{throw new ReferenceError('setTimeout is not defined');}}) as any;

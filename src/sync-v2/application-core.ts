@@ -62,7 +62,7 @@ const NEXT_CHUNK_RESERVE_MILLIS=180_000;
 
 /** Product assembly over the original v1 library and authenticated account.
  * The caller serializes this opener after v1 releases its writer lease. */
-export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(options:{singleRound?:true;prepareLibrary?:()=>Promise<void>;lifetime?:SyncV2Lifetime;host:CloudHostRequest;cleanupHost?:CloudHostRequest;transport:HttpTransport;account:ApplicationSyncV2Account;legacyDeviceId:string;keys:AccountKeyring;repository:Pick<SqlLibrarySessionRepository,'cloudRestoreMetadata'|'cloudArticleBody'>&Partial<BodyRepository&Pick<SqlLibrarySessionRepository,'cloudArticlePlain'>>;session:()=>Promise<ApplicationSyncV2Account>;bootstrap:()=>Promise<{accountId:string;syncV2:unknown;devices:import('./signing-keys').ApprovedLegacyDevice[];libraryEpoch?:string;contentGeneration?:string}>;createUi?:(ports:SyncV2UiStateOptions)=>Ui;allowLoopback?:boolean;bodyInstall?:<T>(work:()=>Promise<T>)=>Promise<T>;allowBodies?:()=>Promise<boolean>;prepareArchivedAsset?:import('./account-control').AccountControlOptions['prepareArchivedAsset'];prepareArchivedBook?:import('./account-control').AccountControlOptions['prepareArchivedBook'];now?:()=>number;remainingMillis?:()=>number;clock?:TrustedClock;progress?:()=>import('../cloud/sync-progress').SyncProgress|undefined}){
+export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(options:{singleRound?:true;prepareLibrary?:()=>Promise<void>;lifetime?:SyncV2Lifetime;host:CloudHostRequest;cleanupHost?:CloudHostRequest;transport:HttpTransport;account:ApplicationSyncV2Account;legacyDeviceId:string;keys:AccountKeyring;repository:Pick<SqlLibrarySessionRepository,'cloudRestoreMetadata'|'cloudArticleBody'>&Partial<BodyRepository&Pick<SqlLibrarySessionRepository,'cloudArticlePlain'>>;session:()=>Promise<ApplicationSyncV2Account>;bootstrap:()=>Promise<{accountId:string;syncV2:unknown;devices:import('./signing-keys').ApprovedLegacyDevice[];libraryEpoch?:string;contentGeneration?:string}>;createUi?:(ports:SyncV2UiStateOptions)=>Ui;allowLoopback?:boolean;bodyInstall?:<T>(work:()=>Promise<T>)=>Promise<T>;allowBodies?:()=>Promise<boolean>;prepareArchivedAsset?:import('./account-control').AccountControlOptions['prepareArchivedAsset'];prepareArchivedBook?:import('./account-control').AccountControlOptions['prepareArchivedBook'];now?:()=>number;remainingMillis?:()=>number;extendCloudChoiceBudget?:()=>void;clock?:TrustedClock;progress?:()=>import('../cloud/sync-progress').SyncProgress|undefined}){
  const {account,repository}=options,lifetime=options.lifetime??new SyncV2Lifetime();
  // Retain the writer lease through SQL. Read/crypto/network waits can unwind
  // immediately; their late results cannot cross another guarded IO boundary.
@@ -190,9 +190,15 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
    await runtime.refreshAccount();
    return (await runtime.publisher.reconcileStalePublication()).detached;
   };
-  const flushPublication=async()=>{
+  const flushPublication=async(progress?:import('./account-control').CloudChoiceProgress)=>{
    await control.recoverPreparation();
-   const state=await local.store.readState();if(state.cloud?.pendingCloudChoice){try{await control.resumeCloudChoice();}catch(error){if((error as Error).message==='choice_stale')await control.retireStaleCloudChoice();throw error;}return;}const pending=state.cloud?.pendingPublish;if(!pending)return false;
+   const state=await local.store.readState();
+   if(state.cloud?.pendingCloudChoice){
+    if(state.cloud.pendingCloudChoice.phase==='accepted')options.extendCloudChoiceBudget?.();
+    try{await control.resumeCloudChoice(progress);}catch(error){if((error as Error).message==='choice_stale')await control.retireStaleCloudChoice();throw error;}
+    return;
+   }
+   const pending=state.cloud?.pendingPublish;if(!pending)return false;
    if(pending.phase==='conflicted'&&!pending.explicit&&pending.capturedLocalRevision===state.localChangeRevision){await recoverConflict();return;}
    try{if(pending.explicit){await runtime.authenticate();await control.resumePublication();}else return await runtime.publisher.flush();}catch(error){
     if(pending.explicit&&['choice_stale','ref_conflict'].includes((error as Error).message)){
@@ -213,8 +219,8 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
   };
   // Query failure and closed action gates preserve the original publication;
   // they do not prevent this round from authenticating a read.
-  const flush=async()=>{
-   try{return await flushPublication();}catch(error){
+  const flush=async(progress?:import('./account-control').CloudChoiceProgress)=>{
+   try{return await flushPublication(progress);}catch(error){
     const state=await local.store.readState(),pending=state.cloud?.pendingPublish;
     // An accepted choice already journals the retry and its original request.
     if(state.cloud?.pendingCloudChoice?.phase==='accepted'&&(error as Error).message==='storage_pressure')return true;
@@ -348,7 +354,7 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
    return {completionError};
   };
   const initialResult=await synchronize();
-  ui=options.createUi?.({bodyError:()=>bodyError,missingNoteAssets:()=>missingNoteAssets.size>0,runtime:{pull:sync,publish:()=>runtime.publish(),resumeChoice:async()=>{await flush();},reconcileStalePublication,signingDeviceId:runtime.signingDeviceId,signingStatus:runtime.signingStatus},control,projection:local.store,trustedNow:()=>clock.now(),productErrors:true});
+  ui=options.createUi?.({bodyError:()=>bodyError,missingNoteAssets:()=>missingNoteAssets.size>0,runtime:{pull:sync,publish:()=>runtime.publish(),resumeChoice:async progress=>{await flush(progress);},reconcileStalePublication,signingDeviceId:runtime.signingDeviceId,signingStatus:runtime.signingStatus},control,projection:local.store,trustedNow:()=>clock.now(),productErrors:true});
   syncRound=synchronize;
   return {ui:ui!,bodyError:()=>bodyError,initialResult,sync:async()=>{if(!syncRound)throw Error('feature_disabled');return syncRound();},close};
  }catch(error){await close().catch(()=>{});throw productError(error);}

@@ -42,7 +42,7 @@ export interface ChoicePreview {
 export interface ChoiceSummary {enabled:boolean;pending:boolean;keepDiscardedLocalChanges7Days:boolean;ownDeviceId:string|null}
 /** The object returned by `watchSyncV2(...).open()` (null when the feature is
  * closed). Only pull is consumed here; the rest stays runtime-private. */
-export interface SyncV2RuntimeHandle {pull():Promise<unknown>;publish():Promise<unknown>;resumeChoice?():Promise<void>;reconcileStalePublication?():Promise<boolean>;signingStatus?():Promise<'ready'|'signing_state_unavailable'>;signingDeviceId?():Promise<string|null>}
+export interface SyncV2RuntimeHandle {pull():Promise<unknown>;publish():Promise<unknown>;resumeChoice?(progress?:CloudChoiceProgress):Promise<void>;reconcileStalePublication?():Promise<boolean>;signingStatus?():Promise<'ready'|'signing_state_unavailable'>;signingDeviceId?():Promise<string|null>}
 /** The read-only slice of WatchProjectionStore this adapter needs. Passing the
  * real store keeps the existing APIs as the single source of truth. */
 export interface SyncV2StateReader {
@@ -139,7 +139,7 @@ export class WatchSyncV2UiState {
  async openChoice(progress?:CloudChoicePreviewProgress){return this.action(async()=>{
   const report:CloudChoicePreviewProgress=value=>{try{progress?.(value);}catch{/* An observer cannot interrupt the read. */}};
   report({stage:'prepare',rows:0});
-  await this.o.runtime?.resumeChoice?.();
+  await this.o.runtime?.resumeChoice?.(({done,total})=>report({stage:'verify',rows:done,total}));
   const state=await this.o.projection.readState();
   if(!state.pendingChoice)throw Error('choice_stale');
   const {view,legacyPreview}=await this.choiceView(state,report);

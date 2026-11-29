@@ -30,7 +30,7 @@ type RecordRow={entityKey:string;rowSequence:string;candidate:any;manifest?:any;
 type CachedChoiceRows={rowBasis:string;local:RecordRow[];cloud:RecordRow[]};
 const choiceRowBasis=(s:SyncState)=>canonical([s.businessRevision??null,s.cloud?.current??null,s.cloud?.unopenableNotes??null]);
 export type CloudChoiceProgress=(value:{done:number;total:number})=>void;
-export type CloudChoicePreviewProgress=(value:{stage:'prepare'|'local'|'cloud'|'compare';rows:number})=>void;
+export type CloudChoicePreviewProgress=(value:{stage:'prepare'|'local'|'cloud'|'compare';rows:number}|{stage:'verify';rows:number;total:number})=>void;
 export interface AccountBusinessPort {
  /** Pure preparation against the same business DB. Commit must occur only at
   * WatchProjectionStore's CAS, never inside this callback. */
@@ -370,30 +370,35 @@ export class WatchAccountControl {
    // the dirty basis. They still differ from the selected cloud snapshot.
    next.cloud.publicationHeld=retained.recheck;
   }
+  const local:Record<string,RecoveryValue>={},cloud:Record<string,RecoveryValue>={},selected=capturedKeys?new Set(capturedKeys):null;
+  const cloudByKey=new Map(cloudRows.map(row=>[row.entityKey,row]));
+  const total=localRows.length+cloudRows.length;
+  const round=this.o.progress?.();
+  round?.stage('choice');
+  let done=0;
+  const report=()=>{
+   if(!total||done%32!==0&&done!==total)return;
+   round?.plan('items',total,done);
+   try{progress?.({done,total});}catch{/* Progress observers cannot interrupt the choice. */}
+  };
+  report();
+  for(const r of localRows){
+   if(!selected||selected.has(r.entityKey)){
+    const c=cloudByKey.get(r.entityKey),value=fromWire(r.candidate.meta.kind,r.candidate.meta.payload,r.candidate.state.payload);
+    local[r.entityKey]=c&&canonical(toWire(r.candidate.meta.kind,value))===canonical({meta:c.candidate.meta.payload,state:c.candidate.state.payload})?{kind:r.candidate.meta.kind,value,bodyRefs:[]}:legacy?{kind:r.candidate.meta.kind,value,bodyRefs:legacy.entry.bodyRefsByEntity?.[r.entityKey]??[]}:await this.o.business.recoveryValue(r.entityKey);
+   }
+   done++;report();
+  }
+  for(const r of cloudRows){
+   if(!selected||selected.has(r.entityKey))cloud[r.entityKey]={kind:r.candidate.meta.kind,value:fromWire(r.candidate.meta.kind,r.candidate.meta.payload,r.candidate.state.payload),bodyRefs:[]};
+   done++;report();
+  }
+  // Verify recovery before spending time or quota on the replacement plan.
+  round?.stage('write');
   const statements=decision?decision.statements:await this.prepareRecordPlan(s,records);
   let release:undefined|(()=>Promise<void>)=await this.reserveProjection(statements,intent.requestId);
   const releaseProjection=async()=>{await release?.();release=undefined;};
   try{
-   const local:Record<string,RecoveryValue>={},cloud:Record<string,RecoveryValue>={},selected=capturedKeys?new Set(capturedKeys):null;
-   const cloudByKey=new Map(cloudRows.map(row=>[row.entityKey,row]));
-   const total=localRows.length+cloudRows.length;
-   let done=0;
-   const report=()=>{
-    if(!progress||!total||done%32!==0&&done!==total)return;
-    try{progress({done,total});}catch{/* Progress observers cannot interrupt the choice. */}
-   };
-   report();
-   for(const r of localRows){
-    if(!selected||selected.has(r.entityKey)){
-     const c=cloudByKey.get(r.entityKey),value=fromWire(r.candidate.meta.kind,r.candidate.meta.payload,r.candidate.state.payload);
-     local[r.entityKey]=c&&canonical(toWire(r.candidate.meta.kind,value))===canonical({meta:c.candidate.meta.payload,state:c.candidate.state.payload})?{kind:r.candidate.meta.kind,value,bodyRefs:[]}:legacy?{kind:r.candidate.meta.kind,value,bodyRefs:legacy.entry.bodyRefsByEntity?.[r.entityKey]??[]}:await this.o.business.recoveryValue(r.entityKey);
-    }
-    done++;report();
-   }
-   for(const r of cloudRows){
-    if(!selected||selected.has(r.entityKey))cloud[r.entityKey]={kind:r.candidate.meta.kind,value:fromWire(r.candidate.meta.kind,r.candidate.meta.payload,r.candidate.state.payload),bodyRefs:[]};
-    done++;report();
-   }
    const incomingBody=legacy?.entry.transferBody as LegacyBodyRef|undefined;
    const requiredRecovery=retained?.localOnly.length?{keys:retained.localOnly,copyId:digest(['retain-unsent-notes',capture.accountOid,intent.requestId]).slice(0,32)}:undefined;
    checkCapture(await this.o.store.readStableState(),capture);await this.o.recovery.applyCloud({capture,local,cloud,requiredRecovery,...(capturedKeys?{capturedKeys}:{}),...(incomingBody?{incomingBody}:{}),...(legacy?.entry.localTransfer&&!incomingBody?{incomingMetadata:true}:{}),explicitCloudChoice:true,next,statements,releaseProjection});

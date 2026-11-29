@@ -3,6 +3,7 @@ export const SYNC_STAGE_LABEL = {
  keys: '正在检查设备与密钥',
  compare: '正在比对清单',
  download: '正在下载变更',
+ choice: '正在核对云端选择',
  write: '正在写入本机',
  upload: '正在上传变更',
  bodies: '正在同步正文与附件',

@@ -127,6 +127,7 @@ export function SyncV2Screen(props: {
       const detail = progress?.stage === 'local' ? `已读取本机 ${progress.rows} 项`
         : progress?.stage === 'cloud' ? `已读取云端 ${progress.rows} 项`
         : progress?.stage === 'compare' ? '正在比对两边的修改'
+        : progress?.stage === 'verify' ? `已核对 ${progress.rows} / ${progress.total} 项`
         : progress?.stage === 'prepare' ? '正在检查选择状态'
         : '正在读取两边的修改';
       if (!message()) rows.push(centred(detail, 1, 17, PHONE_PAGE.secondary));

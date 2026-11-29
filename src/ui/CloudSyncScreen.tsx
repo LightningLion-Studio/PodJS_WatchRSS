@@ -30,10 +30,10 @@ function progressBytes(bytes:number){
   const [scale,unit]=bytes>=1024*1024?[1024*1024,'MB'] as const:bytes>=1024?[1024,'KB'] as const:[1,'B'] as const;
   return (bytes/scale).toFixed(1)+' '+unit;
 }
-function countLabel(count:NonNullable<SyncProgressSnapshot['count']>){
+function countLabel(count:NonNullable<SyncProgressSnapshot['count']>,verifying:boolean){
   const {done,total,unit}=count;
   if(total===undefined)return unit==='received'?'已接收 '+progressBytes(done):'已处理 '+done+' 项';
-  if(unit==='items')return '已下载 '+done+' / '+total+' 项';
+  if(unit==='items')return (verifying?'已核对 ':'已下载 ')+done+' / '+total+' 项';
   return (unit==='sent'?'已上传 ':'已下载 ')+progressBytes(done)+' / '+progressBytes(total);
 }
 
@@ -328,7 +328,7 @@ export function CloudSyncScreen(props: {
       const fraction=()=>Math.min(1,(count()?.done??0)/(count()?.total??1));
       return <View class="absolute" style={{insetL:(inner()-FACTS_WIDTH)/2,insetT:0,height:36,width:FACTS_WIDTH}}>
         <Text class="absolute text-center" style={{insetT:0,width:FACTS_WIDTH,fontSlot:1,lineHeight:17,textColor:PHONE_PAGE.secondary}}>{SYNC_STAGE_LABEL[syncProgress()?.stage??'connecting']}</Text>
-        <Text class="absolute text-center" style={{insetT:17,width:FACTS_WIDTH,fontSlot:0,lineHeight:14,textColor:PHONE_PAGE.secondary}}>{count()?countLabel(count()!):''}</Text>
+        <Text class="absolute text-center" style={{insetT:17,width:FACTS_WIDTH,fontSlot:0,lineHeight:14,textColor:PHONE_PAGE.secondary}}>{count()?countLabel(count()!,syncProgress()?.stage==='choice'):''}</Text>
         <Show when={count()?.total!==undefined}>
           <View class="absolute rounded-[2]" accessibilityLabel="同步进度条" style={{insetL:(FACTS_WIDTH-PROGRESS_BAR_WIDTH)/2,insetT:32,width:PROGRESS_BAR_WIDTH,height:4,bgColor:'#2a2a2a'}}>
             <View class="absolute rounded-[2]" style={{width:Math.round(PROGRESS_BAR_WIDTH*fraction()),height:4,bgColor:PHONE_PAGE.primary}}/>
