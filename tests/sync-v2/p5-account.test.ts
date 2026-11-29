@@ -5,6 +5,7 @@ import {canonical,entityKey,parseCanonicalJson} from '../../src/sync-v2/protocol
 import {idKey,scope} from './fixture';
 import {captureChoice} from '../../src/sync-v2/state';
 import {fromWire} from '../../src/sync-v2/business';
+import {rssArticleId,rssSourceKey} from '../../src/cloud/rss-identity';
 const id=()=>randomBytes(16).toString('hex');
 test('P5 default closed actions preserve queue edits and pending choice',async()=>{const f=await p5Fixture();try{await dirtyRollback(f);const pending=await f.control.pendingChoice(),before=canonical(await f.projection.readState());await expect(f.make(false).chooseCloud(pending!.proof,id())).rejects.toThrow('feature_disabled');expect(canonical(await f.projection.readState())).toBe(before);expect(f.server.choiceCalls).toBe(0);}finally{f.close();}});
 test('P5 unavailable merge previews do not resolve local bodies before keeping cloud',async()=>{
@@ -48,6 +49,27 @@ test('P5 native replacement reads unchanged candidates in bounded groups',async(
   f.projection.candidateBatch=keys=>{reads.push(keys.length);return candidateBatch(keys);};
   expect(await f.native.prepare([{kind:meta.kind,logicalId:meta.logicalId,value:fromWire(meta.kind,meta.payload,state.payload)}],before)).toEqual([]);
   expect(reads).toEqual([1]);
+ }finally{f.close();}
+});
+test('P5 native replacement resolves RSS interactions in a shared scan',async()=>{
+ const f=await p5Fixture();
+ try{
+  const sha=async(value:Uint8Array)=>createHash('sha256').update(value).digest('hex');
+  const source='https://synthetic.invalid/rss',links=['https://synthetic.invalid/one','https://synthetic.invalid/two'];
+  const sourceId=await rssSourceKey(source,sha);
+  f.db.raw.exec('CREATE TABLE channels(id INTEGER PRIMARY KEY,url TEXT); CREATE TABLE articles(id INTEGER PRIMARY KEY,channel_id INTEGER,link TEXT,guid TEXT,dedup_key TEXT)');
+  await f.db.execute('INSERT INTO channels VALUES(1,?)',[source]);
+  await f.db.execute('INSERT INTO channels VALUES(2,?)',['watchrss://phone-imports']);
+  for(const [index,link] of links.entries())await f.db.execute('INSERT INTO articles VALUES(?,1,?,NULL,NULL)',[index+1,link]);
+  await f.db.execute('INSERT INTO articles VALUES(3,2,?,NULL,NULL)',['https://synthetic.invalid/private']);
+  const records=await Promise.all(links.map(async link=>{
+   const articleIdHash=createHash('sha256').update(await rssArticleId(link,sha)).digest('hex');
+   return {kind:'rss-state' as const,logicalId:sourceId+':'+articleIdHash,value:{sourceId,articleIdHash,isRead:true,readingPositionChangedAt:1}};
+  }));
+  const before=await f.projection.readStableState();
+  const actions=await f.native.prepare(records,before);
+  expect(actions.filter(s=>s.sql==='UPDATE articles SET is_read=?,reading_progress=? WHERE id=?').map(s=>s.params?.[2])).toEqual([1,2]);
+  expect(f.db.sql.filter(sql=>sql.startsWith('SELECT a.id,a.link,a.guid,a.dedup_key,c.url'))).toHaveLength(2);
  }finally{f.close();}
 });
 test('P5 cloud choice commits the selected note, unpublished local edit, recovery and ACK',async()=>{

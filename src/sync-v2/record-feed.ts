@@ -9,7 +9,7 @@ import {toWire} from './business';
 import type {SourceRecord} from './store';
 /** What the business pre-pass needs from one record; never note text. `wire`
  * is the digest of the record's canonical wire form (unchanged detection). */
-export interface RecordFact {kind:SourceRecord['kind'];logicalId:string;wire:string;source?:SourceRecord;rssSourceUrl?:unknown;bookId?:unknown;chapterIndex?:unknown}
+export interface RecordFact {kind:SourceRecord['kind'];logicalId:string;wire:string;source?:SourceRecord;rssSourceUrl?:unknown;rssState?:{sourceId:string;articleIdHash:string};bookId?:unknown;chapterIndex?:unknown}
 /** Records in a fixed entity order. `read` returns at least one record when
  * `from` is in range and never more than `limit`; it may stop early to bound
  * bytes. `facts` align with `keys`; `inputHash`, when present, is the store's
@@ -21,6 +21,7 @@ export const wireDigest=(kind:SourceRecord['kind'],payload:{meta:unknown;state:u
 export function recordFact(r:SourceRecord):RecordFact{
  const fact:RecordFact={kind:r.kind,logicalId:r.logicalId,wire:wireDigest(r.kind,toWire(r.kind,r.value))};
  if(r.kind==='source')fact.source=r;else if(r.kind==='article')fact.rssSourceUrl=r.value.rssSourceUrl;else if(r.kind==='book-reading'){fact.bookId=r.value.bookId;fact.chapterIndex=r.value.chapterIndex;}
+ if(r.kind==='rss-state')fact.rssState={sourceId:r.value.sourceId,articleIdHash:r.value.articleIdHash};
  return fact;
 }
 export function arrayRecordFeed(records:readonly SourceRecord[],key:(r:SourceRecord)=>string):RecordFeed{

@@ -16,7 +16,7 @@ import {nativeTrim} from '../sync/local-manifest';
 import {deviceOrder} from '../sync/saved-state';
 import {ARTICLE_REGISTER_FEATURE,readArticleRegisters} from '../cloud/article-register';
 import {articleProjectionSignature} from '../sync/article-register-store';
-import {rssSourceKey,rssArticleId} from '../cloud/rss-identity';
+import {isLocalOnlyRssSource,rssSourceKey,rssArticleId} from '../cloud/rss-identity';
 import {noteUpsert,upsert} from './note-rows';
 import {arrayRecordFeed,feedPages,wireDigest,type RecordFeed,type StatementFeed} from './record-feed';
 export {noteUpsert};
@@ -32,6 +32,40 @@ export class WatchAccountBusinessSql implements AccountBusinessPort {
   * the records twice and the candidates once; across records it keeps only
   * identities and the small source/article/reading facts later steps need. */
  prepareFeed(feed:RecordFeed,before:SyncState):StatementFeed{return {run:()=>this.statements(feed,before)};}
+ private async rssMatches(targets:readonly {sourceId:string;articleIdHash:string}[],sources:readonly SourceRecord[]){
+  const matched=new Map<string,number[]>();
+  if(!targets.length)return matched;
+  const requested=new Set(targets.map(v=>v.sourceId+':'+v.articleIdHash)),wantedSources=new Set(targets.map(v=>v.sourceId));
+  const aliases=new Map<string,Set<string>>(),byUrl=new Map<string,string[]>();
+  for(const {value} of sources){
+   if(typeof value.sourceId!=='string')continue;
+   const ids=aliases.get(value.url)??new Set<string>();ids.add(value.sourceId);aliases.set(value.url,ids);
+  }
+  const sha=async(b:Uint8Array)=>sha256Hex(b);
+  let after=0;
+  for(;;){
+   const page=await this.db.query('SELECT a.id,a.link,a.guid,a.dedup_key,c.url FROM articles a JOIN channels c ON c.id=a.channel_id WHERE a.id>? ORDER BY a.id LIMIT 128',[after]);
+   if(!page.length)return matched;
+   for(const a of page){
+    const url=String(a.url);
+    let ids=byUrl.get(url);
+    if(!ids){
+     const primary=isLocalOnlyRssSource(url)?null:await rssSourceKey(url,sha);
+     ids=primary?[...new Set([primary,...(aliases.get(url)??[])])].filter(id=>wantedSources.has(id)):[];
+     byUrl.set(url,ids);
+    }
+    if(!ids.length)continue;
+    const article=await rssArticleId({link:String(a.link??''),guid:a.guid===null?null:String(a.guid),dedupKey:/^[a-f0-9]{64}$/.test(String(a.dedup_key))?String(a.dedup_key):undefined},sha);
+    const hash=sha256Hex(bytes(article));
+    for(const id of ids){
+     const key=id+':'+hash;
+     if(!requested.has(key))continue;
+     const items=matched.get(key)??[];items.push(Number(a.id));matched.set(key,items);
+    }
+   }
+   after=Number(page.at(-1)!.id);
+  }
+ }
  /** The old native snapshot is already applied. Sources with cascading deletes
   * and RSS state that resolves across articles still use the complete feed. */
  async prepareDelta(records:SourceRecord[],before:SyncState){
@@ -82,6 +116,7 @@ export class WatchAccountBusinessSql implements AccountBusinessPort {
    }
   }
   if(!removed.length&&unchanged.size===count&&!unchangedArticleRecipes.size)return;
+  const rssMatches=await this.rssMatches(facts.flatMap(f=>f.rssState&&!unchanged.has(f.kind+'\0'+f.logicalId)?[f.rssState]:[]),sources);
   const tables=new Set((await this.db.query("SELECT name FROM sqlite_master WHERE type='table'")).map(r=>String(r.name)));
   const requireTable=(table:string)=>{if(!tables.has(table))throw Error('unsupported_feature');};
   const retiredSources=new Set(deltaRetired??[...removed.filter(r=>r.kind==='source').map(r=>r.logicalId),...sources.filter(r=>r.value.deleted).map(r=>r.logicalId)]);
@@ -185,8 +220,7 @@ export class WatchAccountBusinessSql implements AccountBusinessPort {
     if(old?.item_id){if(!sameBody)statements.push({sql:'UPDATE articles SET content=NULL WHERE id=?',params:[old.item_id]},...['article_body_chunks','article_original_chunks','article_sync_content','article_sync_encoding_cache'].map(table=>({sql:`DELETE FROM ${table} WHERE ${table.startsWith('article_sync_')?'item_id':'article_id'}=?`,params:[old.item_id]})));}statements.push(...this.articleReading(v.articleId,v));if(v.deleted)statements.push(upsert('sync_article_deletions',['article_id','url','changed_at','source_device_id','source_order'],[v.articleId,v.url,v.deletedAt,v.registerSources?.deletion??v.sourceDeviceId??'',deviceOrder(v.registerSources?.deletion??v.sourceDeviceId??'')],['article_id']));else statements.push({sql:'DELETE FROM sync_article_deletions WHERE article_id=?',params:[v.articleId]});if(v.deleted)statements.push({sql:'DELETE FROM articles WHERE id=(SELECT item_id FROM article_register_state WHERE article_id=?)',params:[v.articleId]});
    }else if(r.kind==='rss-state'){
     requireTable('syncv2_rss_states');statements.push(upsert('syncv2_rss_states',['id','state_json'],[r.logicalId,JSON.stringify(v)],['id']));
-    const sha=async(b:Uint8Array)=>sha256Hex(b);let afterId=0;
-    for(;;){const page=await this.db.query('SELECT a.id,a.link,a.guid,a.dedup_key,c.url FROM articles a JOIN channels c ON c.id=a.channel_id WHERE a.id>? ORDER BY a.id LIMIT 32',[afterId]);if(!page.length)break;for(const a of page){const source=await rssSourceKey(String(a.url),sha);if(source!==v.sourceId&&!sources.some(s=>s.value.url===a.url&&s.value.sourceId===v.sourceId))continue;const article=await rssArticleId({link:String(a.link??''),guid:a.guid===null?null:String(a.guid),dedupKey:/^[a-f0-9]{64}$/.test(String(a.dedup_key))?String(a.dedup_key):undefined},sha);if(sha256Hex(bytes(article))===v.articleIdHash)statements.push(...this.reading(Number(a.id),v));}afterId=Number(page.at(-1)!.id);}
+    for(const itemId of rssMatches.get(v.sourceId+':'+v.articleIdHash)??[])statements.push(...this.reading(itemId,v));
    }else if(r.kind==='asset'){requireTable('memo_assets');statements.push(upsert('memo_assets','asset_id mime original_filename updated_at source_device_id deleted deleted_at'.split(' '),[v.assetId,v.mime,v.originalFilename,v.updatedAt,v.sourceDeviceId,+v.deleted,v.deletedAt],['asset_id']));}
    else throw Error('unsupported_feature');
   }if(statements.length)yield statements.splice(0);}
