@@ -16,7 +16,7 @@ import {SyncV2Http,parseNetwork,P2_CLOSED_GATES} from '../../src/sync-v2/http';
 import {watchMaterializer} from '../../src/sync-v2/materializer';
 import {initializeMemoSchema} from '../../src/notes/repository';
 import {SqlBusinessSource} from '../../src/sync-v2/source';
-import {WatchCloudIndex} from '../../src/sync-v2/cloud-index';
+import {CloudIndexDownloadPaused,WatchCloudIndex} from '../../src/sync-v2/cloud-index';
 import {WatchIndexPublisher} from '../../src/sync-v2/publisher';
 import {observeAccount} from '../../src/sync-v2/state';
 import {candidates,fromWire} from '../../src/sync-v2/business';
@@ -111,6 +111,47 @@ test('P2 encrypted index publishes once after response loss, then authenticates 
   const plan=await first.publisher.prepare('a'.repeat(32),'synthetic-key',{commitOid:null,revision:'0'},'c'.repeat(32));server.losePublish=true;await expect(first.publisher.flush()).rejects.toThrow('synthetic_response_lost');expect(server.events).toBe(1);const result=await first.publisher.flush();expect(result.serverRevision).toBe('9007199254740993');expect(server.events).toBe(1);expect(server.calls['/account/publish']).toBe(1);expect((await first.store.readState()).cloud.pendingPublish).toBe(null);
   const store2=db2.store();await store2.initialize();const reader=new WatchCloudIndex(store2,first.http,crypto,{id:idKey,content:Buffer.alloc(32,0x22),version:1},async deviceId=>({deviceId,keyId:'b'.repeat(32),publicKey:b64(publicBytes)}),async()=>{},()=>100);expect(await reader.pull(server.window())).toEqual({empty:false,rows:1,awaitingUser:false,bodyReads:0});const current=(await store2.readState()).cloud.current,rows=await store2.cloudRows(current.treeRoot);expect(rows[0].meta.payload.title).toBe('private title');expect(rows[0].placeholder).toBe('source-pending');expect(db2.raw.query('SELECT body FROM syncv2_cloud_rows').all().every((r:any)=>!r.body.includes('private title'))).toBe(true);expect([...server.objects.values()].filter(raw=>raw[0]===123).every(raw=>!new TextDecoder().decode(raw).includes('private title'))).toBe(true);
  }finally{first.db.close();db2.close();}
+});
+
+for(const mode of ['deadline','budget','changed-roster'])test('P2 interrupted account download reopens with '+mode,async()=>{
+ const server=new SyntheticIndexBackend(),publisherDb=new SqlFixture(),readerDb=new SqlFixture();
+ try{
+  const store=publisherDb.store(),readerStore=readerDb.store();
+  await store.initialize();await readerStore.initialize();await store.beginScan(binding);
+  const notes=Array.from({length:48},(_,i)=>({kind:'note' as const,logicalId:'resume-'+i,value:noteValue('resume-'+i)}));
+  const source={page:async(after:string,limit:number)=>{
+   const start=Number(after),end=Math.min(start+limit,notes.length);
+   return {rows:notes.slice(start,end),after:String(end),done:end===notes.length};
+  },changed:async()=>[]};
+  while((await store.scanPage(source)).phase==='scan'){}
+  const keys={id:idKey,content:Buffer.alloc(32,0x22),version:1};
+  const http=new SyncV2Http(server,'http://localhost:3000',scope,async()=>({accessToken:'synthetic',legacyDeviceId:'approved-old',userId:'00000000-0000-0000-0000-000000000001',scope}),true,serverPin());
+  const author='a'.repeat(32),publisher=new WatchIndexPublisher(store,http,crypto,keys,()=>100);
+  const plan=await publisher.prepare(author,'fixture',{commitOid:null,revision:'0'},'c'.repeat(32));
+  const treeRoot=(await store.readState()).cloud.pendingPublish.treeRoot;
+  await publisher.flush();
+  const tree=await readTree(scope,treeRoot,async id=>server.objects.get(id)!);
+  expect(tree).toHaveLength(48);
+  const stateRef=(i:number)=>'/state-refs/'+tree[i]!.stateOid;
+  const send=server.request.bind(server);
+  let interrupted=false;
+  server.request=async request=>{
+   if(mode!=='budget'&&!interrupted&&decodeURIComponent(new URL(request.url).pathname).endsWith(stateRef(32))){
+    interrupted=true;
+    throw Error('cloud_sync_deadline_exceeded');
+   }
+   return send(request);
+  };
+  const reopen=(shouldPauseDownload?:()=>boolean)=>new WatchCloudIndex(readerStore,http,crypto,keys,async deviceId=>({deviceId,keyId:'b'.repeat(32),publicKey:b64(publicBytes)}),async()=>{},()=>100,undefined,{readConcurrency:6,shouldPauseDownload});
+  const attempt=reopen(mode==='budget'?()=>server.calls[stateRef(31)]===1:undefined).pull(server.window(),false,'same-roster');
+  await expect(attempt).rejects.toThrow(mode==='budget'?CloudIndexDownloadPaused:'cloud_sync_deadline_exceeded');
+  expect((await readerStore.readState()).account).toBeNull();
+  expect(await readerStore.cloudRowCount(treeRoot)).toBe(32);
+  expect((await reopen().pull(server.window(),false,mode==='changed-roster'?'new-roster':'same-roster')).rows).toBe(48);
+  expect((await readerStore.readState()).account?.oid).toBe(plan.commitOid);
+  expect(await readerStore.cloudRowCount(treeRoot)).toBe(48);
+  expect(tree.slice(0,32).map((_,i)=>server.calls[stateRef(i)])).toEqual(Array(32).fill(mode==='changed-roster'?2:1));
+ }finally{publisherDb.close();readerDb.close();}
 });
 
 test('P2 CAS race preserves the losing pending journal and never rewrites expected refs',async()=>{

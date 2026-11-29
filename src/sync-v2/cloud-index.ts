@@ -42,7 +42,10 @@ interface ObservedRow {entityKey:string;note:boolean;noteId:string;deleted:boole
  * retained and republished unchanged; the local note keeps its prior version. */
 export type UnopenableNotes=Record<string,{entityKey:string;code:string;deleted:boolean}>;
 const unopenableNotes=(seen:readonly ObservedRow[]):UnopenableNotes=>Object.fromEntries(seen.filter(r=>r.unopenable).map(r=>[r.noteId,{entityKey:r.entityKey,code:r.unopenable!,deleted:r.deleted}]));
-export interface CloudIndexOptions {progress?:()=>import('../cloud/sync-progress').SyncProgress|undefined;noteSegments?:boolean;noteTextBudget?:number;indexObjects?:IndexObjectCache;readConcurrency?:number}
+export interface CloudIndexOptions {progress?:()=>import('../cloud/sync-progress').SyncProgress|undefined;noteSegments?:boolean;noteTextBudget?:number;indexObjects?:IndexObjectCache;readConcurrency?:number;shouldPauseDownload?:()=>boolean}
+export class CloudIndexDownloadPaused extends Error {
+ constructor(){super('cloud_v2_pending');}
+}
 export type CloudPullResult={empty:boolean;readOnly?:boolean;rows?:number;awaitingUser?:boolean;bodyReads?:number;checkpointHit?:boolean;rebuildRequired?:boolean;rebuilt?:boolean};
 export const placeholder=(row:any)=>row.bodyRevision===null?'no-body':row.recipeOid===null?'source-pending':'body-not-downloaded';
 export const placeholderText=(row:any)=>row.bodyRevision===null?null:row.recipeOid===null?'正文尚未就绪':'正文尚未下载';
@@ -209,13 +212,20 @@ export class WatchCloudIndex {
   const pending:any[]=[],seen:ObservedRow[]=[],refs:{key:string;id:string}[]=[],changed:string[]=[];
   const oldRoot=saved.current?.treeRoot;
   const reuse=!!oldRoot&&(!signingChanged||migrating)&&saved.auditBinding===auditBinding;
+  const downloadBinding=digest(['watch-index-download-v1',a,head.treeRoot,signingFingerprint??null,auditBinding,
+   this.supported,this.options.noteTextBudget??NOTE_TEXT_BUDGET]);
+  const resumeThrough=saved.incomingIndex?.binding===downloadBinding?hexId(saved.incomingIndex.through,64):'';
+  let lastVerified=resumeThrough;
   const flush=async()=>{
    staged??=await this.store.stageHeaders(path.path,before,true);
-   if(pending.length||refs.length)staged=await this.store.stageCloudRows(head.treeRoot,pending.splice(0),staged,true,refs.splice(0),true);
+   if(pending.length||refs.length)staged=await this.store.stageCloudRows(head.treeRoot,pending.splice(0),staged,true,refs.splice(0),true,
+    {binding:downloadBinding,through:lastVerified});
    return staged;
   };
   const sink=async(r:any)=>{
    count++;if(r.prior)previousMatches++;
+   if(r.row.entityKey>lastVerified)lastVerified=r.row.entityKey;
+   if(r.staged)return;
    if(r.reusedId){
     if(head.treeRoot!==oldRoot)refs.push({key:r.row.entityKey,id:r.reusedId});
    }else{
@@ -229,7 +239,14 @@ export class WatchCloudIndex {
   try{
    await this.snapshot(head.treeRoot,window.windowId,get,batch,(!signingChanged||migrating)&&oldRoot?id=>this.store.cloudRow(oldRoot,id):undefined,sink,reuse,
     reuse?keys=>this.store.cloudWitnesses(oldRoot,keys):undefined,cache?readObject:undefined,
-    uploadId?(id=>ownRefs.get(id)):undefined);
+    uploadId?(id=>ownRefs.get(id)):undefined,{
+     witnesses:resumeThrough?keys=>this.store.cloudWitnesses(head.treeRoot,keys.filter(key=>key<=resumeThrough)):undefined,
+     afterBatch:async()=>{
+      if(lastVerified===resumeThrough||!this.options.shouldPauseDownload?.())return;
+      await flush();
+      throw new CloudIndexDownloadPaused();
+     },
+    });
    staged=await flush();
   }catch(error){if((error as Error).message==='unsupported_feature')await this.store.quarantineIncoming(staged??before,a.commitOid,objects,'unsupported_feature',true);throw error;}
   this.options.progress?.()?.stage('write');
@@ -257,9 +274,10 @@ export class WatchCloudIndex {
   const next=observeAccount(staged,{oid:a.commitOid,revision:a.revision,generation:a.rollbackGeneration});path.pins.seenOids=[];
   // The only content snapshot retained is the current authenticated index.
   next.cloud={...saved,editBases,editCreates,pins:path.pins,headers:{},cursor:window.serverRevision,current:{commitOid:a.commitOid,treeRoot:head.treeRoot,rowCount:count,...(signingFingerprint?{signingFingerprint}:{})},windowId:window.windowId,auditBinding,blockedCommitOid:null,blockedCode:null};
+  delete next.cloud.incomingIndex;
   // This delta applies only to the complete native snapshot of the old head.
   // Obsolete/removed rows and cross-entity operations use full reconciliation.
-  const delta=reuse&&a.commitOid!==saved.current.commitOid&&!historyGap&&before.activeGeneration===saved.current.commitOid&&before.editBase.accountOid===before.activeGeneration&&
+  const delta=reuse&&!resumeThrough&&a.commitOid!==saved.current.commitOid&&!historyGap&&before.activeGeneration===saved.current.commitOid&&before.editBase.accountOid===before.activeGeneration&&
    !before.hasUnsentEdits&&!before.pendingChoice&&head.rollbackGeneration===before.rollbackGeneration&&
    previousMatches===saved.current.rowCount&&changed.length<=32&&
    seen.every(row=>!row.unopenable)&&!Object.keys(saved.unopenableNotes??{}).length;
@@ -342,7 +360,8 @@ export class WatchCloudIndex {
  }
  /** Authenticated decoded rows. With `sink`, each row is handed over as soon as
   * it is decoded and nothing is accumulated (F2); otherwise rows are returned. */
-  async snapshot(treeRoot:string,windowId:string,get?:(id:string)=>Promise<Uint8Array>,batch?:(ids:string[])=>Promise<Map<string,Uint8Array>>,previous?:(entityKey:string)=>Promise<any>,sink?:(row:any)=>Promise<void>,reuseVerifiedRows=false,witnesses?:(keys:string[])=>Promise<Map<string,{id:string;wire:string|null}>>,closureGet?:(id:string)=>Promise<Uint8Array>,localRefs?:(id:string)=>any){
+  async snapshot(treeRoot:string,windowId:string,get?:(id:string)=>Promise<Uint8Array>,batch?:(ids:string[])=>Promise<Map<string,Uint8Array>>,previous?:(entityKey:string)=>Promise<any>,sink?:(row:any)=>Promise<void>,reuseVerifiedRows=false,witnesses?:(keys:string[])=>Promise<Map<string,{id:string;wire:string|null}>>,closureGet?:(id:string)=>Promise<Uint8Array>,localRefs?:(id:string)=>any,
+   resume?:{witnesses?:(keys:string[])=>Promise<Map<string,{id:string;wire:string|null}>>;afterBatch:()=>Promise<void>}){
    const read=get??(id=>this.http.object(id,undefined,windowId)),direct=closureGet??((id:string)=>this.http.object(id,undefined,windowId)),rows=await readTree(this.scope,treeRoot,read,(this.options.readConcurrency??1)>1?batch:undefined),decoded:any[]=[],progress=this.options.progress?.(),emit=async(r:any)=>{if(sink)await sink(r);else decoded.push(r);progress?.advance(1);};
    const concurrency=Math.min(6,Math.max(1,Math.floor(this.options.readConcurrency??1)));
    progress?.plan('items',rows.length);
@@ -351,16 +370,20 @@ export class WatchCloudIndex {
     const chunk=concurrency>1?rows.slice(at,at+16):rows.slice(at,at+1);
     at+=chunk.length;
     const reused=new Map<number,any>(),pending:any[]=[],priorKeys=new Set<string>();
-    const known=await witnesses?.(chunk.map(r=>r.entityKey));
-    if(reuseVerifiedRows&&previous){
+    const chunkKeys=chunk.map(row=>row.entityKey),known=await witnesses?.(chunkKeys),staged=await resume?.witnesses?.(chunkKeys);
+    if(staged?.size||reuseVerifiedRows&&previous){
      for(let i=0;i<chunk.length;i++){
-      const row=chunk[i]!,witness=known?.get(row.entityKey);
+      const row=chunk[i]!,witness=known?.get(row.entityKey),stagedWire=staged?.get(row.entityKey)?.wire;
+      if(stagedWire&&stagedWire===digest(row)){
+       reused.set(i,{row,staged:true});
+       continue;
+      }
       if(witness?.wire){
        if(witness.wire===digest(row))reused.set(i,{row,reusedId:witness.id,prior:true});
        else pending.push(row);
        continue;
       }
-      const prev=await previous(row.entityKey);
+      const prev=reuseVerifiedRows?await previous?.(row.entityKey):undefined;
       if(prev)priorKeys.add(row.entityKey);
       if(prev&&!prev.unopenable&&!prev.segments&&canonical(prev.row)===canonical(row))reused.set(i,sink?{...prev,prior:true,priorSame:true}:prev);
       else pending.push(row);
@@ -414,6 +437,7 @@ export class WatchCloudIndex {
      const mapping=await stateRefs(windowId,row.stateOid);exact(mapping,['version','scope','parentOid','refsOid','authorDeviceId','keyId','totalBytes']);sameScope(mapping.scope,this.scope);if(mapping.parentOid!==row.stateOid)throw Error('invalid_schema');oid(mapping.refsOid,'state-refs');const raw=await readPrefetched(mapping.refsOid);if(raw.length!==mapping.totalBytes||objectOid('state-refs',raw)!==mapping.refsOid)throw Error('hash_mismatch');const refs=parseCanonicalJson(raw);exact(refs,['body','signature']);exact(refs.body,['scope','stateOid','segmentOids']);sameScope(refs.body.scope,this.scope);if(refs.body.stateOid!==row.stateOid||canonical(refs.body.segmentOids)!==canonical(s.noteSegments))throw Error('closure_incomplete');const signer=await this.approved(mapping.authorDeviceId);if(signer.keyId!==mapping.keyId)throw Error('signature_invalid');await verifySigned(this.crypto,signer.publicKey,'wrss.sync.v2/state-refs-sign',refs.body,refs.signature);
      await output({row,meta:m,state:s,placeholder:placeholder(row),placeholderText:placeholderText(row)});
     }
+    if(at<rows.length)await resume?.afterBatch();
    }
    return decoded;
   }

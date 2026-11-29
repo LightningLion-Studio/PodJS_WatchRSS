@@ -560,13 +560,14 @@ export class WatchProjectionStore {
    params:refs.flatMap(({key,id})=>[this.scopeKey,root,key,id,this.cloudCacheMac(['ref',root,key,id])])}];
  }
  /** Bounded encrypted staging. active tree switches only after all rows authenticate. */
- async stageCloudRows(root:string,rows:any[],baseline:SyncState,observation=false,refs:{key:string;id:string}[]=[],witnessed=false){
+ async stageCloudRows(root:string,rows:any[],baseline:SyncState,observation=false,refs:{key:string;id:string}[]=[],witnessed=false,downloadCheckpoint?:{binding:string;through:string}){
   this.gate.require();const db=observation?this.observationSql(baseline):this.db;
   let state=await this.readState();if(observation&&queuedReadOnly(state))throw new ObservationReadOnly();if(canonical(state)!==canonical(baseline))throw Error('choice_stale');
   const cache=observation?new SqlAuthenticatedCache<any>(db,this.cipher,this.scopeKey,this.key,canonical,this.cipher.blocks?{chunks:chunkedValues(db,this.cipher,this.scopeKey+'#cloud-row'),inlineBytes:INLINE_VALUE_BYTES}:undefined):this.cloudCache;
-  const apply=async(statements:Statement[])=>{
+  const apply=async(statements:Statement[],checkpoint?:typeof downloadCheckpoint)=>{
    if(!statements.length)return;
-   const next={...state};await (observation?this.observationUpdate(state,next,statements):this.controlUpdate(state,next,statements));state=next;
+   const next=checkpoint?{...state,cloud:{...state.cloud,incomingIndex:checkpoint}}:{...state};
+   await (observation?this.observationUpdate(state,next,statements):this.controlUpdate(state,next,statements));state=next;
   };
   for(let at=0;at<rows.length;at+=32){
    const page=rows.slice(at,at+32),statements=await cache.prepare(root,page.map(value=>({key:value.row.entityKey,value})));
@@ -577,9 +578,9 @@ export class WatchProjectionStore {
      statements.push({sql:'INSERT OR IGNORE INTO syncv2_cloud_wire VALUES(?,?,?,?)',params:[this.scopeKey,id,wire,this.cloudWireMac(id,wire)]});
     }
    }
-   await apply([...statements,...(at===0?this.cloudRefs(root,refs):[])]);
+   await apply([...statements,...(at===0?this.cloudRefs(root,refs):[])],at+32>=rows.length?downloadCheckpoint:undefined);
   }
-  if(!rows.length)await apply(this.cloudRefs(root,refs));
+  if(!rows.length)await apply(this.cloudRefs(root,refs),downloadCheckpoint);
   return state;
  }
  async cloudRowCount(root:string){this.gate.require();return Math.max(await this.cloudCache.count(root),Number((await this.db.query('SELECT COUNT(*) AS n FROM syncv2_cloud_rows WHERE scope=? AND root=?',[this.scopeKey,root]))[0]?.n??0));}

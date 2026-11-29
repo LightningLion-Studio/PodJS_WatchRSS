@@ -6,6 +6,7 @@ import {WatchBodyChannel,independentBodyResolver} from './body-channel';
 import {bodyChannelRepository,type BodyRepository} from './body-channel-repository';
 import {refreshNoteAssets} from './note-assets';
 import {SyncV2Lifetime} from './lifetime';
+import {CloudIndexDownloadPaused} from './cloud-index';
 import {CLOUD_SYNC_BUDGET_MILLIS} from '../cloud/execution';
 /** 26.4 P6-10 application opener. Runs only when SYNC_V2_PRODUCT.syncV2 is on,
  * the bootstrap announces syncV2 and the v1 account keys are ready. */
@@ -155,10 +156,11 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
    return prepared?.manifest.bodyAvailable?articleBodyBytes(prepared.article):undefined;
   };
   const articleResolver=articleBodyResolver({crypto,keys,scope:fetched.scope,read:readArticlePlain}),resolveBody=bodyRepository?independentBodyResolver(bodyRepository,articleResolver,code=>{bodyError=bodyError??code;}):articleResolver;
-  let uploadReserve=0,roundDeadline=0;
+  let uploadReserve=0,downloadReserve=0,roundDeadline=0;
   const remaining=()=>options.remainingMillis?.()??(roundDeadline-Date.now());
   const shouldPauseUpload=()=>roundDeadline!==0&&remaining()<=uploadReserve;
-  runtimeFactory=watchSyncV2({...authOptions,enabled:true,indexWrite:true,historyRestore:true,choiceApply:true,local:localFactory,identity:async()=>{await assertCurrent();return installed;},contentKey:content.current,contentKeyAt:keys.readContentKey,bodyResolver:resolveBody,progress:options.progress,maxChangedRows:64,maxPrepareMillis:38_000,uploadConcurrency:6,shouldPauseUpload,readConcurrency:6});
+  const shouldPauseDownload=()=>roundDeadline!==0&&remaining()<=downloadReserve;
+  runtimeFactory=watchSyncV2({...authOptions,enabled:true,indexWrite:true,historyRestore:true,choiceApply:true,local:localFactory,identity:async()=>{await assertCurrent();return installed;},contentKey:content.current,contentKeyAt:keys.readContentKey,bodyResolver:resolveBody,progress:options.progress,maxChangedRows:64,maxPrepareMillis:38_000,uploadConcurrency:6,shouldPauseUpload,readConcurrency:6,shouldPauseDownload});
   const runtime=await runtimeFactory.open();
   if(!runtime)throw Error('feature_disabled');
   // Read/cache and recovery ports share the existing bounded P3 implementation.
@@ -288,8 +290,12 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
    roundDeadline=Date.now()+available;
    // Leave time for already-issued requests to settle and checkpoint.
    uploadReserve=options.singleRound?Math.min(UPLOAD_RESERVE_MILLIS,available/3):UPLOAD_RESERVE_MILLIS;
+   downloadReserve=Math.min(30_000,available/3);
    const continuationReserve=options.singleRound?Math.min(NEXT_CHUNK_RESERVE_MILLIS,available*0.6):NEXT_CHUNK_RESERVE_MILLIS;
-   try{return await syncWithinBudget(continuationReserve);}finally{roundDeadline=0;}
+   try{return await syncWithinBudget(continuationReserve);}catch(error){
+    if(error instanceof CloudIndexDownloadPaused)return {chunked:true};
+    throw error;
+   }finally{roundDeadline=0;}
   };
   const syncWithinBudget=async(continuationReserve:number)=>{
    bodyError=null;
