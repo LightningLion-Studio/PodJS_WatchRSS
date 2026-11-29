@@ -2,7 +2,7 @@ import {yieldWorkTurn} from '@podjs/framework/text-layout';
 import {stableGzipHeader} from '@podjs/framework/crypto';
 import {decodeSyncUtf8} from './protocol.ts';
 import {encodeUtf8Async,sha256Bytes,gunzipBytes} from '@podjs/framework/bytes';
-import {fileChunks,uri,sqlite,hostOperation,bytesToBase64,base64ToBytes} from "@podjs/framework/services";
+import {fileChunks,uri,sqlite,hostOperation,bytesToBase64,base64ToBytes,HostServiceError} from "@podjs/framework/services";
 import {encodeBodyJson,MAX_BODY_JSON_BYTES,type SyncBodyCodec} from "./article-body.ts";
 
 async function temporary(chunks:Iterable<Uint8Array>):Promise<string>{
@@ -11,7 +11,14 @@ async function temporary(chunks:Iterable<Uint8Array>):Promise<string>{
   let offset=0;
   for(const chunk of chunks){
    for(let at=0;at<chunk.length;at+=65536){
-    const bytes=chunk.subarray(at,at+65536),result=await fileChunks.appendBytes(path,bytes,offset);
+    const bytes=chunk.subarray(at,at+65536);
+    let result;
+    try{result=await fileChunks.appendBytes(path,bytes,offset);}
+    catch(error){
+     // Byte attachment reservation fails before the host can write any bytes.
+     if(!(error instanceof HostServiceError)||error.code!=='busy'||error.message!=='Byte bridge full')throw error;
+     result=await fileChunks.append(path,bytesToBase64(bytes),offset);
+    }
     offset+=bytes.length;if(result.size!==offset)throw new Error("同步正文临时文件写入失败");
    }
   }
