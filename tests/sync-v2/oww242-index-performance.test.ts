@@ -148,6 +148,8 @@ test('one remote change in 5,400 authenticated rows applies without reopening un
   f.projection.cloudRow=async(...args)=>{cloudOpens++;return cloudRow(...args);};
   const candidate=f.projection.readCandidate.bind(f.projection);
   f.projection.readCandidate=async(...args)=>{if(stage==='write')candidateOpens++;return candidate(...args);};
+  const candidateBatch=f.projection.candidateBatch.bind(f.projection);
+  f.projection.candidateBatch=async keys=>{if(stage==='write')candidateOpens+=keys.length;return candidateBatch(keys);};
   const query=f.db.query.bind(f.db),transaction=f.db.transaction.bind(f.db);
   f.db.query=async(...args)=>{if(stage==='write')writeSql++;return query(...args);};
   f.db.transaction=async(...args)=>{if(stage==='write')writeSql++;return transaction(...args);};
