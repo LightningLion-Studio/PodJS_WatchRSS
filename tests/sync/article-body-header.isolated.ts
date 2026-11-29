@@ -4,6 +4,7 @@ import {createHash} from 'node:crypto';
 import {Database} from 'bun:sqlite';
 import {encodeUtf8} from '@podjs/framework/bytes';
 import {stableGzipHeader} from '@podjs/framework/crypto';
+import {HostServiceError} from '@podjs/framework/services';
 import {encodeBodyJson} from '../../src/sync/article-body';
 import {initializeSchema} from '../../src/core/schema';
 import {SyncSavedStateStore} from '../../src/sync/saved-state';
@@ -17,13 +18,27 @@ const temp=(bytes=new Uint8Array())=>{const path='cloud-crypto/.pod-write-test'+
 const fileChunks={createTemp:async()=>temp(),append:async(path:string,data:string,offset:number)=>{const old=files.get(path)!,part=unb64(data);expect(offset).toBe(old.length);const bytes=new Uint8Array(old.length+part.length);bytes.set(old);bytes.set(part,old.length);files.set(path,bytes);return {size:bytes.length};},read:async(path:string,offset:number,maxBytes:number)=>{const bytes=files.get(path)!;return {size:bytes.length,offset,dataBase64:b64(bytes.subarray(offset,offset+maxBytes))};},remove:async(path:string)=>{files.delete(path);},gzipBytes:async(data:string)=>{if(!smallSupported)throw Error('unknown method');return {dataBase64:b64(gzip(unb64(data)))};},gzip:async(path:string)=>temp(gzip(files.get(path)!))};
 // The foreground adapter now sends owned bytes; the headless legacy host fixture
 // intentionally retains its original Base64 methods below.
+const ServiceError=HostServiceError;
+let appendFailure:{offset:number;error:Error}|undefined;
+const fallbackOffsets:number[]=[];
 const rawFileChunks={...fileChunks,
- appendBytes:async(path:string,bytes:Uint8Array,offset:number)=>fileChunks.append(path,b64(bytes),offset),
+ append:async(path:string,data:string,offset:number)=>{fallbackOffsets.push(offset);return fileChunks.append(path,data,offset);},
+ appendBytes:async(path:string,bytes:Uint8Array,offset:number)=>{
+  if(appendFailure?.offset===offset)throw appendFailure.error;
+  return fileChunks.append(path,b64(bytes),offset);
+ },
+ htmlText:async(path:string)=>{
+  expect(new TextDecoder().decode(files.get(path)!)).toBe('<p>'+'a'.repeat(65536)+'</p>');
+  return temp(encodeUtf8('text'));
+ },
+ openText:async(path:string)=>({id:path}),
+ readTextChunk:async(id:string)=>({text:new TextDecoder().decode(files.get(id)!),eof:true,invalidUtf8:false}),
+ closeText:async()=>({closed:true}),
  readBytes:async(path:string,offset:number,maxBytes:number)=>{const value=await fileChunks.read(path,offset,maxBytes);return {...value,bytes:unb64(value.dataBase64)};},
 };
-mock.module('@podjs/framework/services',()=>({fileChunks:rawFileChunks,sqlite:{},uri:{parse:parseUri},hostOperation:()=>{throw Error('unexpected host call');},bytesToBase64:b64,base64ToBytes:unb64}));
+mock.module('@podjs/framework/services',()=>({HostServiceError:ServiceError,fileChunks:rawFileChunks,sqlite:{},uri:{parse:parseUri},hostOperation:()=>{throw Error('unexpected host call');},bytesToBase64:b64,base64ToBytes:unb64}));
 mock.module('@podjs/framework/text-layout',()=>({yieldWorkTurn:()=>({result:Promise.resolve()})}));
-const {hostArticleBodyCodec}=await import('../../src/sync/article-body-host');
+const {hostArticleBodyCodec,hostSyncText}=await import('../../src/sync/article-body-host');
 
 test('default foreground codec normalizes small, large and legacy-file fallback output without changing JSON',async()=>{
  for(const supported of [true,false])for(const text of ['', '中文/🙂\n\ud800', '大/🙂'.repeat(20000)]){
@@ -61,4 +76,25 @@ test('default headless repository stores the same stable wire encoding and prese
   expect(row.body_hash).toBe(createHash('sha256').update(expected).digest('hex'));expect(row.body_bytes).toBe(expected.length);expect(JSON.parse(row.chunk_hashes)).toEqual([row.body_hash]);
   await repo.mergeCloud([], [a], 'phone');expect((await db.query('SELECT body_hash,chunk_hashes,body_bytes FROM article_sync_content'))[0]).toEqual(row);expect(files.size).toBe(0);
  }finally{sql.close();files.clear();}
+});
+
+test('article text extraction uses bounded inline append after byte bridge admission failure',async()=>{
+ appendFailure={offset:65536,error:new ServiceError('busy','Byte bridge full')};
+ fallbackOffsets.length=0;
+ try{
+  await expect(hostSyncText.htmlText('<p>'+'a'.repeat(65536)+'</p>')).resolves.toBe('text');
+  expect(fallbackOffsets).toEqual([65536]);
+  expect(files.size).toBe(0);
+ }finally{appendFailure=undefined;files.clear();}
+});
+
+test('article text extraction removes a failed temporary file without retrying the write',async()=>{
+ const error=new ServiceError('host_error','write interrupted');
+ appendFailure={offset:0,error};
+ fallbackOffsets.length=0;
+ try{
+  await expect(hostSyncText.htmlText('<p>body</p>')).rejects.toBe(error);
+  expect(fallbackOffsets).toEqual([]);
+  expect(files.size).toBe(0);
+ }finally{appendFailure=undefined;files.clear();}
 });
