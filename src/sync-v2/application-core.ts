@@ -160,10 +160,10 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
   };
   const articleResolver=articleBodyResolver({crypto,keys,scope:fetched.scope,read:readArticlePlain}),resolveBody=bodyRepository?independentBodyResolver(bodyRepository,articleResolver,code=>{bodyError=bodyError??code;}):articleResolver;
   let uploadReserve=0,downloadReserve=0,roundDeadline=0;
-  const remaining=()=>options.remainingMillis?.()??(roundDeadline-Date.now());
-  const shouldPauseUpload=()=>roundDeadline!==0&&remaining()<=uploadReserve;
-  const shouldPauseDownload=()=>roundDeadline!==0&&remaining()<=downloadReserve;
-  runtimeFactory=watchSyncV2({...authOptions,enabled:true,indexWrite:true,historyRestore:true,choiceApply:true,local:localFactory,identity:async()=>{await assertCurrent();return installed;},contentKey:content.current,contentKeyAt:keys.readContentKey,bodyResolver:resolveBody,progress:options.progress,maxChangedRows:64,maxPrepareMillis:38_000,uploadConcurrency:6,shouldPauseUpload,readConcurrency:6,shouldPauseDownload});
+  const remaining=()=>roundDeadline?options.remainingMillis?.()??(roundDeadline-Date.now()):Infinity;
+  const shouldPauseUpload=()=>remaining()<=uploadReserve;
+  const shouldPauseLocalWork=()=>remaining()<20_000;
+  runtimeFactory=watchSyncV2({...authOptions,enabled:true,indexWrite:true,historyRestore:true,choiceApply:true,local:localFactory,identity:async()=>{await assertCurrent();return installed;},contentKey:content.current,contentKeyAt:keys.readContentKey,bodyResolver:resolveBody,progress:options.progress,maxChangedRows:64,maxPrepareMillis:38_000,uploadConcurrency:6,shouldPauseUpload,readConcurrency:6,shouldPauseDownload:()=>remaining()<=downloadReserve});
   const runtime=await runtimeFactory.open();
   if(!runtime)throw Error('feature_disabled');
   // Read/cache and recovery ports share the existing bounded P3 implementation.
@@ -185,7 +185,7 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
    const plain=await readArticlePlain(id);
    return plain?articleBodyRevision(entity,plain):undefined;
   });await business.initialize();
-  const control=runtime.accountControl({business,recovery:space.recovery,trustedNow:()=>clock.now(),preserveStalePublication:true,choiceShouldYield:()=>!options.singleRound&&roundDeadline!==0&&remaining()<20_000,choiceRecoveryBudget:(originals:ReadonlyMap<string,NativeBodySource>)=>options.extendCloudChoiceBudget?.(originals),prepareArchivedBook:options.prepareArchivedBook,prepareArchivedAsset:options.prepareArchivedAsset,prepareArchivedArticle:repository.prepareArchivedArticle?.bind(repository)});
+  const control=runtime.accountControl({business,recovery:space.recovery,trustedNow:()=>clock.now(),preserveStalePublication:true,choiceShouldYield:()=>!options.singleRound&&shouldPauseLocalWork(),choiceRecoveryBudget:(originals:ReadonlyMap<string,NativeBodySource>)=>options.extendCloudChoiceBudget?.(originals),prepareArchivedBook:options.prepareArchivedBook,prepareArchivedAsset:options.prepareArchivedAsset,prepareArchivedArticle:repository.prepareArchivedArticle?.bind(repository)});
   const recoverConflict=async()=>{
    // Confirm the same immutable request first. Only a recorded CAS rejection
    // authorizes refreshing the winning identity/account and retiring its journal.
@@ -242,12 +242,11 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
    }
   };
   const scanLocalChanges=async()=>{
-   const shouldPause=()=>roundDeadline!==0&&remaining()<20_000;
    let shown=0;
    const report=(rows:number)=>{if(rows>shown){options.progress?.()?.advance(rows-shown);shown=rows;}};
-   if(await ensureR0Scan(local,shouldPause,report)==='paused')return false;
+   if(await ensureR0Scan(local,shouldPauseLocalWork,report)==='paused')return false;
    const checkpoint=await local.store.beginTailWindow();
-   return checkpoint.phase!=='tail'||await ensureR0Scan(local,shouldPause,report)!=='paused';
+   return checkpoint.phase!=='tail'||await ensureR0Scan(local,shouldPauseLocalWork,report)!=='paused';
   };
   let roundSchemaVersion=-1;
   const round=async(continuationReserve:number)=>{

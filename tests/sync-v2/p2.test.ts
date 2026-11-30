@@ -141,7 +141,7 @@ test('P2 encrypted index publishes once after response loss, then authenticates 
  }finally{first.db.close();db2.close();}
 });
 
-for(const mode of ['deadline','budget','changed-roster'])test('P2 interrupted account download reopens with '+mode,async()=>{
+for(const mode of ['deadline','budget','window','changed-roster'])test('P2 interrupted account download reopens with '+mode,async()=>{
  const server=new SyntheticIndexBackend(),publisherDb=new SqlFixture(),readerDb=new SqlFixture();
  try{
   const store=publisherDb.store(),readerStore=readerDb.store();
@@ -162,9 +162,11 @@ for(const mode of ['deadline','budget','changed-roster'])test('P2 interrupted ac
   expect(tree).toHaveLength(48);
   const stateRef=(i:number)=>'/state-refs/'+tree[i]!.stateOid;
   const send=server.request.bind(server);
-  let interrupted=false;
+  let interrupted=false,watchNow=100;
   server.request=async request=>{
-   if(mode!=='budget'&&!interrupted&&decodeURIComponent(new URL(request.url).pathname).endsWith(stateRef(32))){
+   const path=decodeURIComponent(new URL(request.url).pathname);
+   if(mode==='window'&&path.endsWith(stateRef(31)))watchNow=75_000;
+   if((mode==='deadline'||mode==='changed-roster')&&!interrupted&&path.endsWith(stateRef(32))){
     interrupted=true;
     throw Error('cloud_sync_deadline_exceeded');
    }
@@ -178,12 +180,13 @@ for(const mode of ['deadline','budget','changed-roster'])test('P2 interrupted ac
     if(count)starts.push(count.done);
    }
   }(()=>100,()=>()=>{},()=>{});
-  const reopen=(shouldPauseDownload?:()=>boolean)=>new WatchCloudIndex(readerStore,http,crypto,keys,async deviceId=>({deviceId,keyId:'b'.repeat(32),publicKey:b64(publicBytes)}),async()=>{},()=>100,undefined,{readConcurrency:6,shouldPauseDownload,progress:()=>progress});
-  const attempt=reopen(mode==='budget'?()=>server.calls[stateRef(31)]===1:undefined).pull(server.window(),false,'same-roster');
-  await expect(attempt).rejects.toThrow(mode==='budget'?CloudIndexDownloadPaused:'cloud_sync_deadline_exceeded');
+  const reopen=(shouldPauseDownload?:()=>boolean)=>new WatchCloudIndex(readerStore,http,crypto,keys,async deviceId=>({deviceId,keyId:'b'.repeat(32),publicKey:b64(publicBytes)}),async()=>{},()=>watchNow,undefined,{readConcurrency:6,shouldPauseDownload,progress:()=>progress});
+  const attempt=reopen(mode==='budget'?()=>server.calls[stateRef(31)]===1:undefined).pull({...server.window(),...(mode==='window'?{expiresAtMillis:100_000}:{})},false,'same-roster');
+  await expect(attempt).rejects.toThrow(mode==='budget'||mode==='window'?CloudIndexDownloadPaused:'cloud_sync_deadline_exceeded');
   expect((await readerStore.readState()).account).toBeNull();
   expect(await readerStore.cloudRowCount(treeRoot)).toBe(32);
   const witnessReads=spyOn(readerStore,'cloudWitnesses');
+  watchNow=100;
   progress.start();
   expect((await reopen().pull(server.window(),false,mode==='changed-roster'?'new-roster':'same-roster')).rows).toBe(48);
   expect((await readerStore.readState()).account?.oid).toBe(plan.commitOid);

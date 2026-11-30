@@ -243,7 +243,7 @@ export class WatchCloudIndex {
      through:resumeThrough,
      witnesses:resumeThrough?keys=>this.store.cloudWitnesses(head.treeRoot,keys.filter(key=>key<=resumeThrough)):undefined,
      afterBatch:async()=>{
-      if(lastVerified===resumeThrough||!this.options.shouldPauseDownload?.())return;
+      if(lastVerified===resumeThrough||this.now()+30_000<window.expiresAtMillis&&!this.options.shouldPauseDownload?.())return;
       await flush();
       throw new CloudIndexDownloadPaused();
      },
