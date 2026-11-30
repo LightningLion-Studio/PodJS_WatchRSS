@@ -88,11 +88,11 @@ test('stock selection uses one validated URI/frame bundle and does not repeat sl
 });
 
 test('entry predecodes verified stock once, and entering adopts that exact hidden pool',async()=>{
- let primed=0,released=0,compact:boolean|undefined;const pool={prime:(_target:unknown,options:{compactProgress?:boolean})=>{compact=options.compactProgress;primed++;return {result:Promise.resolve({}),cancel(){}};},releaseAll:async()=>{released++;}};
+ let primed=0,released=0,compact:boolean|undefined,respectSilentMode:boolean|undefined;const pool={prime:(_target:unknown,options:{compactProgress?:boolean;respectSilentMode?:boolean})=>{compact=options.compactProgress;respectSilentMode=options.respectSilentMode;primed++;return {result:Promise.resolve({}),cancel(){}};},releaseAll:async()=>{released++;}};
  const f=fixture(false,pool),a=item('entry-first'),owner={};await f.controller.douyinNavigate({name:'entry'});const entry=f.stack().at(-1)!;
  readyOverride=async()=>({url:'podjs-media-cache://play/entry.mp4',previewFrame:{entryId:a.awemeId,frame:{available:true,kind:'actual_frame',path:'video-frames/entry.jpg'}}});
  await f.controller.primeDouyinEntry(entry,owner,[a],null,7);expect(primed).toBe(1);expect(entry.page).toBe('douyin');expect((await client.restorePlaybackQueue()).items).toEqual([]);
- await f.controller.primeDouyinEntry(entry,owner,[a],null,7);expect(primed).toBe(1);expect(compact).toBe(true);
+ await f.controller.primeDouyinEntry(entry,owner,[a],null,7);expect(primed).toBe(1);expect(compact).toBe(true);expect(respectSilentMode).toBe(true);
  f.controller.douyinPlay({item:a,playback:a,playlist:[a],hasMore:false,immersive:true,entrySeq:7});await f.controller.douyinNavigate({name:'player',awemeId:a.awemeId});
  expect(primed).toBe(1);expect(f.stack().at(-1)?.initialVideoPool).toBe(pool as any);expect((await client.restorePlaybackQueue()).anchorAwemeId).toBe(a.awemeId);
  f.controller.stopDouyinEntry(owner);expect(released).toBe(0);
@@ -120,11 +120,11 @@ test('entry never allocates a decoder for remote content or a missing verified f
  readyOverride=async()=>({url:'https://fixture.invalid/video',previewFrame:{entryId:a.awemeId,frame:{available:true,kind:'actual_frame',path:'video-frames/no.jpg'}}});await f.controller.primeDouyinEntry(entry,owner,[a],null,10);expect(primed).toBe(0);
 });
 test('initial decoder starts while navigation persistence is pending, and the route receives the same pool',async()=>{
- let primed=0,released=0,compact:boolean|undefined,finish!:()=>void;const pool={prime:(_target:unknown,options:{compactProgress?:boolean})=>{compact=options.compactProgress;primed++;return {result:Promise.resolve({}),cancel(){}};},releaseAll:async()=>{released++;}};
+ let primed=0,released=0,compact:boolean|undefined,respectSilentMode:boolean|undefined,finish!:()=>void;const pool={prime:(_target:unknown,options:{compactProgress?:boolean;respectSilentMode?:boolean})=>{compact=options.compactProgress;respectSilentMode=options.respectSilentMode;primed++;return {result:Promise.resolve({}),cancel(){}};},releaseAll:async()=>{released++;}};
  const f=fixture(false,pool),a=item('prime');const save=client.savePlaybackQueue.bind(client);client.savePlaybackQueue=async(...args:any[])=>{await new Promise<void>(yes=>finish=yes);return save(...args as Parameters<typeof save>);};
  readyOverride=async()=>({url:'podjs-media-cache://play/prime.mp4',previewFrame:{entryId:a.awemeId,frame:{available:true,kind:'actual_frame',path:'video-frames/prime.jpg'}}});
  f.controller.douyinPlay({item:a,playback:a,playlist:[a],hasMore:false,immersive:true});const opened=f.controller.douyinNavigate({name:'player',awemeId:a.awemeId});while(!finish)await Promise.resolve();
- expect(primed).toBe(1);expect(f.stack().at(-1)?.page).toBe('douyin');finish();await opened;expect(f.stack().at(-1)?.initialVideoPool).toBe(pool as any);expect(released).toBe(0);expect(compact).toBe(true);
+ expect(primed).toBe(1);expect(f.stack().at(-1)?.page).toBe('douyin');finish();await opened;expect(f.stack().at(-1)?.initialVideoPool).toBe(pool as any);expect(released).toBe(0);expect(compact).toBe(true);expect(respectSilentMode).toBe(true);
 });
 test('leaving an entry releases a pending decoder reservation without reopening its player',async()=>{
  let previewReleased=0,released=0,finish!:()=>void;const pool={prime:()=>({result:Promise.resolve({}),cancel(){}}),releaseAll:async()=>{released++;}};

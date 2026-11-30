@@ -1,3 +1,4 @@
+import {enforcePlaybackStartVolume} from '../media/start-volume.ts';
 import {formatDouyinDetailFailure} from '../douyin/errors.ts';
 import {useNetworkRecovery} from '../network/context.ts';
 import {douyinDetailRestricted,retryableDouyinSourceFailure,type DouyinReloadMode} from '../douyin/reload-playback.ts';
@@ -128,7 +129,8 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   let benchmarkSeq=0,benchmarkGeneration=1,lastBenchmarkHeartbeat=0;
   let pendingBenchmark:VideoBenchmarkAction|undefined,pendingBenchmarkSource:PlaybackSource|undefined;
   const frameWait=new VideoFirstFrameWait(Date.now,1000);frameWait.reset();
-  const [startLimitConsumed,setStartLimitConsumed]=restoredSignal('saved','player-start-limit-consumed',false,booleanState,immersiveDouyin);
+  // Older checkpoints marked the limit consumed even though they never applied it.
+  const [startLimitConsumed,setStartLimitConsumed]=restoredSignal('saved','player-start-volume-applied',false,booleanState,immersiveDouyin);
   const sessionCapable=shouldUseDouyinVideoSessions(props.source,hasCapability("media.video.sessions"));
   const sessionPool=sessionCapable?(props.initialPool??new DouyinVideoSessionPool()):undefined;
   const usingSessions=()=>!!sessionPool&&!sessionsDisabled();
@@ -236,7 +238,23 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   let surface: NodeMirror | undefined, panningStart = 0, panVelocity = 0, panFrameAt = Date.now();
   // Only the tween keeps an unwrapped angle. Every consumer sees the same turn.
   let rotationFrom = 0, rotationTo = 0, rotationFrameAngle = 0, rotationStarted = 0;
-  let transformRunning = false, transformDirty = false, seekRunning = false, desiredSeek = 0, volumeRunning = false, volumeDirty = false, virtualVolume: number | undefined, observedVolume: number | undefined, crownGuard: CrownVolumeGuardState = { lastEventMs: Number.NEGATIVE_INFINITY };
+  let transformRunning = false, transformDirty = false, seekRunning = false, desiredSeek = 0;
+  type VolumeCommand = { source: PlaybackSource; generation: number; target: number; direction: -1 | 1 };
+  let volumeDirty: VolumeCommand | undefined, volumeRunningGeneration: number | undefined;
+  let virtualVolume: number | undefined, observedVolume: number | undefined;
+  let crownGuard: CrownVolumeGuardState = { lastEventMs: Number.NEGATIVE_INFINITY };
+  const advanceGeneration = () => {
+    volumeDirty = undefined;
+    virtualVolume = observedVolume = undefined;
+    crownGuard = { lastEventMs: Number.NEGATIVE_INFINITY };
+    return ++generation;
+  };
+  const ownsGeneration = (own: number) => !disposed && own === generation && videoSessionOwner === sessionOwner;
+  const observeVolume = (volume: number | undefined) => {
+    if (volume === observedVolume || volumeRunningGeneration === generation || volumeDirty?.generation === generation) return;
+    virtualVolume = observedVolume = volume;
+    crownGuard = { lastEventMs: Number.NEGATIVE_INFINITY };
+  };
   const top = () => props.top ?? 0, screenHeight = () => props.height + top();
   const pagerRotation = () => rotation();
   const pagerLength = () => pagerRotation() % 180 === 0 ? props.height : props.width;
@@ -258,7 +276,6 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     setDisplayRotation(rotation());
     animationDiagnostics.end('rotation',reason);
   };
-  let crownDirection: -1|1 = 1;
   const media={
     prepare:(options:VideoPrepare)=>{options={...options,respectSilentMode:true,compactProgress:true};return usingSessions()?sessionPool!.prepare(sessionSource(props.source),{...options,transform:prepareTransform()}):video.prepare(douyinPlayer()?{...options,transform:prepareTransform()}:options);},
     retire:(handoff=false)=>usingSessions()?sessionPool!.retire(handoff):video.retire(handoff),
@@ -267,19 +284,18 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     stop:()=>usingSessions()?sessionPool!.stop():video.stop(),state:()=>usingSessions()?sessionPool!.state():video.state(),
     setBounds:(value:VideoBounds)=>usingSessions()?sessionPool!.setBounds(value):video.setBounds(value),
     setTransform:(value:{rotationDeg?:number;scaleRotationDeg?:number;scaleMode?:"standard"|"expanded"|"shrunk";panX?:number;panY?:number},updateNeighbours:boolean)=>usingSessions()?sessionPool!.setTransform(value,updateNeighbours):video.setTransform(value),
-    setVolume:(value:number)=>usingSessions()?sessionPool!.setVolume(value,crownDirection):video.setVolume(value,crownDirection),
-    setMuted:(muted:boolean)=>usingSessions()?sessionPool!.setMuted(muted):video.setMuted(muted),
+    setVolume:(value:number,direction:-1|1)=>usingSessions()?sessionPool!.setVolume(value,direction):video.setVolume(value,direction),
     setLoop:(value:boolean)=>usingSessions()?sessionPool!.setLoop(value):video.setLoop(value),
     setSpeed:(value:number)=>usingSessions()?sessionPool!.setSpeed(value):video.setSpeed(value),
   };
   onCleanup(onVideoAudioChanged(value=>{
-    if(disposed||!props.active||videoSessionOwner!==sessionOwner)return;
+    if(disposed||!props.active||!ready()||preparedSource!==props.source||videoSessionOwner!==sessionOwner)return;
     if(usingSessions()?!value.sessionId||!sessionPool!.ownsActiveSession(value.sessionId):!!value.sessionId)return;
-    if(state()?.sourceGeneration!==undefined&&state()!.sourceGeneration!==value.sourceGeneration)return;
     const previous=state();
-    if(previous&&(value.volumeIndex!==previous.volumeIndex||value.volumeMax!==previous.volumeMax||value.muted!==previous.muted))showVolumeOverlay();
+    if(!previous||previous.sourceGeneration!==value.sourceGeneration)return;
+    if(value.volumeIndex!==previous.volumeIndex||value.volumeMax!==previous.volumeMax||value.muted!==previous.muted)showVolumeOverlay();
     setState(previous=>({...previous,...value}));
-    if(value.volume!==observedVolume){if(!volumeRunning){virtualVolume=value.volume;crownGuard={lastEventMs:Number.NEGATIVE_INFINITY};}observedVolume=value.volume;}
+    observeVolume(value.volume);
   }));
   let captured:{source:PlaybackSource;native:number;session?:string;position:number}|undefined;
   function captureFrame(leaving=false) {
@@ -409,9 +425,15 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
       transformRunning = false;
     }
   };
-  // Video volume is owned by STREAM_MUSIC. Old saved start limits/private
-  // zero-gain values must never re-mute a system-unmuted installation.
-  const enforceStartVolume = async (next: ExtendedVideoState, _limit: number | null | undefined) => next;
+  const pendingStartVolumeLimit = (source: PlaybackSource) =>
+    immersiveDouyin && startLimitConsumed() ? null : source.startVolumeLimit ?? null;
+  const enforceStartVolume = async (limit: number, isCurrent: () => boolean) => {
+    // Apply the configured cap to STREAM_MUSIC before play. A zero cap writes
+    // the minimum index without requesting unmute. Later explicit user input
+    // can raise the system volume, including on the next item in this feed.
+    await enforcePlaybackStartVolume(videoServices.mediaVolume, limit, isCurrent);
+    if (isCurrent() && immersiveDouyin) setStartLimitConsumed(true);
+  };
 
   // Native calls run in order, so the surface stays transparent from prepare until its first frame; only the JS poster needs telling.
   const observeState=(next:ExtendedVideoState)=>{
@@ -424,7 +446,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     if(next.state==='playing'&&next.hasRenderedFirstFrame)networkRetriedSource=undefined;
     if(!previous||firstObserved||next.state!==previous.state||next.isBuffering!==previous.isBuffering||next.hasCachedFirstFrame!==previous.hasCachedFirstFrame)network.refreshUsable();
     if(next.hasRenderedFirstFrame||next.hasCachedFirstFrame){setFirstFrame(true);if(firstObserved)captureFrame();}
-    if(!volumeRunning&&next.volume!==observedVolume){virtualVolume=next.volume;observedVolume=next.volume;}
+    observeVolume(next.volume);
     if(props.onReload)reloadPolicy.observe(generation,next.positionMs,next.state==='playing');
     const progress=viewing.observe(next);
     checkpointPosition=progress.positionMs;checkpointDuration=progress.durationMs;
@@ -482,7 +504,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
       ()=>!disposed&&ownGeneration===generation&&videoSessionOwner===sessionOwner&&!liveFrame(state()),
       ()=>{
         const admissionPending=preparingState?.generation===ownGeneration&&preparingState.value.decoderAdmissionDeferred===true;
-        generation++;prepareOp?.cancel();pollTimer?.cancel();autoAdvance.cancel();
+        advanceGeneration();prepareOp?.cancel();pollTimer?.cancel();autoAdvance.cancel();
         void (usingSessions()?sessionPool!.releaseAll():media.stop()).catch(()=>{});
         failed({code:admissionPending||resourceAttempt?'decoder_admission_deferred':'timeout'},false,'prepare');
       },!resourceAttempt&&source.platform==='douyin'&&props.onReload?{maxMs:120_000,read:()=>Math.max(state()?.metrics?.bytesLoaded??0,preparingState?.generation===ownGeneration?preparingState.value.metrics?.bytesLoaded??0:0)}:undefined);
@@ -513,10 +535,48 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
       :sameSource&&videoSessionOwner!==sessionOwner&&previous?{...props.source,resumePositionMs:previous.positionMs}
       :props.source;
     reloadResume=undefined;
-    if(!sameSource){neighborRevision++;forwardTarget=undefined;backwardTarget=undefined;backwardWarm=undefined;forwardResolved=false;forwardWarm=undefined;}preparedSource=props.source;videoSessionOwner=sessionOwner;autoplayAllowed=props.active&&(resourceAttempt?.autoplay??(resumeAutoplay!==false))&&(source.backgroundPlayback===true||lifecycle()==="active");resumeAutoplay=undefined;if(!resourceAttempt)props.onError?.("");if(ready()&&previous)emitCheckpoint("pause_or_exit",previous.positionMs,previous.durationMs);const ownGeneration=++generation;const startupSeq=tracePreparedSource(source,pendingBenchmark);resourcePrepareGeneration=resourceAttempt?ownGeneration:undefined;preparingState=undefined;prepareStarted=Date.now();recoveryDeadline.cancel();playbackTrace?.event('exit');playbackTrace=takeVideoResolution(source.url??source.videoUrl??'',source.platform??'rss');playbackTrace.event('prepare');failedMove=undefined;prepareOp?.cancel();pollTimer?.cancel();if(!immersiveDouyin)setMode("standard");if(!douyinPlayer())setRotation(0);finishRotation('source-change');setDisplayRotation(rotation());setPan(0);panVelocity=0;crownGuard={lastEventMs:Number.NEGATIVE_INFINITY};virtualVolume=undefined;observedVolume=undefined;if(!resourceAttempt)setError("");setReady(false);setFirstFrame(false);if(!handoff())frameWait.reset();setSpinnerDue(frameWait.visible());setState(null);lastPlaybackState="";checkpointPosition=source.resumePositionMs??0;checkpointDuration=0;if(source.platform==='douyin'&&source.videoMime==='video/hevc')douyinCodecRuntimePolicy.recordAutoHevcAttempt();const prepareAutoplay=usingSessions()&&autoplayAllowed&&!pauseForOverlay()&&!networkPrompt()&&(source.resumePositionMs??0)===0;if(!resourceAttempt&&douyinSourceNeedsInternet(source.url??source.videoUrl))network.requestStarted();const op=media.prepare({...source,startupSeq,clientGeneration:ownGeneration,...(source.platform==='douyin'?{maxVideoShortEdge:DOUYIN_MAX_SHORT_EDGE}:{}),...(!usingSessions()&&douyinPlayback()?{cacheOnlyAdmissionRetry:true}:{}),...(resourceAttempt?{cacheOnlyPrepare:true,bypassCache:false}:freshPrepare&&!fromDetail?{bypassCache:true}:{}),...(pendingBenchmark?{benchmark:pendingBenchmark}:{}),loop:loopMode()==="single",bounds:{...restingBounds(),visible:props.active},autoplay:prepareAutoplay} as VideoPrepare);freshPrepare=false;prepareOp=op;void Promise.resolve().then(()=>{if(!disposed&&ownGeneration===generation&&!resourceAttempt&&!fromDetail)warmEarly();});
+    if(!sameSource){neighborRevision++;forwardTarget=undefined;backwardTarget=undefined;backwardWarm=undefined;forwardResolved=false;forwardWarm=undefined;}preparedSource=props.source;videoSessionOwner=sessionOwner;autoplayAllowed=props.active&&(resourceAttempt?.autoplay??(resumeAutoplay!==false))&&(source.backgroundPlayback===true||lifecycle()==="active");resumeAutoplay=undefined;if(!resourceAttempt)props.onError?.("");if(ready()&&previous)emitCheckpoint("pause_or_exit",previous.positionMs,previous.durationMs);const ownGeneration=advanceGeneration();const startupSeq=tracePreparedSource(source,pendingBenchmark);resourcePrepareGeneration=resourceAttempt?ownGeneration:undefined;preparingState=undefined;prepareStarted=Date.now();recoveryDeadline.cancel();playbackTrace?.event('exit');playbackTrace=takeVideoResolution(source.url??source.videoUrl??'',source.platform??'rss');playbackTrace.event('prepare');failedMove=undefined;prepareOp?.cancel();pollTimer?.cancel();if(!immersiveDouyin)setMode("standard");if(!douyinPlayer())setRotation(0);finishRotation('source-change');setDisplayRotation(rotation());setPan(0);panVelocity=0;if(!resourceAttempt)setError("");setReady(false);setFirstFrame(false);if(!handoff())frameWait.reset();setSpinnerDue(frameWait.visible());setState(null);lastPlaybackState="";checkpointPosition=source.resumePositionMs??0;checkpointDuration=0;if(source.platform==='douyin'&&source.videoMime==='video/hevc')douyinCodecRuntimePolicy.recordAutoHevcAttempt();const startLimit=pendingStartVolumeLimit(source);const prepareAutoplay=startLimit===null&&usingSessions()&&autoplayAllowed&&!pauseForOverlay()&&!networkPrompt()&&(source.resumePositionMs??0)===0;if(!resourceAttempt&&douyinSourceNeedsInternet(source.url??source.videoUrl))network.requestStarted();const op=media.prepare({...source,startupSeq,clientGeneration:ownGeneration,...(source.platform==='douyin'?{maxVideoShortEdge:DOUYIN_MAX_SHORT_EDGE}:{}),...(!usingSessions()&&douyinPlayback()?{cacheOnlyAdmissionRetry:true}:{}),...(resourceAttempt?{cacheOnlyPrepare:true,bypassCache:false}:freshPrepare&&!fromDetail?{bypassCache:true}:{}),...(pendingBenchmark?{benchmark:pendingBenchmark}:{}),loop:loopMode()==="single",bounds:{...restingBounds(),visible:props.active},autoplay:prepareAutoplay} as VideoPrepare);freshPrepare=false;prepareOp=op;void Promise.resolve().then(()=>{if(!disposed&&ownGeneration===generation&&!resourceAttempt&&!fromDetail)warmEarly();});
     if(resourceAttempt||props.onReload||Number.isFinite(source.recoveryDeadlineMs)&&!recoveredSources.has(props.source))
       armLiveFrameDeadline(source,ownGeneration,resourceAttempt);
-    if(handoff())setHandoff(false);void op.result.then(async next=>{if(disposed||ownGeneration!==generation||videoSessionOwner!==sessionOwner)return;let prepared:ExtendedVideoState=next;if((source.resumePositionMs??0)>0&&(!resourceAttempt||prepared.positionMs!==source.resumePositionMs)){prepared=await media.seek(source.resumePositionMs!) as ExtendedVideoState;if(disposed||ownGeneration!==generation||videoSessionOwner!==sessionOwner)return;}if(!immersiveDouyin||!startLimitConsumed()){prepared=await enforceStartVolume(prepared,source.startVolumeLimit);if(disposed||ownGeneration!==generation||videoSessionOwner!==sessionOwner)return;if(immersiveDouyin)setStartLimitConsumed(true);}if(disposed||ownGeneration!==generation||videoSessionOwner!==sessionOwner)return;if(autoplayAllowed&&!pauseForOverlay()&&!networkPrompt()&&!prepareAutoplay)prepared=await media.play() as ExtendedVideoState;if(disposed||ownGeneration!==generation||videoSessionOwner!==sessionOwner)return;appLogger.i('VideoPlayer',`ready durationMs=${prepared.durationMs}`);resumeAfterLifecycle=false;setReady(true);if(prepared.hasRenderedFirstFrame||prepared.hasCachedFirstFrame){setFirstFrame(true);}setState(prepared);if(prepared.state==='playing'&&prepared.hasRenderedFirstFrame)networkRetriedSource=undefined;if(!resourceAttempt&&(!fromDetail||prepared.hasRenderedFirstFrame))void warmForward().catch(()=>{});captureFrame();virtualVolume=prepared.volume;observedVolume=prepared.volume;checkpointPosition=prepared.positionMs;checkpointDuration=prepared.durationMs;emitCheckpoint("ready",prepared.positionMs,prepared.durationMs);await requestTransform();if(disposed||ownGeneration!==generation||videoSessionOwner!==sessionOwner)return;void poll(ownGeneration);}).catch(value=>{if(!disposed&&props.active&&ownGeneration===generation&&videoSessionOwner===sessionOwner){if(!resourceAttempt&&usingSessions()&&!douyinNetworkFailure(value))void degradeSessions(value,'prepare');else{failed(value,false,'prepare');recoverPlaybackFailure(value);}}});
+    if (handoff()) setHandoff(false);
+    const isCurrent = () => ownsGeneration(ownGeneration) && preparedSource === props.source;
+    void op.result.then(async next => {
+      if (!isCurrent()) return;
+      let prepared: ExtendedVideoState = next;
+      const resumePosition = source.resumePositionMs ?? 0;
+      if (resumePosition > 0 && (!resourceAttempt || prepared.positionMs !== resumePosition)) {
+        prepared = await media.seek(resumePosition);
+        if (!isCurrent()) return;
+      }
+      if (startLimit !== null) {
+        await enforceStartVolume(startLimit, isCurrent);
+        if (!isCurrent()) return;
+      }
+      if (autoplayAllowed && !pauseForOverlay() && !networkPrompt() && !prepareAutoplay) {
+        prepared = await media.play();
+      } else if (startLimit !== null) {
+        prepared = await media.state();
+      }
+      if (!isCurrent()) return;
+      appLogger.i('VideoPlayer', `ready durationMs=${prepared.durationMs}`);
+      resumeAfterLifecycle = false;
+      observeVolume(prepared.volume);
+      setReady(true);
+      if (prepared.hasRenderedFirstFrame || prepared.hasCachedFirstFrame) setFirstFrame(true);
+      setState(prepared);
+      if (prepared.state === 'playing' && prepared.hasRenderedFirstFrame) networkRetriedSource = undefined;
+      if (!resourceAttempt && (!fromDetail || prepared.hasRenderedFirstFrame)) void warmForward().catch(() => {});
+      captureFrame();
+      checkpointPosition = prepared.positionMs;
+      checkpointDuration = prepared.durationMs;
+      emitCheckpoint('ready', prepared.positionMs, prepared.durationMs);
+      await requestTransform();
+      if (isCurrent()) void poll(ownGeneration);
+    }).catch(value => {
+      if (!isCurrent() || !props.active) return;
+      if (!resourceAttempt && usingSessions() && !douyinNetworkFailure(value)) void degradeSessions(value, 'prepare');
+      else { failed(value, false, 'prepare'); recoverPlaybackFailure(value); }
+    });
   };
   const reload=async(manual:boolean,cause?:unknown,userInitiated=manual,fallback?:'feed'|'detail',resume=false):Promise<void>=>{
     if(disposed||!props.active||lifecycle()!=='active')return;
@@ -546,7 +606,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     let {mode,requireFreshAddress,nativeExpired,reuseSavedSource}=douyin?planDouyinReload(from,cause??from.preparationError,{...planOptions,expired:videoSourceExpired(from)})
       :{mode:'feed' as DouyinReloadMode,requireFreshAddress:false,nativeExpired:false,reuseSavedSource:false};
     if(mode==='detail'&&userInitiated)detailReload={source:from,manual:true};
-    generation++;const own=generation;prepareOp?.cancel();pollTimer?.cancel();recoveryDeadline.cancel();autoAdvance.cancel();
+    const own=advanceGeneration();prepareOp?.cancel();pollTimer?.cancel();recoveryDeadline.cancel();autoAdvance.cancel();
     neighborRevision++;dragRevision++;forwardTarget=undefined;backwardTarget=undefined;forwardWarm=undefined;backwardWarm=undefined;clearDrag();
     setReconnecting(true);setError('');setNetworkFailure(false);setReady(false);setFirstFrame(false);
     let resolutionTimeout:HostOperation<void>|undefined,nextMode:'feed'|'detail'|undefined;
@@ -635,7 +695,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
       if(resourceRetry?.source===props.source){armResourceRetry();return;}
       if(props.onReload){
         if (overlayHeldGeneration === generation) overlayHeldGeneration = generation + 1;
-        generation++;pollTimer?.cancel();
+        advanceGeneration();pollTimer?.cancel();
         const desiredResume=resumeAfterLifecycle||['playing','buffering'].includes(state()?.state??'');
         if(!ready()){
           resumeAutoplay=desiredResume;
@@ -671,7 +731,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     if (pauseOnDetail() && controlsCoverRoute() && usingSessions()) resumeAutoplay = resumeAfterLifecycle;
     if (!usingSessions() && overlayHeldGeneration === generation) overlayHeldGeneration = generation + 1;
     // A lifecycle release invalidates control replies just like route exit.
-    generation++;prepareOp?.cancel();pollTimer?.cancel();recoveryDeadline.cancel();
+    advanceGeneration();prepareOp?.cancel();pollTimer?.cancel();recoveryDeadline.cancel();
     if(usingSessions()){
       const value=state();if(value){checkpointPosition=value.positionMs;checkpointDuration=value.durationMs;emitCheckpoint("pause_or_exit",value.positionMs,value.durationMs);}
       preparedSource=undefined;neighborRevision++;dragRevision++;forwardTarget=undefined;clearDrag();setReady(false);void sessionPool!.releaseAll().catch(()=>{});
@@ -679,7 +739,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   });
   createEffect(() => { const source=props.source;
     if(props.active&&source.previewOnly&&source!==preparedSource&&!reconnecting()){
-      preparedSource=source;generation++;prepareOp?.cancel();pollTimer?.cancel();setReady(false);setFirstFrame(false);setState(null);
+      preparedSource=source;advanceGeneration();prepareOp?.cancel();pollTimer?.cancel();setReady(false);setFirstFrame(false);setState(null);
       checkpointPosition=source.resumePositionMs??0;checkpointDuration=0;
       if(props.onReload&&source.platform==='douyin'&&source.immersive&&source.preparationError&&retryableDouyinSourceFailure(source.preparationError)){
         if(lifecycle()==='active')untrack(()=>void reload(false,source.preparationError));
@@ -746,7 +806,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   const fallbackSessions=async()=>{
     if(disposed||!props.active||videoSessionOwner!==sessionOwner||!usingSessions()||degradingSessions)return;
     degradingSessions=true;appLogger.w("VideoPlayer","videoSessions failed; falling back to legacy video");
-    generation++;prepareOp?.cancel();pollTimer?.cancel();neighborRevision++;
+    advanceGeneration();prepareOp?.cancel();pollTimer?.cancel();neighborRevision++;
     try{await sessionPool!.releaseAll();}catch(releaseError){appLogger.w("VideoPlayer","videoSessions cleanup failed");}
     if(disposed){degradingSessions=false;return;}
     batch(()=>{sessionCapacity="unavailable";setSessionsDisabled(true);preparedSource=undefined;forwardTarget=undefined;setReady(false);setState(null);degradingSessions=false;});
@@ -949,7 +1009,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
       const selectedKey=props.onAdjacentKey?.(direction==='up'?'next':'previous',selectedDelta);
       const authorized=selectedDelta===1?(sessionPool?.preparingSourceFor(selectedKey)??(direction==='up'?forwardTarget:backwardTarget)):undefined;
       const decoded=selectedDelta===1&&usingSessions()?sessionPool!.sourceFor(selectedKey)??(dragTarget&&sessionPool!.hasStandby(dragTarget.key)?dragTarget:undefined):undefined;
-      const ownGeneration=++generation;neighborRevision++;dragRevision++;
+      const ownGeneration=advanceGeneration();neighborRevision++;dragRevision++;
       if(pendingBenchmark)benchmark.mark('startup_stage',pendingBenchmark.seq,{startup_stage:'candidate_start',generation:ownGeneration});
       prepareOp?.cancel();pollTimer?.cancel();recoveryDeadline.cancel();
       forwardTarget=undefined;backwardTarget=undefined;forwardWarm=undefined;backwardWarm=undefined;forwardResolved=false;
@@ -962,8 +1022,10 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
           const action=pendingBenchmark;pendingBenchmark=undefined;
           const startupSeq=tracePreparedSource(decoded.source,action);
           autoplayAllowed=props.active&&lifecycle()==='active';
-          const op=sessionPool!.prepare(decoded,{...decoded.source,startupSeq,clientGeneration:ownGeneration,respectSilentMode:true,compactProgress:true,loop:loopMode()==='single',bounds:{...restingBounds(),visible:props.active},transform:prepareTransform(),autoplay:autoplayAllowed,...(action?{benchmark:action}:{})} as VideoPrepare);
-          prepareOp=op;setState(null);setHandoff(false);setFirstFrame(true);setReady(true);setError('');setSpinnerDue(false);clearDrag();
+          const startLimit = pendingStartVolumeLimit(decoded.source);
+          const isCurrent = () => ownsGeneration(ownGeneration) && props.source === decoded.source;
+          const op=sessionPool!.prepare(decoded,{...decoded.source,startupSeq,clientGeneration:ownGeneration,respectSilentMode:true,compactProgress:true,loop:loopMode()==='single',bounds:{...restingBounds(),visible:props.active},transform:prepareTransform(),autoplay:startLimit===null&&autoplayAllowed,...(action?{benchmark:action}:{})} as VideoPrepare);
+          prepareOp=op;setState(null);setHandoff(false);setFirstFrame(true);setReady(startLimit===null);setError('');setSpinnerDue(false);clearDrag();
           armLiveFrameDeadline(decoded.source,ownGeneration);
           // The cover stays absent. Native independently requires the decoded,
           // latched target and a real commit; this acknowledgement is not proof.
@@ -976,19 +1038,26 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
           void neighbourPaint.result.then(()=>{
             if(!disposed&&ownGeneration===generation&&videoSessionOwner===sessionOwner)void warmForward().catch(()=>{});
           }).catch(()=>{});
-          void op.result.then(next=>{
-            if(disposed||ownGeneration!==generation||videoSessionOwner!==sessionOwner)return;
+          void op.result.then(async next=>{
+            if (!isCurrent()) return;
+            if (startLimit !== null) {
+              await enforceStartVolume(startLimit, isCurrent);
+              if (!isCurrent()) return;
+              next = await (autoplayAllowed && !pauseForOverlay() && !networkPrompt() ? media.play() : media.state());
+              if (!isCurrent()) return;
+            }
             resetViewing(decoded.source);lastPlaybackState="";
             playbackTrace?.event('exit');playbackTrace=takeVideoResolution(decoded.source.url??decoded.source.videoUrl??'',decoded.source.platform??'rss');playbackTrace.event('prepare');
             // A native frame event can beat the cached promotion reply.
             const observed=state();
             const frame=observed?.sourceGeneration===next.sourceGeneration&&observed?.hasRenderedFirstFrame?observed:next;
+            observeVolume(frame.volume);
             setState(frame);setFirstFrame(frame.hasRenderedFirstFrame===true||frame.hasCachedFirstFrame===true);setReady(true);
             let painted:HostOperation<unknown>;
             try{painted=afterPaint();}catch{painted=delay(100);}
             void painted.result.then(()=>{
               if(disposed||ownGeneration!==generation||videoSessionOwner!==sessionOwner)return;
-              virtualVolume=next.volume;observedVolume=next.volume;checkpointPosition=next.positionMs;checkpointDuration=next.durationMs;
+              checkpointPosition=next.positionMs;checkpointDuration=next.durationMs;
               void warmForward().catch(()=>{});emitCheckpoint('ready',next.positionMs,next.durationMs);captureFrame();void requestTransform();void poll(ownGeneration);
             }).catch(()=>{});
           }).catch(value=>{if(!disposed&&ownGeneration===generation&&!cancelledSessionError(value))void degradeSessions(value,'promote');});
@@ -1034,16 +1103,27 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
       if(!wantsSettle){if(pendingBenchmark)await media.setBounds({...bounds(),benchmark:pendingBenchmark});pendingBenchmark=undefined;clearDrag();neighborRevision++;if(usingSessions())void warmForward().catch(()=>{});return;}
       const target=dragTarget;
       if(usingSessions()&&target&&sessionPool!.hasStandby(target.key)){
-        const ownGeneration=++generation;pollTimer?.cancel();
+        const ownGeneration=advanceGeneration();pollTimer?.cancel();
         sessionPool!.selectStandby(target.key);
-        const promoted=await sessionPool!.promote(direction,restingBounds(),props.active&&lifecycle()==="active",pendingBenchmark,followingKeys,prepareTransform());
-        if(disposed||revision!==dragRevision||videoSessionOwner!==sessionOwner)return;
+        const startLimit = pendingStartVolumeLimit(target.source);
+        const canAutoplay = props.active && lifecycle() === "active";
+        const isCurrent = () => ownsGeneration(ownGeneration) && revision === dragRevision;
+        setReady(false);
+        const promoted=await sessionPool!.promote(direction,restingBounds(),startLimit===null&&canAutoplay,pendingBenchmark,followingKeys,prepareTransform());
+        if (!isCurrent()) return;
+        if (startLimit !== null) {
+          await enforceStartVolume(startLimit, isCurrent);
+          if (!isCurrent()) return;
+          promoted.state = await (canAutoplay && !pauseForOverlay() && !networkPrompt() ? media.play() : media.state());
+          if (!isCurrent()) return;
+        }
+        observeVolume(promoted.state.volume);
         // Install ownership BEFORE publishing the reactive source. Publication
         // must not schedule another prepare/release of the surface on screen.
         let publication:Promise<boolean>|undefined;
         batch(()=>{preparedSource=promoted.source.source;publication=props.onPromoteAdjacent?.(promoted.source);setState(promoted.state);setReady(true);setFirstFrame(promoted.state.hasRenderedFirstFrame===true||promoted.state.hasCachedFirstFrame===true);setError("");setSpinnerDue(false);clearDrag();});
         forwardTarget=undefined;backwardTarget=undefined;forwardWarm=undefined;backwardWarm=undefined;forwardResolved=false;
-        playbackTrace?.event('exit');playbackTrace=takeVideoResolution(promoted.source.source.url??promoted.source.source.videoUrl??'',promoted.source.source.platform??'rss');playbackTrace.event('prepare');resetViewing(promoted.source.source);lastPlaybackState="";preparedSource=promoted.source.source;setState(promoted.state);setReady(true);setError("");checkpointPosition=promoted.state.positionMs;checkpointDuration=promoted.state.durationMs;virtualVolume=promoted.state.volume;observedVolume=promoted.state.volume;
+        playbackTrace?.event('exit');playbackTrace=takeVideoResolution(promoted.source.source.url??promoted.source.source.videoUrl??'',promoted.source.source.platform??'rss');playbackTrace.event('prepare');resetViewing(promoted.source.source);lastPlaybackState="";preparedSource=promoted.source.source;setState(promoted.state);setReady(true);setError("");checkpointPosition=promoted.state.positionMs;checkpointDuration=promoted.state.durationMs;
         emitCheckpoint("ready",promoted.state.positionMs,promoted.state.durationMs);clearDrag();neighborRevision++;if(delta===2)sessionPool!.retainNeighbours([]);void requestTransform();void warmForward().catch(()=>{});void poll(ownGeneration);
         if(!await publication)throw new Error("video session queue promotion was cancelled");
         if(disposed||revision!==dragRevision||videoSessionOwner!==sessionOwner)return;
@@ -1051,7 +1131,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
         // Dispatch pause+mute+hide in one foreground command before any source
         // resolution or persistence await. Its reply never gates the new page.
         const from=preparedSource;setHandoff(true);frameWait.reset();setSpinnerDue(false);
-        generation++;autoplayAllowed=false;prepareOp?.cancel();pollTimer?.cancel();
+        advanceGeneration();autoplayAllowed=false;prepareOp?.cancel();pollTimer?.cancel();
         void media.retire(true).catch(value=>{if(!disposed&&revision===dragRevision)failed(value);});
         await (target&&props.onPromoteAdjacent?props.onPromoteAdjacent(target).then(ok=>{if(!ok)throw new Error("video queue promotion was cancelled");}):Promise.resolve(move!()));if(disposed||revision!==dragRevision||videoSessionOwner!==sessionOwner)return;clearDrag();if(preparedSource===from)setHandoff(false);
       }
@@ -1107,7 +1187,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     deferredPan = undefined;
     autoplayAllowed = false;
     autoAdvance.cancel();
-    generation++;
+    advanceGeneration();
     neighborRevision++;
     dragRevision++;
     prepareOp?.cancel();
@@ -1268,30 +1348,50 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     setVolumeVisible(true);volumeTimer?.cancel();volumeTimer=delay(900);
     void volumeTimer.result.then(()=>setVolumeVisible(false)).catch(()=>{});
   };
-  const submitVolume = async () => {
-    if (volumeRunning) { volumeDirty = true; return; }
-    volumeRunning = true;
-    let requestSource: PlaybackSource | undefined, requestGeneration = -1;
-    try {
-      do {
-        volumeDirty = false;
-        const source = props.source, ownGeneration = generation, target = virtualVolume ?? .5;
-        requestSource = source; requestGeneration = ownGeneration;
-        const next = await media.setVolume(target);
-        if (disposed || videoSessionOwner !== sessionOwner) return;
-        if (source !== props.source || ownGeneration !== generation) { if (volumeDirty) continue; return; }
+  const volumeInputReady = () => props.active && !disposed && videoSessionOwner === sessionOwner && ready() && preparedSource === props.source;
+  const submitVolume = async (command: VolumeCommand) => {
+    virtualVolume = command.target;
+    volumeDirty = command;
+    if (volumeRunningGeneration !== undefined) return;
+
+    // Only dispatch the explicit command still queued after the previous reply.
+    while (volumeDirty) {
+      const pending = volumeDirty;
+      volumeDirty = undefined;
+      const isCurrent = () => props.active && ownsGeneration(pending.generation) && pending.source === props.source;
+      if (!isCurrent()) continue;
+      volumeRunningGeneration = pending.generation;
+      try {
+        const next = await media.setVolume(pending.target, pending.direction);
+        if (!isCurrent()) continue;
         observedVolume = next.volume;
-        if (target === virtualVolume) setState(previous => previous ? { ...previous, volume: next.volume, volumeMax: next.volumeMax,
+        if (!volumeDirty) setState(previous => previous ? { ...previous, volume: next.volume, volumeMax: next.volumeMax,
           volumeIndex: next.volumeIndex, muted: next.muted, appliedVolume: next.appliedVolume, ringerMode: next.ringerMode, silenced: next.silenced } : previous);
-        else volumeDirty = true;
-      } while (volumeDirty && !disposed);
-    } catch (value) { if (!disposed && props.active && requestSource === props.source && requestGeneration === generation) failed(value); }
-    finally { volumeRunning = false; }
+      } catch (value) {
+        if (isCurrent()) failed(value);
+      } finally {
+        volumeRunningGeneration = undefined;
+      }
+    }
   };
-  const crownVolume = (direction: -1 | 1) => { const maxSteps = Math.max(1, state()?.volumeMax ?? 15), current = virtualVolume ?? state()?.volume ?? .5; crownDirection=direction; const guarded = guardedCrownVolume(current, direction / maxSteps, maxSteps, props.source.volumeGuard === true, crownGuard, Date.now()); crownGuard = guarded.state; virtualVolume = guarded.volume; void submitVolume(); };
+  const crownVolume = (direction: -1 | 1) => {
+    const current = virtualVolume;
+    if (current === undefined || !volumeInputReady()) return;
+    const maxSteps = Math.max(1, state()?.volumeMax ?? 15);
+    const guarded = guardedCrownVolume(current, direction / maxSteps, maxSteps, props.source.volumeGuard === true, crownGuard, Date.now());
+    crownGuard = guarded.state;
+    void submitVolume({ source: props.source, generation, target: guarded.volume, direction });
+  };
   const adjustVolume = (delta: number) => { const direction = normalizedRelativeAxisStep(delta); if (!props.active || !props.source.digitalCrownVolume || direction === 0) return false; crownVolume(direction); showVolumeOverlay(); return true; };
-  // Detail panel steppers: whole system volume steps, deliberate taps, so no crown guard.
-  const stepVolume = (steps: number) => { if (!props.active || !steps) return; const maxSteps = Math.max(1, state()?.volumeMax ?? 15), current = virtualVolume ?? state()?.volume ?? .5; crownDirection = steps > 0 ? 1 : -1; crownGuard = { lastEventMs: Number.NEGATIVE_INFINITY }; virtualVolume = Math.max(0, Math.min(maxSteps, Math.round(current * maxSteps) + steps)) / maxSteps; void submitVolume(); };
+  // Detail panel steppers use whole system volume steps.
+  const stepVolume = (steps: number) => {
+    const current = virtualVolume;
+    if (current === undefined || !steps || !volumeInputReady()) return;
+    const maxSteps = Math.max(1, state()?.volumeMax ?? 15);
+    crownGuard = { lastEventMs: Number.NEGATIVE_INFINITY };
+    const target = Math.max(0, Math.min(maxSteps, Math.round(current * maxSteps) + steps)) / maxSteps;
+    void submitVolume({ source: props.source, generation, target, direction: steps > 0 ? 1 : -1 });
+  };
   // Playback speed (hosts that report state.speed). The chosen speed follows page changes
   // and re-prepares: a state that disagrees is corrected once per source generation.
   const [speedTarget, setSpeedTarget] = createSignal(1);
@@ -1412,7 +1512,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     deferredDrags.length = 0;
     deferredPan = undefined;
     const pausedForOverlay = overlayHeldGeneration === generation;
-    generation++;
+    advanceGeneration();
     neighborRevision++;
     dragRevision++;
     const current = state();

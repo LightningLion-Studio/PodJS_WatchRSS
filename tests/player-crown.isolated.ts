@@ -27,7 +27,7 @@ const flush=async()=>{for(let i=0;i<300;i++)await Promise.resolve();};
 let dispose:undefined|(()=>void);afterEach(()=>{dispose?.();dispose=undefined;});
 test('slow player detents survive quantized native replies and intervening native state events',async()=>{
  let handle:any;
- createRoot(stop=>{dispose=stop;VideoPlayerScreen({source:{url:'https://fixture.invalid/video',title:'fixture',startVolumeLimit:0,digitalCrownVolume:true},width:233,height:233,offset:0,round:true,active:true,ref:value=>handle=value});});
+ createRoot(stop=>{dispose=stop;VideoPlayerScreen({source:{url:'https://fixture.invalid/video',title:'fixture',startVolumeLimit:null,digitalCrownVolume:true},width:233,height:233,offset:0,round:true,active:true,ref:value=>handle=value});});
  await flush();expect(prepared).toBe(1);expect(actual).toBe(.5);expect(writes).toEqual([]);
  for(let i=0;i<3;i++){expect(handle.onCrown(1)).toBe(true);await flush();jankStateChanged(value());await flush();}
  expect(writes).toHaveLength(3);expect(writes[0]).toBeCloseTo(.5+1/48);expect(writes[2]).toBeCloseTo(.5+1/16);expect(actual).toBe(.5625);

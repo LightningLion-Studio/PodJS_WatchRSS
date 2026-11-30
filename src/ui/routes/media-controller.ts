@@ -423,7 +423,7 @@ export function createMediaRouteController(
       own.version=douyinClient.playbackAuthorizationVersion();
       const source:PlaybackSource={startupSeq:seq,immersive:true,awemeId:item.awemeId,posterUrl:item.coverUrl,previewFrame:bundle.previewFrame,url:bundle.url,...playbackProfile(bundle.item??item,bundle.url),...douyinDetail(item),headers:{},...playbackPreferences(),platform:'douyin',webUrl:`https://www.douyin.com/video/${item.awemeId}`,backgroundPlayback:douyinBackground()};
       own.source=source;own.pool=dependencies.createInitialVideoPool?.()??new DouyinVideoSessionPool();
-      void own.pool.prime({key:item.awemeId,source},{...source,bounds,autoplay:false,compactProgress:true}).result.catch(()=>{});
+      void own.pool.prime({key:item.awemeId,source},{...source,bounds,autoplay:false,respectSilentMode:true,compactProgress:true}).result.catch(()=>{});
     })().catch(()=>{});
     await own.pending;
   };
@@ -552,7 +552,7 @@ export function createMediaRouteController(
         const bounds=dependencies.initialVideoBounds?.();
         if(!initialPool&&bounds&&source.immersive&&source.resumePositionMs===undefined&&source.previewFrame&&source.url?.startsWith('podjs-media-cache:')&&lifecycle()==='active'){
           initialPool=dependencies.createInitialVideoPool?.()??new DouyinVideoSessionPool();pendingInitialPool={origin,pool:initialPool};
-          void initialPool.prime({key:source.awemeId??source.url,source},{...source,bounds,autoplay:false,compactProgress:true}).result.catch(()=>{});
+          void initialPool.prime({key:source.awemeId??source.url,source},{...source,bounds,autoplay:false,respectSilentMode:true,compactProgress:true}).result.catch(()=>{});
         }
 
         stage='persist';benchmark.mark('startup_stage',request?.entrySeq??0,{startup_stage:'persist_start'});

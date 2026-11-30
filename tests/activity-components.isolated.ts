@@ -126,6 +126,9 @@ test('production list keeps the visible item when earlier row heights change aft
 // Native video/network/logging are service boundaries; the production player's
 // prepare/effect path and Activity Context stay real.
 const transforms:any[]=[],volumes:number[]=[];
+const startVolumeWrites: number[] = [];
+let startVolumeIndex = 12;
+const musicState = () => ({ min: 0, max: 15, current: startVolumeIndex, fixed: false });
 let internet='wifi';
 let playerLifecycle='active';const playerLifecycleListeners=new Set<(state:string)=>void>();
 let nativeVideoSample:Record<string,unknown>={};
@@ -140,7 +143,11 @@ mock.module('../src/ui/RemoteImage.tsx',()=>({RemoteImage:element('RemoteImage')
 mock.module('../src/onboarding/network-host.ts',()=>({observeHostInternet:(listener:any)=>{listener(internet);return ()=>{};}}));
 mock.module('../src/logs/app-logger.ts',()=>({createLogConsole:()=>({warn(){},error(){}}),appLogger:{d(){},i(){},w(){},e(){}}}));
 let inlineCalls=0;
-mock.module('@podjs/framework/services',()=>({onNetworkChange:()=>()=>{},onVideoAudioChanged:()=>()=>{},onVideoStateChanged:(fn:any)=>{jankStateChanged=fn;return()=>{if(jankStateChanged===fn)jankStateChanged=()=>{};};},onVideoFirstFrame:()=>()=>{},textInput:{openInline:async()=>{inlineCalls++;throw Error('fixture inline unavailable');}},textLayout:{},video:{
+mock.module('@podjs/framework/services',()=>({
+ mediaVolume: { state: async () => musicState(), setIndex: async (index: number) => {
+  startVolumeWrites.push(index); startVolumeIndex = index; return musicState();
+ } },
+ onNetworkChange:()=>()=>{},onVideoAudioChanged:()=>()=>{},onVideoStateChanged:(fn:any)=>{jankStateChanged=fn;return()=>{if(jankStateChanged===fn)jankStateChanged=()=>{};};},onVideoFirstFrame:()=>()=>{},textInput:{openInline:async()=>{inlineCalls++;throw Error('fixture inline unavailable');}},textLayout:{},video:{
  captureFrame:async(options:any)=>{frameCaptures.push(options);return {available:true,kind:"actual_frame",path:"video-frames/test.jpg"};},captureBackdrop:async()=>{},prepare:(options:any)=>{prepareLoops.push(options.loop);return {result:Promise.resolve(videoState()),cancel(){}};},setLoop:async(loop:boolean)=>{loopCalls.push(loop);return videoState();},
  retire:async()=>({...videoState(),state:'paused'}),play:async()=>videoState(),pause:async()=>({...videoState(),state:'paused'}),stop:async()=>{},state:async()=>videoState(),seek:async()=>videoState(),
  setBounds:async()=>{},setTransform:async(value:any)=>{transforms.push(value);},setVolume:async(value:number)=>{volumes.push(value);return {...videoState(),volume:value};},
@@ -148,22 +155,27 @@ mock.module('@podjs/framework/services',()=>({onNetworkChange:()=>()=>{},onVideo
 mock.module('../src/debug/douyin-host.ts',()=>({douyinDebug:{playbackUrl:(_id:string,url:string)=>url,updateContext(){},tick:async()=>{}}}));
 const {VideoPlayerScreen}=await import('../src/ui/VideoPlayerScreen.tsx');
 
-test('production immersive player keeps restored mode through prepare and next source; consumed volume guard does not repeat',async()=>{
- transforms.length=0;volumes.length=0;internet='bluetooth';
+test('restored immersive player applies the start limit once despite the old no-op checkpoint',async()=>{
+ transforms.length=0;volumes.length=0;startVolumeWrites.length=0;startVolumeIndex=12;internet='bluetooth';
  const entry:ActivityRoute={page:'video',videoTarget:{kind:'douyin',awemeId:'fixture-a',immersive:true}};
  Object.assign(routeMemory(entry).saved,{'player-controls':false,'player-scale':'expanded','player-bluetooth':true,'player-start-limit-consumed':true});
  const [source,setSource]=createSignal({title:'A',url:'fixture stream',platform:'douyin' as const,immersive:true,startVolumeLimit:10});
  const f=mount(entry,()=>createComponent(VideoPlayerScreen,{get source(){return source();},width:233,height:233,active:true,offset:0,round:true}));
  await turn();expect(transforms.length).toBeGreaterThan(0);expect(transforms.at(-1).scaleMode).toBe('expanded');expect(volumes).toEqual([]);expect(f.text()).not.toContain('当前为蓝牙网络');
  expect(nodes(f.root).filter(n=>n.kind==='Image')).toHaveLength(0);
- setSource({...source(),title:'B',url:'new fixture stream'});await turn();expect(transforms.at(-1).scaleMode).toBe('expanded');expect(routeMemory(entry).saved['player-scale']).toBe('expanded');expect(volumes).toEqual([]);
+ expect(startVolumeWrites).toEqual([2]);
+ expect(routeMemory(entry).saved['player-start-volume-applied']).toBe(true);
+ // A later system volume increase remains in effect between feed items.
+ startVolumeIndex = 12;
+ setSource({...source(),title:'B',url:'new fixture stream'});await turn();expect(transforms.at(-1).scaleMode).toBe('expanded');expect(routeMemory(entry).saved['player-scale']).toBe('expanded');expect(volumes).toEqual([]);expect(startVolumeWrites).toEqual([2]);
  f.dispose();
  // Bili controls are native ordinary remember, so foreign saved player fields
  // cannot force an immersive mode or restore a private start-volume value.
  transforms.length=0;volumes.length=0;
  const bili:ActivityRoute={page:'video',videoTarget:{kind:'bili',aid:1,cid:2},memory:{id:'r999',saved:{'player-scale':'expanded','player-controls':false,'player-start-limit-consumed':true},retained:{}}};
+ routeMemory(bili).saved['player-start-volume-applied'] = true;
  const b=mount(bili,()=>createComponent(VideoPlayerScreen,{source:{title:'Bili',url:'fixture',platform:'bili',startVolumeLimit:10},width:233,height:233,active:true,offset:0,round:true}));
- await turn();expect(transforms.at(-1).scaleMode).toBe('standard');expect(volumes).toEqual([]);expect(nodes(b.root).filter(n=>n.kind==='Image').length).toBeGreaterThan(0);b.dispose();
+ await turn();expect(transforms.at(-1).scaleMode).toBe('standard');expect(volumes).toEqual([]);expect(startVolumeWrites).toEqual([2, 2]);expect(nodes(b.root).filter(n=>n.kind==='Image').length).toBeGreaterThan(0);b.dispose();
 });
 
 

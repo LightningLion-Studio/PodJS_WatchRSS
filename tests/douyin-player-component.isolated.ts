@@ -65,10 +65,13 @@ let retires=0;let pauses=0,legacyStops=0,sessionReleases=0;const boundsCalls:any
 let ticks:(()=>void)[]=[];
 const state=(name:string)=>({ok:true,state:name,positionMs:321,durationMs:1000,width:100,height:100,volume:.2,volumeMax:15,hasRenderedFirstFrame:name==='ready'||name==='playing'});
 let captured=0,sampled=0;mock.module('@podjs/framework/render-checkpoint',()=>({renderCheckpoint:()=>++sampled}));
+const defaultMusicVolume = async () => ({ min: 0, max: 15, current: 3, fixed: false });
+const defaultSetMusicVolume = async (index: number) => ({ ...await defaultMusicVolume(), current: index });
+let readMusicVolume = defaultMusicVolume, setMusicVolume = defaultSetMusicVolume;
 const video={captureBackdrop:async()=>{},captureFrame:async()=>{captured++;return {available:true};},retire:async()=>{retires++;return current=state("paused");},prepare:(options:any)=>{expect(options.respectSilentMode).toBe(true);prepares.push(options);const error=nextError;nextError=undefined;const held=heldPrepare;heldPrepare=undefined;return {result:error?Promise.reject(error):held??Promise.resolve(current=state('ready')),cancel(){}};},
- play:async()=>{plays++;return current=state('playing');},pause:async()=>{pauses++;return current=state('paused');},state:async()=>current,seek:async()=>current,stop:async()=>{legacyStops++;current=state('stopped');},setBounds:async(b:any)=>{boundsCalls.push(b);},setTransform:async()=>{},setVolume:async()=>current,setLoop:async()=>current};
+ play:async()=>{plays++;return current=state('playing');},pause:async()=>{pauses++;return current=state('paused');},state:async()=>current,seek:async()=>current,stop:async()=>{legacyStops++;current=state('stopped');},setBounds:async(b:any)=>{boundsCalls.push(b);},setTransform:async()=>{},setVolume:async(target:number)=>({...current,volume:target}),setLoop:async()=>current};
 const sessionFacade=Object.fromEntries(Object.keys(sessionPort).map(method=>[method,(...args:any[])=>(sessionPort as any)[method](...args)]));
-mock.module('@podjs/framework/services',()=>({video,onNetworkChange:()=>()=>{},onVideoProgress:(fn:any)=>{compactTick=fn;return ()=>{if(compactTick===fn)compactTick=()=>{};};},onVideoAudioChanged:()=>()=>{},onVideoStateChanged:(fn:any)=>{jankStateChanged=fn;return()=>{if(jankStateChanged===fn)jankStateChanged=()=>{};};},onVideoFirstFrame:(fn:any)=>{frameEvents.add(fn);return()=>frameEvents.delete(fn);},videoSessions:sessionFacade,hostOperation:(method:string)=>{if(method==='runtime.afterPaint')return {result:Promise.resolve({committed:true}),cancel(){}};if(method!=='video.session.capabilities')throw Error('unexpected session operation');return {result:Promise.resolve({decoderLimit,maxSessions:independentKeyframes?3:decoderLimit,independentKeyframes,surfacePromotion:true,verticalTransition:true}),cancel(){}};},delay:()=>{let release!:()=>void;const result=new Promise<void>(resolve=>release=resolve);ticks.push(release);return{result,cancel(){ticks=ticks.filter(t=>t!==release);}};}}));
+mock.module('@podjs/framework/services',()=>({video,mediaVolume:{state:()=>readMusicVolume(),setIndex:(index:number)=>setMusicVolume(index)},onNetworkChange:()=>()=>{},onVideoProgress:(fn:any)=>{compactTick=fn;return ()=>{if(compactTick===fn)compactTick=()=>{};};},onVideoAudioChanged:()=>()=>{},onVideoStateChanged:(fn:any)=>{jankStateChanged=fn;return()=>{if(jankStateChanged===fn)jankStateChanged=()=>{};};},onVideoFirstFrame:(fn:any)=>{frameEvents.add(fn);return()=>frameEvents.delete(fn);},videoSessions:sessionFacade,hostOperation:(method:string)=>{if(method==='runtime.afterPaint')return {result:Promise.resolve({committed:true}),cancel(){}};if(method!=='video.session.capabilities')throw Error('unexpected session operation');return {result:Promise.resolve({decoderLimit,maxSessions:independentKeyframes?3:decoderLimit,independentKeyframes,surfacePromotion:true,verticalTransition:true}),cancel(){}};},delay:()=>{let release!:()=>void;const result=new Promise<void>(resolve=>release=resolve);ticks.push(release);return{result,cancel(){ticks=ticks.filter(t=>t!==release);}};}}));
 const {VideoPlayerScreen}=await import('../src/ui/VideoPlayerScreen.tsx');
 const stops:(()=>void)[]=[];afterEach(()=>{stops.splice(0).forEach(stop=>stop());ticks=[];frames.length=0;sessionPrepareError=undefined;replacementPrepareGate=undefined;sessionsCapable=false;decoderLimit=1;independentKeyframes=false;lifecycleState='active';});
 let deliveredNativeState:any;
@@ -825,6 +828,163 @@ test('DYWAIT foreground preparation failure stays on the player with a working r
  await flush();expect(nodes(root).filter(n=>n.kind==='Text').map(n=>n.props.children).join(' ')).toContain('播放失败');expect(prepares).toHaveLength(0);
  const button=nodes(root).find(n=>n.kind==='View'&&n.props.onPress&&nodes(n.props.children).some(c=>c.kind==='Text'&&c.props.children==='重试'));expect(button).toBeDefined();button!.props.onPress();await flush();expect(retried).toBe(1);expect(prepares).toHaveLength(1);expect(current.state).toBe('playing');
 });
+
+function mountVolumePlayer(startVolumeLimit?: number | null) {
+ initial = 'available'; prepares = []; plays = 0; current = state('idle');
+ const [source, setSource] = createSignal<PlaybackSource>({
+  platform: 'douyin', immersive: true, url: 'https://fixture/volume/a', title: 'A',
+  startVolumeLimit, digitalCrownVolume: true,
+ });
+ let handle!: VideoPlayerHandle;
+ const root = createRoot(stop => {
+  stops.push(stop);
+  return VideoPlayerScreen({
+   get source() { return source(); }, width: 233, height: 233,
+   active: true, offset: 0, round: false, pauseOnDetail: false, ref: value => { handle = value; },
+  });
+ });
+ return {
+  next: () => setSource({ ...source(), url: 'https://fixture/volume/b', title: 'B' }),
+  crown: (step: number) => handle.onCrown(step),
+  render: () => nodes(root),
+  press: (label: string, scope: unknown = root) => {
+   const buttons = nodes(scope).filter(node => node.props.onPress);
+   const button = buttons.find(node => node.props.accessibilityLabel === label || node.props.debugName === label)
+    ?? buttons.find(node => nodes(node.props.children).some(child => child.kind === 'Text' && child.props.children === label));
+   expect(button).toBeDefined();
+   button!.props.onPress();
+  },
+ };
+}
+
+for (const transition of ['next video', 'weak-network retry']) {
+ test(`video volume drops the queued zero write across ${transition}`, async () => {
+  const f = mountVolumePlayer();
+  await flush();
+  const writes: number[] = [];
+  let finish!: (value: typeof current) => void;
+  const original = video.setVolume;
+  video.setVolume = async (target: number) => {
+   writes.push(target);
+   return new Promise(resolve => {
+    if (writes.length === 1) finish = resolve;
+   });
+  };
+  try {
+   const firstTarget = .2 - 1 / 45;
+   for (let step = 0; step < 10; step++) f.crown(-1);
+   expect(writes).toEqual([firstTarget]);
+   if (transition === 'weak-network retry') {
+    current = { ...current, state: 'error', errorCode: 'network_error' };
+    jankStateChanged(current);
+    await flush();
+   }
+   let finishPrepare!: (value: typeof current) => void;
+   heldPrepare = new Promise(resolve => { finishPrepare = resolve; });
+   if (transition === 'next video') f.next();
+   else f.press('重试');
+   await flush();
+   expect(prepares).toHaveLength(2);
+   finish({ ...state('playing'), volume: firstTarget });
+   await flush();
+   expect(writes).toEqual([firstTarget]);
+   finishPrepare(current = { ...state('ready'), volume: undefined });
+   await flush();
+   expect(writes).toEqual([firstTarget]);
+  } finally {
+   heldPrepare = undefined;
+   video.setVolume = original;
+  }
+ });
+}
+
+test('cold video ignores crown and detail steppers until it knows the system volume', async () => {
+ let finishPrepare!: (value: typeof current) => void;
+ heldPrepare = new Promise(resolve => { finishPrepare = resolve; });
+ const writes: number[] = [];
+ const original = video.setVolume, originalPlay = video.play, now = Date.now;
+ let time = 1000;
+ Date.now = () => time;
+ video.play = async () => current = { ...current, state: 'playing' };
+ video.setVolume = async (target: number) => {
+  writes.push(target);
+  return current = { ...current, volume: target };
+ };
+ try {
+  const f = mountVolumePlayer();
+  await flush();
+  f.crown(1);
+  await flush();
+  const gestureCount = gestures.length;
+  f.press('详情与播放控制');
+  time += 400; frames.slice().forEach(frame => frame());
+  const detail = f.render().filter(node => node.props.debugName === 'PlayerDetailPanel').at(-1);
+  const panel = gestures.slice(gestureCount).filter(gesture => gesture.axis === 'any' && gesture.onPanStart).at(-1);
+  expect(detail).toBeDefined();
+  expect(panel).toBeDefined();
+  panel.onPanStart({ dy: -100 });
+  panel.onPanMove({ dy: -250, fdy: -250 });
+  await flush();
+  f.press('PlayerDetail-volume-plus', detail);
+  await flush();
+  expect(writes).toEqual([]);
+  finishPrepare(current = { ...state('ready'), volume: 0 });
+  await flush();
+  f.press('PlayerDetail-volume-minus', detail);
+  await flush();
+  f.press('PlayerDetail-volume-plus', detail);
+  await flush();
+  expect(writes).toEqual([0, 1 / 15]);
+ } finally {
+  heldPrepare = undefined;
+  video.setVolume = original; video.play = originalPlay; Date.now = now;
+ }
+});
+
+for (const useSessions of [false, true]) {
+ for (const [limit, initialIndex, expectedIndex] of [[0, 8, 0], [10, 8, 2], [30, 8, 5], [30, 2, 2], [null, 8, 8]] as const) {
+  test(`video start limit ${limit}, initial volume ${initialIndex}, sessions=${useSessions}`, async () => {
+   sessionsCapable = useSessions; decoderLimit = useSessions ? 3 : 1; sessionCalls.length = 0;
+   const writes: number[] = [];
+   let index: number = initialIndex;
+   let reads = 0;
+   let playedAt: number | undefined;
+   let finishRead!: () => void, finishWrite!: () => void;
+   const pendingRead = new Promise<void>(resolve => { finishRead = resolve; });
+   const pendingWrite = new Promise<void>(resolve => { finishWrite = resolve; });
+   readMusicVolume = async () => { reads++; await pendingRead; return { min: 0, max: 15, current: index, fixed: false }; };
+   setMusicVolume = async value => { writes.push(value); await pendingWrite; index = value; return { min: 0, max: 15, current: index, fixed: false }; };
+   const legacyPlay = video.play, sessionPlay = sessionPort.play;
+   video.play = async () => { playedAt = index; return legacyPlay(); };
+   sessionPort.play = async id => { playedAt = index; return sessionPlay(id); };
+   try {
+    const f = mountVolumePlayer(limit);
+    for (let turn = 0; turn < 4; turn++) await flush();
+    expect(reads).toBe(limit === null ? 0 : 1);
+    expect(writes).toEqual([]);
+    if (limit !== null) {
+     expect(playedAt).toBeUndefined();
+     expect(plays).toBe(0);
+     expect(sessionCalls.filter(call => call.method === 'prepare' && !call.prewarm).every(call => !call.autoplay)).toBe(true);
+    }
+    finishRead();
+    for (let turn = 0; turn < 4; turn++) await flush();
+    expect(writes).toEqual(initialIndex === expectedIndex ? [] : [expectedIndex]);
+    if (initialIndex !== expectedIndex) expect(playedAt).toBeUndefined();
+    finishWrite();
+    await flush();
+    if (!useSessions || limit !== null) expect(playedAt).toBe(expectedIndex);
+    else expect(sessionCalls.find(call => call.method === 'prepare' && !call.prewarm)?.autoplay).toBe(true);
+    f.next();
+    await flush();
+    expect(reads).toBe(limit === null ? 0 : 1);
+   } finally {
+    video.play = legacyPlay; sessionPort.play = sessionPlay;
+    readMusicVolume = defaultMusicVolume; setMusicVolume = defaultSetMusicVolume;
+   }
+  });
+ }
+}
 
 test('DYSILENT all platforms opt in and crown carries explicit up/down intent',async()=>{
  for(const platform of ['douyin','bili'] as const){
