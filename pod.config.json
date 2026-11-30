@@ -102,6 +102,7 @@
     "input.time",
     "device.location",
     "device.info",
+    "device.battery",
     "text.raster",
     "net.rfcomm",
     "net.tcp",

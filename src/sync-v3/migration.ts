@@ -9,25 +9,31 @@ type Fence = Awaited<ReturnType<Api['migrationFence']>>;
 export interface WatchMigrationSource {
   /** Must expose the existing authenticated v2 head and preserve dirty local rows. */
   followHead(fence: Fence): Promise<void>;
+  verifyHead?(): Promise<void>;
   /** Ordered by owner before its state. No book body encoder is passed to the converter. */
   intents(): AsyncIterable<Intent>;
   /** Supplies control-plane dependencies only: catalogs for legacy books are not generated on watch. */
   metadataBlobs(): AsyncIterable<{cid: string; record: Uint8Array}>;
 }
 
+export type WatchMigrationPower = {charging:boolean; batteryPercent:number};
+export function canMigrateOnWatch(power: WatchMigrationPower) {
+  return power.charging || Number.isFinite(power.batteryPercent) && power.batteryPercent >= 50;
+}
+
 export async function migrateWatchMetadata(ctx: Context, api: Api, status: Status, source: WatchMigrationSource,
   eligibility: {enabled: boolean; charging: boolean; batteryPercent: number; v2Busy: boolean},
   now = Date.now) {
   if (status.accountId !== ctx.accountId || status.migrationState !== 'not_started' ||
-      !eligibility.enabled || eligibility.v2Busy || (!eligibility.charging && eligibility.batteryPercent < 50) ||
+      !eligibility.enabled || eligibility.v2Busy || !canMigrateOnWatch(eligibility) ||
       !(await ctx.readKey(status.activeKeyVersion))) return 'ineligible';
   const lease = await api.migrationBegin();
   // Only the backend has device presence data for all higher-priority clients.
   if (lease.status !== 'granted' && lease.status !== 'resumed') return lease.status;
-  if (!lease.libraryId) throw Error('client_migration_library_missing');
-  const libraryId = lease.libraryId;
   let activated = false;
   try {
+    if (!lease.libraryId) throw Error('client_migration_library_missing');
+    const libraryId = lease.libraryId;
     for await (const {cid: id, record} of source.metadataBlobs()) {
       // A watch never re-encodes or rewrites v2 book bodies or catalogs.
       const kind = readHeader(record).kind;
@@ -56,7 +62,8 @@ export async function migrateWatchMetadata(ctx: Context, api: Api, status: Statu
         for (const [i, result] of response.results.entries()) {
           const op = batch[i];
           if (result.opId !== op.opId) throw Error('client_migration_import_incomplete');
-          if (result.status !== 'conflict') continue;
+          if (result.status === 'applied' || result.status === 'duplicate_applied') continue;
+          if (result.status !== 'conflict') throw Error('client_migration_import_incomplete');
           const latest = result.latestEntity;
           if (!latest || latest.entityType !== op.entityType || latest.entityId !== op.entityId ||
               canonical(await openOp(ctx, latest)) !== expected.get(op.entityType + ':' + op.entityId))
@@ -76,8 +83,8 @@ export async function migrateWatchMetadata(ctx: Context, api: Api, status: Statu
       const key = entityType + ':' + entityId;
       if (expected.has(key)) throw Error('client_migration_duplicate');
       expected.set(key, canonical(payload));
-      entities[entityType] = (entities[entityType] ?? 0) + 1;
       if (!deleted) {
+        entities[entityType] = (entities[entityType] ?? 0) + 1;
         refs += referencedCids?.length ?? 0;
         legacyRefs += legacyCarrierIds?.length ?? 0;
       }
@@ -91,7 +98,7 @@ export async function migrateWatchMetadata(ctx: Context, api: Api, status: Statu
     let cursor: string | undefined, snapshotSeq: string | undefined;
     for (;;) {
       check();
-      const page = await api.bootstrap(cursor, snapshotSeq);
+      const page = await api.bootstrap(cursor, snapshotSeq, libraryId);
       if (page.libraryId !== libraryId || (snapshotSeq !== undefined && snapshotSeq !== page.snapshotSeq))
         throw Error('client_migration_verify_mismatch');
       snapshotSeq = page.snapshotSeq;
@@ -105,6 +112,8 @@ export async function migrateWatchMetadata(ctx: Context, api: Api, status: Statu
       cursor = page.nextCursor;
     }
     if (expected.size) throw Error('client_migration_verify_mismatch');
+    check();
+    await source.verifyHead?.();
     check();
     const outcome = await api.migrationActivate({entities, refs, legacyRefs});
     if (outcome.status !== 'active' || outcome.libraryId !== libraryId) throw Error('client_migration_activation_failed');

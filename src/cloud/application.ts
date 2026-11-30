@@ -1,3 +1,14 @@
+import {projectionSql} from '../sync-v2/host';
+import {isLibraryOwnerMismatch} from '../account/store';
+import {canMigrateOnWatch} from '../sync-v3/migration';
+import {bindWatchV3Books, WatchV3Books} from '../sync-v3/book-reader';
+import type {WatchBlockCache} from '../sync-v3/block-cache';
+import {WatchCloudCodec} from './codec';
+import {uuidAccount} from '../sync-v3/crypto';
+import type {WatchV3Runtime} from '../sync-v3/watch-runtime';
+import {SyncV3Http} from '../sync-v3/http';
+import type {CloudHostRequest} from './host-ports';
+import {utf8Encode} from './types';
 import {bindWrb3} from '../sync-v3/bluetooth-binding';
 import {createSignal} from 'solid-js';
 import {withAccountLease} from '../account/lease';
@@ -14,7 +25,6 @@ import {cloudAccountIdentity} from './identity';
 import {CloudForegroundExecution,CloudSyncBudget,CLOUD_SYNC_BUDGET_MILLIS,cloudRunHost} from './execution';
 import {bookFileWork} from '../sync/library-binary/book-import';
 import {NoteAssetFileIndex} from '../notes/asset-files';
-import {projectionSql} from '../sync-v2/host';
 import {prepareArchivedNoteAsset} from '../notes/archive-restore';
 import {prepareArchivedBook} from '../books/archive-restore';
 import {hostOperation,delay,onNetworkChange,displayPower,onSqlChanged,fileChunks} from '@podjs/framework/services';
@@ -110,28 +120,53 @@ function start(){
    return next;
   };
   const clearV2Keys=()=>{for(const key of heldKeys.values())key.fill(0);heldKeys.clear();};cleanups.push(clearV2Keys);
-  cleanups.push(bindWrb3(async()=>{
-   const ready=syncV2Ready,keys=heldKeys,account=await summaryAccountStore.read();
-   if(!ready||!account||account.userId!==ready.userId||!keys.size||disposed)return;
-   const [{WatchBlockCache},{context,watchCrypto},{createCloudHostPorts}]=await Promise.all([
-    import('../sync-v3/block-cache'),import('../sync-v3/crypto'),import('./host-ports'),
+  let reader: {scope:string; books:WatchV3Books; runtime:WatchV3Runtime;deviceId:string;cache:WatchBlockCache}|undefined;
+  const clearReader=()=>{const previous=reader;reader=undefined;previous?.books.close();};
+  cleanups.push(clearReader);
+  const openReader=async()=>{
+   const account=await summaryAccountStore.read(),scope=cloudAccountIdentity(account);
+   if(!account||!accountReady||disposed||identity!==scope||!SYNC_V2_PRODUCT.syncV2||!uuidAccount.test(account.userId))return;
+   if(reader?.scope===scope)return reader;
+   const requireCurrent=()=>{guard.require();if(identity!==scope||!accountReady)throw Error('cloud_account_busy');};
+   const current=async()=>{
+    requireCurrent();
+    const latest=await summaryAccountStore.read();
+    if(!latest||cloudAccountIdentity(latest)!==scope)throw Error('cloud_account_busy');
+    await summaryAccountStore.assertLibraryOwner(latest);
+    requireCurrent();
+    return latest;
+   };
+   try{await current();}catch(error){if(isLibraryOwnerMismatch(error))return;throw error;}
+   const deviceId=await (await getLibrarySyncRepository()).deviceId();
+   await current();
+   if(reader?.scope===scope)return reader;
+   const request:CloudHostRequest=(method,args)=>{
+    if(method!=='file.delete'&&method!=='file.closeText')requireCurrent();
+    return host(method,args);
+   };
+   const [{createCloudHostPorts},{createWatchSyncV3},{createWatchBlockCache}]=await Promise.all([
+    import('./host-ports'),import('../sync-v3/watch-runtime'),import('../sync-v3/block-cache'),
    ]);
-   const scope=cloudAccountIdentity(account);
-   const requireCurrent=()=>{guard.require();if(disposed||identity!==scope||heldKeys!==keys||!keys.size)throw Error('client_bt_auth_failed');};
-   requireCurrent();
-   const check=async()=>{requireCurrent();const current=await summaryAccountStore.read();if(!current||cloudAccountIdentity(current)!==scope)throw Error('client_bt_auth_failed');await summaryAccountStore.assertLibraryOwner(current);requireCurrent();};
-   await check();
-   const request:import('./host-ports').CloudHostRequest=async(method,args)=>{requireCurrent();return host(method,args);};
+   await current();
+   if(reader?.scope===scope)return reader;
    const ports=createCloudHostPorts(request,{require:requireCurrent});
-   const cache=new WatchBlockCache(projectionSql(request),{
-    read:async path=>{await check();return ports.files.read(path);},
-    writeAtomic:async(path,bytes)=>{await check();return ports.files.writeAtomic(path,bytes);},
-    remove:async path=>{requireCurrent();await request('file.delete',{path});},
-    size:async path=>{await check();const value=await request<{exists:boolean;file:boolean;size:number}>('file.stat',{path});return value.exists&&value.file?value.size:undefined;},
-   },scope);
-   return {context:context(watchCrypto(request,ports.crypto.sha256),account.userId.toLowerCase(),async version=>{
-    requireCurrent();return keys.get(version);
-   }),deviceId:ready.deviceId,cache};
+   const transport=createCloudTransport(request,{require:requireCurrent},{callTimeoutMs:30_000});
+   const tokens=new WatchTokenManager(summaryAccountStore,{backendBaseUrl:account.backendBaseUrl,transport,appVersion:watchAppVersion});
+   const cloudKeys=ports.foundation(account.userId,deviceId,transport,{baseUrl:account.backendBaseUrl,accessToken:account.watchDeviceToken}).keys;
+   const v3=createWatchSyncV3({account,deviceId,host:request,guard:{require:requireCurrent},session:current,
+    transport:{request:async req=>{
+     const latest=await current();
+     const fresh=latest.watchRefreshToken?await tokens.freshAccount():latest;
+     await current();
+     return transport.request({...req,headers:{...req.headers,Authorization:'Bearer '+fresh.watchDeviceToken}});
+    }},key:async version=>{await current();return cloudKeys.accountKey(account.userId,version);}});
+   const cache=createWatchBlockCache(request,{require:requireCurrent},scope,current);
+   const books=new WatchV3Books(v3,request,cache,new WatchCloudCodec(ports.crypto,{require:requireCurrent}),deviceId,current,()=>{scheduler?.trigger('library');});
+   return reader={scope,books,runtime:v3,deviceId,cache};
+  };
+  cleanups.push(bindWatchV3Books(async()=> (await openReader())?.books),bindWrb3(async()=>{
+   const session=await openReader();
+   if(session)return {context:session.runtime.context,deviceId:session.deviceId,cache:session.cache};
   }));
   syncV2=watchSyncV2Product({enabled:SYNC_V2_PRODUCT.syncV2,drainOnStop:true,announced:async()=>!!syncV2Ready?.syncV2,install:installApplicationSyncV2Ui,open:async lifetime=>{
    const v2Host=cloudRunHost((async<T>(method:string,args:Record<string,unknown>)=>{
@@ -181,10 +216,9 @@ function start(){
   }});
   const keysReady=SYNC_V2_PRODUCT.syncV2?async(event:NonNullable<typeof syncV2Ready>)=>{
    const expected=await summaryAccountStore.read();if(!expected||expected.userId!==event.userId)throw Error('cloud_operation_superseded');
-   if(!event.syncV2){syncV2Ready=undefined;clearV2Keys();await syncV2?.stop();return;}
    const captured=new Map<number,Uint8Array>();try{for(const c of event.bootstrap.keyCommitments){const key=await event.keys.accountKey(event.userId,c.keyVersion);if(key)captured.set(c.keyVersion,key);}const latest=await summaryAccountStore.read();if(disposed||cloudAccountIdentity(latest)!==cloudAccountIdentity(expected)){for(const key of captured.values())key.fill(0);return;}clearV2Keys();heldKeys=captured;syncV2Ready=event;}catch(error){for(const key of captured.values())key.fill(0);throw error;}
   }:undefined;
-  const syncV2Round=async(scope=identity)=>{
+  const syncV2Round:NonNullable<import('./service').CloudSyncPorts['syncV2']>=async(scope=identity,migration)=>{
    const prepared=syncV2Ready;
    const account=await summaryAccountStore.read();
    const current=()=>!disposed&&scope===identity&&syncV2Ready===prepared;
@@ -192,14 +226,22 @@ function start(){
    const result=await syncV2.sync(JSON.stringify([scope,prepared.bootstrap.libraryEpoch,prepared.bootstrap.contentGeneration,Math.max(0,...heldKeys.keys())]));
    if(!current())throw Error('cloud_operation_superseded');
    if(!result)throw Error('cloud_v2_repo_missing');
+   if(migration&&!result.chunked&&!result.completionError){
+    const [level,conditions]=await Promise.all([host<number|null>('battery.percent',{}).catch(()=>null),host<{charging:boolean|null}>('content.conditions',{}).catch(()=>null)]);
+    const power={charging:conditions?.charging===true,batteryPercent:level??0};
+    if(canMigrateOnWatch(power)&&current()&&await syncV2.migrateV3(migration,power)==='active'){
+     await syncV2.stop();
+     scheduler?.trigger('library');
+    }
+   }
    return result;
   };
   runtime=createCloudRuntime(host,getLibrarySyncRepository,guard,summaryAccountStore,()=>{notifyLibraryChanged('remote');notifyNotesChanged();},execution,{progress,onApprovalComplete:()=>scheduler?.approvalCompleted(),approver:(open,crypto)=>new CloudApproverController({open,crypto:createApproverCrypto(crypto)}),recordDiagnostic:value=>appLogger.i('CloudRecords',value),formatDiagnostic:value=>appLogger.i('CloudFormat',value),primaryV2:SYNC_V2_PRODUCT.syncV2,keysReady,syncV2:syncV2Round});approvals=runtime.approvals;approver=runtime.approver;foreground();if(approver)cleanups.push(approver.subscribe(()=>{for(const fn of approverListeners)try{fn();}catch{}armApprover();}));cleanups.push(approvals.subscribe(()=>{notifyApproval();arm();}));
   let accountId='',accountScope='',accountRead=0;
   const pollEligible=()=>{
-   if(!initialized||!cloudGate.allowed||!accountReady||!accountId||v2Writers||!scheduler?.headPollIdle||
-     !syncV2Ready?.syncV2||!heldKeys.size)return false;
    const status=runtime!.service.status;
+   if(!initialized||!cloudGate.allowed||!accountReady||!accountId||v2Writers||!scheduler?.headPollIdle||
+     (!syncV2Ready?.syncV2&&status.syncProtocol!==3)||!heldKeys.size)return false;
    // Pending local work may be terminal for this attempt while the account
    // can still receive an independent head change.
    const canFollow=followsV2Head(status.v2Attention);
@@ -234,7 +276,23 @@ function start(){
     // The writer lease keeps the head GET out of a WorkManager writer's round.
     // A foreground writer cancels this request and drains its cleanup first.
     if(!(await host<{acquired:boolean}>('cloud.acquire',{})).acquired)return;
-    const head=(token:string)=>requestAccountHead(transport,origin,token,ready!.deviceId);
+    const head=async(token:string)=>{
+     const upgrade={status:200,headers:{},body:utf8Encode(JSON.stringify({etag:'upgrade-required'}))};
+     if(runtime!.service.status.syncProtocol!==3){
+      const response=await requestAccountHead(transport,origin,token,ready!.deviceId);
+      return response.status===426?upgrade:response;
+     }
+     try{
+      const meta=await new SyncV3Http(transport,origin,async()=>({token,deviceId:ready!.deviceId,appVersionCode:config.versionCode})).status();
+      if(meta.accountId!==account.userId.toLowerCase())throw Error('cloud_account_busy');
+      return {status:200,headers:{},body:utf8Encode(JSON.stringify({etag:JSON.stringify([meta.libraryId,meta.migrationState,meta.headSeq])}))};
+     }catch(error){
+      const status=(error as {status?:number}).status;
+      if(status===401)return {status,headers:{},body:new Uint8Array()};
+      if(status===426)return upgrade;
+      throw error;
+     }
+    };
     try{
      if(!account.needsRelogin&&!(account.tokenExpiresAtMillis>0&&account.tokenExpiresAtMillis<=Date.now())){
       const result=await head(account.watchDeviceToken);
@@ -280,7 +338,8 @@ function start(){
      if(success&&approver?.active)void approver.poll();
      if(grant&&outcome.continuationReady)await handoff?.progress(grant);
      if(!run.current||identity!==scope)return success;
-     if(outcome.retryable===false&&!syncV2Ready)await scheduler?.setUpgradeRequired(true);
+     if(runtime!.service.status.syncProtocol===3)await syncV2?.stop();
+     if(runtime!.service.status.errorCode==='sync_upgrade_required'||outcome.retryable===false&&!syncV2Ready)await scheduler?.setUpgradeRequired(true);
      else if(success||outcome.continuationReady)await scheduler?.setUpgradeRequired(false);
      if(run.current&&identity===scope&&outcome.retryAtMillis)scheduler?.deferUntil(outcome.retryAtMillis,grant?.mode);
     }catch{appLogger.w('CloudSync','Foreground sync follow-up failed');}
@@ -327,6 +386,7 @@ function start(){
    if(changed){
     accountGeneration=++nextAccountGeneration;
     accountReady=false;
+    clearReader();
     scheduler?.fenceAccount();
     handoff?.accountChanged();
     identity=next;

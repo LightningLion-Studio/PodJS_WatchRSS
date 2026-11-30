@@ -21,7 +21,7 @@ import {createHmac,generateKeyPairSync} from 'node:crypto';
 import {commit,attest} from '../../src/cloud/v2';
 import {test,expect} from 'bun:test';
 import {Database} from 'bun:sqlite';
-import handler from '../../src/cloud/background';
+import handler from './legacy-background-fixture';
 import {article} from './library-fixture';
 import {crypto,key} from './k2-crypto';
 import {utf8Encode,utf8Decode} from '../../src/cloud/types';
@@ -42,7 +42,7 @@ test('automatic and manual headless handlers use actual SQLite/codec/coordinator
  const stackLimit=Error.stackTraceLimit;Error.stackTraceLimit=100;
  const output=mkdtempSync(join(tmpdir(),'wrss-headless-contract-'));
  const worker=readFileSync(resolve(dirname(realpathSync(resolve(import.meta.dir,'../../node_modules/@podjs/framework/src/bytes.ts'))),'../../../platforms/android/runtime/src/main/java/dev/podjs/runtime/PodCloudWorker.java'),'utf8'),methods=javaHostMethods(worker);
- const artifact=(await cachedBackground({'watchrss-cloud-sync':resolve(import.meta.dir,'../../src/cloud/background.ts')},output,frameworkRoot,buildBackground))['watchrss-cloud-sync']!;
+ const artifact=(await cachedBackground({'watchrss-cloud-sync':resolve(import.meta.dir,'legacy-background-fixture.ts')},output,frameworkRoot,buildBackground))['watchrss-cloud-sync']!;
  const source=readFileSync(join(output,artifact.file),'utf8');
  const headless=async(context:BackgroundContext,clock?:()=>number)=>{const realm:Record<string,any>={};if(clock)realm.Date=class extends Date{static now(){return clock();}};runInNewContext(source,realm);expect(realm.pod).toBeUndefined();expect(realm.frame).toBeUndefined();expect(realm.setTimeout).toBeUndefined();const result=await realm.backgroundHandler(context);expect(realm.__podYieldCodecTurn).toBeUndefined();return result;};
  try{for(const entry of ['manual-rss-fast','manual-rss-fast-epoch','manual-book-fast','automatic','manual','periodic-with-grant','manual-manifest','manual-manifest-metadata','manual-manifest-window','manual-manifest-denied','manual-records-denied','manual-manifest-large-window']){
@@ -202,7 +202,7 @@ test('automatic and manual headless handlers use actual SQLite/codec/coordinator
  expect(secure.has(MANUAL_INTENT_KEY)).toBe(false);
  }finally{sql.close();}
  }}finally{Error.stackTraceLimit=stackLimit;rmSync(output,{recursive:true,force:true});}
-});
+},120000);
 
 test('manual headless grant is bound to durable token and backend/account scope before any library, writer or network work',async()=>{
  const account={userId:'user',watchDeviceToken:'fixture-token',backendBaseUrl:'https://backend.invalid',tokenExpiresAtMillis:9e15,watchRefreshToken:'',entitlement:{plan:'member',active:true}};

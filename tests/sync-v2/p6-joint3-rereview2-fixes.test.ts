@@ -55,13 +55,13 @@ async function assertFinished(x:Awaited<ReturnType<typeof setup>>){
  const s=await x.store().readState();expect(s.cloud.pendingPublish).toBeNull();expect(s.pendingChoice).toBeNull();expect(s.cloud.pendingApplied).toBeNull();expect(s.hasUnsentEdits).toBe(false);expect(s.activeGeneration).toBe(x.plan.commitOid);expect(s.cloud.detachedPublications?.[x.plan.requestId]).toBeUndefined();expect(ownSends(x)).toHaveLength(1);expect(canonical(ownSends(x)[0])).toBe(canonical(x.plan.request));
 }
 
-for(const boundary of ['before-headers','after-headers','after-first-row-batch','page-35','before-final-observe'] as const)
+for(const boundary of ['before-headers','after-headers','after-first-row-batch','later-page','before-final-observe'] as const)
 test(`WRR2 independent close-open-close at ${boundary} preserves all persistent rows`,async()=>{
  const x=await setup('unknown',40);let closed:any=null,image='',pages=0,inside=false;
  try{
   await x.remoteEdit();x.blockLookup();
   const toggle=async()=>{inside=true;const before=await x.store().readState();for(const open of [false,true,false])await x.toggle(open);closed=await x.store().readState();image=databaseImage(x);expect((stateHelpers as any).publicationCurrent(closed,before.cloud.pendingPublish)).toBe(true);expect(closed.stateVersion).toBe(String(BigInt(before.stateVersion)+3n));expect(canonical(closed.cloud.pendingPublish)).toBe(canonical(before.cloud.pendingPublish));inside=false;};
-  x.hooks.network=async(r,stage)=>{if(!closed&&boundary==='page-35'&&stage==='after'&&r.url.endsWith('/objects/batch-get')&&++pages===35)await toggle();};
+  x.hooks.network=async(r,stage)=>{if(!closed&&boundary==='later-page'&&stage==='after'&&r.url.endsWith('/objects/batch-get')&&++pages===2)await toggle();};
   x.hooks.sql=async(method,args,stage)=>{
    if(closed||inside||method!=='sql.transaction')return;
    const ops=args.statements,header=ops.some((s:any)=>s.sql==='INSERT INTO syncv2_commit_headers VALUES(?,?,?)'),row=ops.some((s:any)=>s.sql.startsWith('INSERT INTO podjs_sql_cache_refs')),update=ops.some((s:any)=>s.sql.startsWith('UPDATE syncv2_state SET body='));

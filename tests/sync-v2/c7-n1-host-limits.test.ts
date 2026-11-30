@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomBytes} from 'node:crypto';
 import {ContentFiles} from '@podjs/framework/content-files';
-import {scope,idKey,libraryId,binding,cipher,noteValue,SqlFixture,PRODUCT_LIMITS,productCipherHost} from './fixture';
+import {scope,idKey,libraryId,binding,resumeProjection,cipher,noteValue,SqlFixture,PRODUCT_LIMITS,productCipherHost} from './fixture';
 import {SyntheticIndexBackend,crypto,publicBytes,serverPin} from './p2-fixture';
 import {P5Backend} from './p5-fixture';
 import {FileHost} from './p3-fixture';
@@ -237,8 +237,9 @@ test('N1 M1b: every note that passes scan under the budget is readable at the sa
    expect(esc).toBeLessThanOrEqual(NOTE_TEXT_BUDGET);expect(esc).toBeGreaterThan(NOTE_TEXT_BUDGET-30000);
    rows.push(pnote3(tag,m,pt,b,u++));}
   await p.scan(rows);await p.publish();
-  // The same-budget reader device opens and applies every note verbatim.
-  expect(await w.follow()).toEqual({applied:true});
+  // The app resumes a bounded preparation on the next round. Exercise the
+  // same boundary while still requiring every same-budget note to open verbatim.
+  expect(await resumeProjection(()=>w.follow())).toEqual({applied:true});
   expect((await w.projection.readState()).cloud?.unopenableNotes??{}).toEqual({});
   const byId:Record<string,string>=Object.fromEntries((await w.notes()).map(n=>[n.note_id,n.markdown]));
   for(const [tag,m]of bodies)expect(byId[tag]?.length).toBe(m.length);

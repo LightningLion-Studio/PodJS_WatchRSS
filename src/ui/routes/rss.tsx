@@ -1,3 +1,4 @@
+import {isSyncV3Book} from '../../sync-v3/book-id';
 import {useModalInput} from '../modal-input.ts';
 import {novelBookSource,novelResumeChapter,type NovelChapter} from "../../reader/novel.ts";
 import {Text,View} from "@pocketjs/framework/components";
@@ -228,6 +229,7 @@ export function RssRoutes(props: RssRoutesProps) {
           width={props.width}
           height={props.height}
           active={props.active()}
+          readOnly={isSyncV3Book(props.entry.channelId??'')}
           originalEnabled={channel()?.useOriginalContent}
           onOriginalPaused={(paused) => {
             if (props.entry.channelId) {
@@ -245,7 +247,7 @@ export function RssRoutes(props: RssRoutesProps) {
             }
           }}
           title={channel()?.title ?? "文章"}
-          onInfo={() => {
+          onInfo={isSyncV3Book(props.entry.channelId??'')?undefined:() => {
             if (props.entry.channelId) {
               props.setPage("channel-detail", {
                 channelId: props.entry.channelId,

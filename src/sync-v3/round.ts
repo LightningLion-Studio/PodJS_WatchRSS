@@ -3,6 +3,34 @@ import type {Context} from './crypto';
 import {SyncV3Error, type Status, type SyncV3Http} from './http';
 
 export type RoundResult<T> = {track: 'v2'; result: T} | {track: 'v3'} | {track: 'fenced'; retryAfterMillis: number};
+export async function routeWatchSync(ctx: Context, api: Pick<SyncV3Http, 'status' | 'provision'>,
+  store: Pick<SyncStore, 'cursor'> & {adopted?(): Promise<boolean>}, seenV3 = false) {
+  const adopted = async () => seenV3 || !!await store.cursor() || !!await store.adopted?.();
+  let unsupported = false;
+  const result = await selectTrack({
+    status: async () => {
+      try { return await api.status(); }
+      catch (error) {
+        unsupported = error instanceof SyncV3Error &&
+          (error.status === 404 || error.status === 503 && error.details.reason === 'disabled');
+        throw error;
+      }
+    },
+    provision: async () => {
+      try { return await api.provision(); }
+      catch (error) {
+        unsupported = error instanceof SyncV3Error && error.status === 503 && error.details.reason === 'disabled';
+        throw error;
+      }
+    },
+  }, ctx.accountId).catch(async error => {
+    if (!unsupported || await adopted()) throw error;
+    return null;
+  });
+  // Only an authenticated status may send an adopted account back to v2.
+  // Its v3 projection and legacy routes must first be retired.
+  return result;
+}
 export class WatchSyncRound<T> {
   private round?: Promise<RoundResult<T>>;
   private next = 0;
@@ -25,27 +53,12 @@ export class WatchSyncRound<T> {
   private async run(): Promise<RoundResult<T>> {
     if (this.next > this.now()) return {track: 'fenced', retryAfterMillis: this.next - this.now()};
     try {
-      let unavailable = false;
-      const routing = await selectTrack({
-        status: async () => {
-          try { return await this.api.status(); }
-          catch (error) {
-            unavailable = error instanceof SyncV3Error && error.status === 404;
-            throw error;
-          }
-        },
-        provision: () => this.api.provision(),
-      }, this.context.accountId).catch(async error => {
-        // The old server does not mount /v3/status. After adopting a v3
-        // library, an unavailable status can never authorize v2 traffic.
-        if (!unavailable || this.seenV3 || await this.store.cursor()) throw error;
-        return null;
-      });
+      const routing = await routeWatchSync(this.context, this.api, this.store, this.seenV3);
       if (!routing) return {track: 'v2', result: await this.v2()};
       const {track, status} = routing;
       if (track === 'fenced') return this.backoff(status.migration?.retryAfterMillis ?? 0);
       if (track === 'v2') {
-        if (this.seenV3 || await this.store.cursor()) throw new SyncV3Error(409, 'library_changed');
+        if (this.seenV3 || await this.store.cursor()) await this.store.invalidateLegacy();
         const result = await this.v2();
         if (status.migrationState === 'not_started') await this.tryMetadataMigration?.(status);
         this.wait = 0;
@@ -56,6 +69,7 @@ export class WatchSyncRound<T> {
       this.wait = 0;
       return {track};
     } catch (error) {
+      if (error instanceof SyncV3Error && error.code === 'library_changed') await this.store.invalidateLegacy();
       if (error instanceof SyncV3Error &&
           (error.code === 'feature_disabled' || error.code === 'disabled' || error.code === 'version_conflict' ||
             ['disabled','migrating'].includes(String(error.details.reason)))) return this.backoff(error.retryAfterMillis ?? 0);

@@ -90,7 +90,7 @@ test('a same-revision binding change revalidates the cloud index',async()=>{
   f.server.approvalRevision='1';
   expect(await f.first.sync()).toEqual({completionError:null});
   expect(f.routes.slice(0,3)).toEqual(probes);
-  expect(f.routes).toContain('/objects/batch-get');
+  expect(f.routes.some(route=>route.startsWith('/state-refs/'))).toBe(true);
   expect(f.routes).not.toContain('/account/publish');
   f.reset();
   expect(await f.first.sync()).toEqual({completionError:null});
@@ -105,10 +105,10 @@ test('a higher revocation revision survives failed revalidation and rejects roll
   const req=f.options.transport.request;
   let failDownload=true;
   f.options.transport.request=async request=>{
-   if(failDownload&&new URL(request.url).pathname.includes('/objects/'))throw Error('synthetic_object_failure');
+   if(failDownload&&new URL(request.url).pathname.includes('/state-refs/'))throw Error('synthetic_state_refs_failure');
    return req.call(f.options.transport,request);
   };
-  await expect(f.first.sync()).rejects.toThrow('synthetic_object_failure');
+  await expect(f.first.sync()).rejects.toThrow('synthetic_state_refs_failure');
   await f.first.close();
   failDownload=false;
   f.server.revocationRevision='0';

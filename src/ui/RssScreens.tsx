@@ -32,7 +32,7 @@ export function feedPillEntry(label:string,width:number,onPress?:()=>void,promin
     </View></View>;
   }};
 }
-export function RssFeedScreen(props:{width:number;height:number;title:string;active?:boolean;originalEnabled?:boolean;onOriginalPaused?:(paused:boolean)=>void;onOriginalContents?:(ids:string[])=>void;onInfo?:()=>void;items:Article[];refreshing:boolean;loadingMore:boolean;canNext:boolean;onOpen:(article:Article)=>void;onActions:(article:Article)=>void;onFavorite:(article:Article)=>void;onWatchLater:(article:Article)=>void;onRefresh:()=>void;onNext:()=>void;leading?:ScrollEntry[];empty?:ScrollEntry[];onBrowseReady?:(ready:()=>boolean)=>void;ref?:(value:{scroller:Scroller})=>void}) {
+export function RssFeedScreen(props:{width:number;height:number;title:string;active?:boolean;originalEnabled?:boolean;readOnly?:boolean;onOriginalPaused?:(paused:boolean)=>void;onOriginalContents?:(ids:string[])=>void;onInfo?:()=>void;items:Article[];refreshing:boolean;loadingMore:boolean;canNext:boolean;onOpen:(article:Article)=>void;onActions:(article:Article)=>void;onFavorite:(article:Article)=>void;onWatchLater:(article:Article)=>void;onRefresh:()=>void;onNext:()=>void;leading?:ScrollEntry[];empty?:ScrollEntry[];onBrowseReady?:(ready:()=>boolean)=>void;ref?:(value:{scroller:Scroller})=>void}) {
   const requested=new Set<string>();
   const [openSwipeId,setOpenSwipeId]=createSignal<string|null>(null);
   const [scrolling,setScrolling]=createSignal(false);
@@ -89,7 +89,7 @@ export function RssFeedScreen(props:{width:number;height:number;title:string;act
     const data=()=>current!().data as ArticleRowData;
     const article=()=>data().article, geometry=()=>data().geometry, id=()=>article().id;
     const image=()=>data().imageUrl;
-    return <SwipeCard onOpen={()=>{if(openSwipeId())setOpenSwipeId(null);else props.onOpen(article());}} onActions={()=>props.onActions(article())} onFavorite={()=>{setOpenSwipeId(null);props.onFavorite(article());}} onWatchLater={()=>{setOpenSwipeId(null);props.onWatchLater(article());}} open={openSwipeId()===id()} swipeEnabled={(props.active??true)&&!scrolling()} onStartSwipe={()=>{if(openSwipeId()!==id())setOpenSwipeId(null);}} onOpenSwipe={()=>setOpenSwipeId(id())} onCloseSwipe={()=>{if(openSwipeId()===id())setOpenSwipeId(null);}}>
+    return <SwipeCard onOpen={()=>{if(openSwipeId())setOpenSwipeId(null);else props.onOpen(article());}} onActions={props.readOnly?undefined:()=>props.onActions(article())} onFavorite={()=>{setOpenSwipeId(null);props.onFavorite(article());}} onWatchLater={()=>{setOpenSwipeId(null);props.onWatchLater(article());}} open={openSwipeId()===id()} swipeEnabled={!props.readOnly&&(props.active??true)&&!scrolling()} onStartSwipe={()=>{if(openSwipeId()!==id())setOpenSwipeId(null);}} onOpenSwipe={()=>setOpenSwipeId(id())} onCloseSwipe={()=>{if(openSwipeId()===id())setOpenSwipeId(null);}}>
       <Show when={image()}>{url=><RemoteImage url={url()} width={props.width-36} height={geometry().height} fit="cover" class="absolute left-[0] top-[0]"/>}</Show>
       <Show when={image()}><View class="absolute inset-0 bg-gradient-to-b from-transparent to-[#0b1211b3]"/></Show>
       <Show when={!article().read}><View class="absolute w-[7] h-[7] rounded-full bg-[#ff6026]" style={{insetL:geometry().padding,insetT:geometry().top+6}}/></Show>

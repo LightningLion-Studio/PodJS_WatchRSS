@@ -1,3 +1,5 @@
+import {createWatchSyncV3} from '../sync-v3/watch-runtime';
+import {SyncV3Error} from '../sync-v3/http';
 /** P6 headless control + v2 business + independent bodies. Never opens a
  * legacy business snapshot/records service. Selected at build time. */
 import type {BackgroundContext,BackgroundOutcome} from '@podjs/framework/background-handler';
@@ -62,16 +64,15 @@ export async function runSyncV2Background(context:BackgroundContext):Promise<Bac
   if(startupDestination(new OnboardingStore({get:()=>consent.exists?consent.value:undefined,set:()=>{throw Error('consent_required');}}).load())!=='content')return 'success';
   const accounts=new WatchAccountStore({get:async key=>(await readCloudSecure(host,key))??null,set:(key,value)=>host('secure.set',{key,value}),remove:key=>host('secure.delete',{key}),exclusive:work=>withAccountLease(host,work)});
   const stored=await accounts.read();if(!stored)return 'success';
+  const payload=context.payload as {manual?:boolean;token?:string}|null;
+  const saved=await host<{exists:boolean;value?:string}>('secure.get',{key:MANUAL_INTENT_KEY});intent=readManualIntent(saved.value);
+  if(payload?.manual&&(!intent||intent.token!==payload.token))return 'success';
+  if(intent){const epoch=await cloudStatePort(host).get(manualEpochKey(stored));if(intent.scope!==cloudAccountIdentity(stored)||intent.version===2&&intent.epoch!==null&&intent.epoch!==epoch||intent.version===1&&!epoch)return 'success';}
   progress.start();
   const network=await host<{active:boolean;validated:boolean;wifi:boolean;metered:boolean}>('discovery.networkSnapshot',{});if(!network.active||!network.validated)return 'retry';
   const transport=createCloudTransport(host,guard,{progress:()=>progress,reuseInputName:true}),account=stored.watchRefreshToken?await new WatchTokenManager(accounts,{backendBaseUrl:stored.backendBaseUrl,transport,appVersion:watchAppVersion}).freshAccount():stored;
   progress.stage('keys');
   const client=new WatchCloudClient(transport,{baseUrl:account.backendBaseUrl,accessToken:account.watchDeviceToken,appVersion:watchAppVersion},{sha256:async()=>{throw Error('unused');}},guard),bootstrap=await client.bootstrap();
-  if(!bootstrap.syncV2)return 'success'; // No announcement never licenses v1.
-  const payload=context.payload as {manual?:boolean;token?:string}|null;
-  const saved=await host<{exists:boolean;value?:string}>('secure.get',{key:MANUAL_INTENT_KEY});intent=readManualIntent(saved.value);
-  if(payload?.manual&&(!intent||intent.token!==payload.token))return 'success';
-  if(intent){const epoch=await cloudStatePort(host).get(manualEpochKey(account));if(intent.scope!==cloudAccountIdentity(account)||intent.version===2&&intent.epoch!==null&&intent.epoch!==epoch||intent.version===1&&!epoch)return 'success';}
   if(!(await host<{acquired:boolean}>('cloud.acquire',{})).acquired)return 'busy';cloudLease=true;
   const {db,libraryPorts,initialize}=await createBackgroundLibraryPorts(host,async key=>{const v=await context.request!('kv.get',{key}) as {exists:boolean;value?:unknown};return v.exists?v.value:undefined;},guard,true);
   const library=new SqlLibraryBodyRepository(db,libraryPorts);
@@ -99,6 +100,19 @@ export async function runSyncV2Background(context:BackgroundContext):Promise<Bac
    if(ready!=='ready'){await complete();return 'failure';}
    const cleanup:CloudHostRequest=(method,args)=>window.cleanup(()=>raw(method,args));
    progress.stage('compare');
+   const v3=bootstrap.member.readable?createWatchSyncV3({host,guard,transport,account,deviceId,session,
+    key:version=>foundation.keys.accountKey(account.userId,version)}):undefined;
+   const route=await v3?.route();
+   if(route?.track==='fenced')return 'retry';
+   if(route?.track==='v3'){
+    await v3!.sync(route.status);
+    await host('sql.notify',{topic:'watchrss-library'});
+    await complete();
+    progress.finish('complete');
+    return 'success';
+   }
+   if(route?.track==='v2')await v3!.store.resumeV2();
+   if(!bootstrap.syncV2)return 'success';
    const opened=await openApplicationSyncV2Core({singleRound:true,prepareLibrary:initialize,progress:()=>progress,remainingMillis:()=>window.remainingMillis(),host,cleanupHost:cleanup,transport,account,legacyDeviceId:deviceId,repository:library,session,keys:foundation.keys,bootstrap:async()=>{await session();return {accountId:accountIdFromUserId(account.userId),syncV2:bootstrap.syncV2,devices:bootstrap.devices,libraryEpoch:bootstrap.libraryEpoch,contentGeneration:bootstrap.contentGeneration};},allowBodies:async()=>!!intent||network.wifi&&network.metered===false});
    try{
     const result=opened?.initialResult??{completionError:'cloud_v2_repo_missing'};
@@ -109,7 +123,7 @@ export async function runSyncV2Background(context:BackgroundContext):Promise<Bac
    }finally{await opened?.close();}
   });
  }catch(error){
-  if(error instanceof CloudSyncDeadlineError)return 'retry';
+  if(error instanceof CloudSyncDeadlineError||error instanceof SyncV3Error&&(error.status===429||error.status>=500||error.code==='library_changed'))return 'retry';
   diagnostic.report(recordFailureDiagnostic(error));
   if(retryableV2Background(error))return 'retry';
   await complete().catch(cause=>{diagnostic.report(recordFailureDiagnostic(cause));});

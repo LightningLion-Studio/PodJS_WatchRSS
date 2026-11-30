@@ -41,7 +41,7 @@ export class SyncV3Pull {
   private async bootstrap(libraryId: string) {
     let cursor: string | undefined, snapshot: string | undefined;
     for (;;) {
-      const page = await this.http.bootstrap(cursor, snapshot);
+      const page = await this.http.bootstrap(cursor, snapshot, libraryId);
       if (page.libraryId !== libraryId) throw new SyncV3Error(409, 'library_changed');
       if (!isDecimal(page.snapshotSeq) || (snapshot !== undefined && snapshot !== page.snapshotSeq))
         throw Error('invalid_sync_page');
@@ -65,7 +65,7 @@ export class SyncV3Pull {
       let reset = false;
       for (;;) {
         let page;
-        try { page = await this.http.updates(after); }
+        try { page = await this.http.updates(after, libraryId); }
         catch (error) {
           if (!(error instanceof SyncV3Error) || error.status !== 410 || reset) throw error;
           after = await this.bootstrap(libraryId);
@@ -158,7 +158,8 @@ const owners = new Set<EntityType>(['book', 'channel', 'folder']);
 export async function flushOps(ctx: Context, http: WriteApi, outbox: Outbox, status: Status, options: ConflictOptions) {
   const libraryId = status.libraryId;
   if (!libraryId || status.accountId !== ctx.accountId) throw Error('invalid_sync_status');
-  if (!status.writable) return;
+  if (!status.writable) return false;
+  let wrote = false;
   let pending = (await outbox.pending()).sort((a, b) => Number(owners.has(b.entityType)) - Number(owners.has(a.entityType))).slice(0, 8);
   try {
     for (let attempt = 0; pending.length && attempt <= 3; attempt++) {
@@ -204,12 +205,16 @@ export async function flushOps(ctx: Context, http: WriteApi, outbox: Outbox, sta
           const merged = await resolveConflict(ctx, intent, result, options);
           const stored = await outbox.settled(intent, merged);
           if (merged && stored) retry.push(merged);
-        } else if (result.status === 'applied' || result.status === 'duplicate_applied') await outbox.settled(intent, null);
+        } else if (result.status === 'applied' || result.status === 'duplicate_applied') {
+          wrote = true;
+          await outbox.settled(intent, null);
+        }
         else throw Error('invalid_sync_results');
       }
       pending = retry;
     }
     if (pending.length) throw new SyncV3Error(409, 'version_conflict');
+    return wrote;
   } catch (error) {
     if (error instanceof SyncV3Error && error.code === 'library_changed') await outbox.invalidateLegacy();
     throw error;

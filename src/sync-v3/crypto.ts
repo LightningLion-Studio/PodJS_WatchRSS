@@ -2,6 +2,7 @@ import {base64ToBytes, bytesToBase64, utf8ToString, encodeUtf8} from '@podjs/fra
 import {createCrypto, createSyncV2Crypto, hex, lengthPrefixFields, unhex, type CryptoRequest} from '@podjs/framework/crypto';
 
 export const prefix = 'wrss.sync.v3/';
+export const uuidAccount = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 export const idPattern = /^[A-Za-z0-9_.:-]{1,64}$/;
 export const hexId = /^[0-9a-f]{32}$/;
 export const cidPattern = /^[0-9a-f]{64}$/;

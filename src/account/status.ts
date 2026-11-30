@@ -9,7 +9,7 @@ export interface AccountCloudStatus {
   resultSequence?:number;
   accountRevision?:number;
   ownerChoiceRequired?:boolean;
-  errorCode?:SnapshotDeferralCode|'cloud_host_capability_unavailable'|'cloud_format_upgrade_required'|'library_owner_mismatch'|'cloud_snapshot_progress_stalled'|'cloud_snapshot_unit_capacity';
+  errorCode?:SnapshotDeferralCode|'cloud_host_capability_unavailable'|'cloud_format_upgrade_required'|'sync_upgrade_required'|'library_owner_mismatch'|'cloud_snapshot_progress_stalled'|'cloud_snapshot_unit_capacity';
   formatCompatibility?:import('../cloud/compatibility').CloudCompatibilityStatus;
   restoreProgress?:import('../cloud/restore-progress').RestoreProgress;
   message: string;

@@ -1,3 +1,5 @@
+import {openWatchV3Books} from "./sync-v3/book-reader.ts";
+import {bookIdPrefix,isSyncV3Book,syncV3BookSource} from "./sync-v3/book-id.ts";
 import {NoteAssetFileIndex} from './notes/asset-files';
 import {registerNoteAssetPath} from './notes/presentation';
 import {idleHit} from './diagnostics/idle-counters';
@@ -43,7 +45,7 @@ import {SqlLocalRssActions} from "./sync/local-rss-actions.ts";
 import {ensureSyncDevice,prepareLocalSaveAlias} from "./sync/local-identity.ts";
 import {hostArticleBodyCodec,hostSyncText,reencodeStoredArticleBodies} from "./sync/article-body-host.ts";
 import {SqlReadingProgressStore} from "./reader/sql-progress.ts";
-import {ReadingProgressStore} from "./reader/progress.ts";
+import {normalizeReadingProgress,ReadingProgressStore} from "./reader/progress.ts";
 import {hasCapability} from "@podjs/framework/watch";
 import {kv} from "@podjs/framework/watch";
 import {readUsage,clearUsage,subscribeUsageChanges} from "./llm/usage.ts";
@@ -244,6 +246,10 @@ export const services: AppServices = {
   async readAccountStatus(){return accountStatusSnapshot(await summaryAccountStore.read(),Date.now(),readCloudAccountStatus());},
   subscribeAccountStatus(listener){const account=summaryAccountStore.subscribe(account=>listener({kind:"account",account})),cloud=subscribeCloudAccountStatus(()=>listener({kind:"cloud"}));return ()=>{account();cloud();};},
   readingProgress: sqlReadingProgress,
+  syncV3ReadingProgress:{
+    async load(id){return (await openWatchV3Books())?.progress(id)??normalizeReadingProgress({});},
+    async saveSnapshot(id,value){const books=await openWatchV3Books();if(!books)throw Error('cloud_account_busy');await books.edit(id,{progress:value});},
+  },
   async retryOfflineMedia(id){await init();return offlineMediaQueue.retry(Number(id));},
   loadImportedTextChunk(handle,index) {return importedTextStore.chunk(handle,index);},
   async getSpeechSource(article,anchor) { await init();return importedSpeechSource(db,importedTextStore,article,anchor); },
@@ -277,18 +283,28 @@ export const services: AppServices = {
   setOriginalUpdatesPaused(id,paused) { originalCache.setPaused(id,paused); },
   async requestOriginalContents(id,articles) { await init();const channel=(await db.query('SELECT url FROM channels WHERE id=?',[Number(id)]))[0];if(!channel||isImportedContentUrl(String(channel.url)))return;await originalCache.prefetch(id,articles); },
   subscribeChannel(listener) { channelListeners.add(listener);return ()=>channelListeners.delete(listener); },
-  async listChannels() { await init(); return (await db.query(`SELECT c.*,COALESCE(p.use_original_content,0) use_original_content,
+  async listChannels() { await init(); const local=(await db.query(`SELECT c.*,COALESCE(p.use_original_content,0) use_original_content,
     CASE WHEN s.sort_order IS NOT NULL THEN s.sort_order WHEN c.sort_order<0 THEN -c.sort_order ELSE c.sort_order END logical_sort_order,
     (SELECT COUNT(*) FROM articles a WHERE a.channel_id=c.id AND a.is_read=0) unread_count
     FROM channels c LEFT JOIN source_preferences p ON p.channel_id=c.id
     LEFT JOIN sync_source_states s ON s.url=c.url AND s.deleted=0
-    ORDER BY c.is_pinned DESC,logical_sort_order DESC,c.created_at DESC`,[],"home.channels")).map(r => ({ id:String(r.id),title:String(r.title),url:String(r.url),description:r.description == null ? null : String(r.description),imageUrl:r.image_url == null ? null : String(r.image_url),isPinned:Boolean(Number(r.is_pinned)),sortOrder:Number(r.logical_sort_order),createdAt:Number(r.created_at),useOriginalContent:Boolean(Number(r.use_original_content)),lastFetchedAt:r.last_fetched_at == null ? null : Number(r.last_fetched_at),unreadCount:Number(r.unread_count) })); },
-  async listNovelChapters(source:string) {
+    ORDER BY c.is_pinned DESC,logical_sort_order DESC,c.created_at DESC`,[],"home.channels")).map(r => ({ id:String(r.id),title:String(r.title),url:String(r.url),description:r.description == null ? null : String(r.description),imageUrl:r.image_url == null ? null : String(r.image_url),isPinned:Boolean(Number(r.is_pinned)),sortOrder:Number(r.logical_sort_order),createdAt:Number(r.created_at),useOriginalContent:Boolean(Number(r.use_original_content)),lastFetchedAt:r.last_fetched_at == null ? null : Number(r.last_fetched_at),unreadCount:Number(r.unread_count) }));
+    const cloud=await openWatchV3Books().then(books=>books?.shelf()).catch(()=>undefined);
+    return cloud?[...local,...cloud]:local;
+  },
+  async listNovelChapters(source:string,around?:string) {
+    const book=syncV3BookSource(source);
+    if(book)return (await openWatchV3Books())?.around(book,around)??[];
     await init();return readNovelDirectory(db,source,async()=>{await yieldWorkTurn().result;});
   },
   async listArticles(query: ArticleQuery = {}) {
     await init();
     const conditions: string[] = [], params: unknown[] = [];
+    if(query.channelId&&isSyncV3Book(query.channelId)){
+      const limit=Math.max(1,Math.min(201,Math.floor(query.pageSize??30)));
+      const offset=Math.max(0,Math.floor(query.offset??Math.max(0,Math.floor(query.page??0))*limit));
+      return (await openWatchV3Books())?.directory(query.channelId.slice(bookIdPrefix.length),offset,limit)??[];
+    }
     if(query.channelId) { conditions.push("a.channel_id=?"); params.push(Number(query.channelId)); }
     const saveType=query.saveType ?? (query.saved ? "favorite" : undefined);
     if(saveType) { conditions.push("s.saved=1 AND s.save_type=?"); params.push(saveType); }
@@ -344,6 +360,13 @@ export const services: AppServices = {
       return article;});
   },
   async getArticle(id,previous) {
+    if(isSyncV3Book(id)){
+      try{
+        const article=await (await openWatchV3Books())?.chapter(id);
+        if(article?.rawContent)article.contentBlocks=await buildArticleBlocksAsync(article.rawContent,article);
+        return article??null;
+      }catch{ return {id,title:previous?.id===id?previous.title:'章节',link:previous?.id===id?previous.link:undefined,content:'',readerBodyState:'failed'}; }
+    }
     appLogger.d('DetailScreen','Load article');
     await init();
     await repairEncodedRssBodies(db,{id:Number(id)});
@@ -365,7 +388,12 @@ export const services: AppServices = {
     article.offlineMediaFailures=offline.failed;
     return article;
   },
-  getOriginalArticle(id) { return originalArticle(id); },
+  async getOriginalArticle(id) {
+    if(!isSyncV3Book(id))return originalArticle(id);
+    const article=await services.getArticle(id);
+    if(!article)throw Error('文章不存在');
+    return article;
+  },
   async addChannel(url) {
     await init();
     const input=normalizeAddChannelUrl(url);
@@ -416,7 +444,7 @@ export const services: AppServices = {
   },
   async refresh(channelId) {
     await init();
-    if(channelId){await refreshChannel(channelId);return;}
+    if(channelId){if(!isSyncV3Book(channelId))await refreshChannel(channelId);return;}
     let firstError:unknown;
     for(const channel of await repo.listChannels()){
       if(channel.url.startsWith("builtin:"))continue;
@@ -424,7 +452,7 @@ export const services: AppServices = {
     }
     if(firstError!==undefined)throw firstError;
   },
-  async markRead(id, read = true) { await init(); await repo.setRead(Number(id), read); },
+  async markRead(id, read = true) { if(isSyncV3Book(id)){await (await openWatchV3Books())?.edit(id,{read});return;}await init(); await repo.setRead(Number(id), read); },
   async toggleSaved(id,saved) { await init(); if(saved === undefined) { const rows=await db.query("SELECT is_saved FROM articles WHERE id=?",[Number(id)]); saved=!rows[0]?.is_saved; } await repo.setSaved(Number(id),saved); },
   async setSaveState(id,type,saved) { await init(); await repo.setSaveState(Number(id),type,saved); },
   async reorderSavedArticles(type,orderedIds) { await init();await repo.reorderSavedItems(type,orderedIds.map(Number)); },

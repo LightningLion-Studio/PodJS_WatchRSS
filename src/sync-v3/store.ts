@@ -4,9 +4,13 @@ import {canonical, type EntityType} from './crypto';
 import type {Intent, Outbox, Projection, SyncStore} from './engine';
 import type {Op} from './http';
 
+type StoredProjection = {envelope: Pick<Projection['envelope'],'entityType'|'entityId'|'revision'|'lastSeq'|'deleted'|'hlc'>;
+  payload: Projection['payload']};
+
 type Database = Pick<SqlDatabase, 'query' | 'transaction'>;
 type Statement = Parameters<Database['transaction']>[0][number];
 const schema = [
+  'CREATE TABLE IF NOT EXISTS sync3_watch_adopted (scope TEXT PRIMARY KEY)',
   'CREATE TABLE IF NOT EXISTS sync3_watch_cursor (scope TEXT PRIMARY KEY, library_id TEXT NOT NULL, seq TEXT NOT NULL)',
   `CREATE TABLE IF NOT EXISTS sync3_watch_entities (
     scope TEXT NOT NULL, stage INTEGER NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
@@ -33,12 +37,32 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
     const [row] = await this.db.query('SELECT library_id,seq FROM sync3_watch_cursor WHERE scope=?', [this.scope]);
     return row ? {libraryId: String(row.library_id), after: String(row.seq)} : undefined;
   }
+  async adopted() {
+    await this.initialize();
+    return !!(await this.db.query('SELECT 1 FROM sync3_watch_adopted WHERE scope=?', [this.scope])).length;
+  }
+  async markAdopted() {
+    await this.initialize();
+    await this.db.transaction([{sql: 'INSERT OR IGNORE INTO sync3_watch_adopted(scope) VALUES (?)', params: [this.scope]}]);
+  }
+  async resumeV2() {
+    if (await this.cursor()) await this.invalidateLegacy();
+  }
+  async books(after = ''): Promise<StoredProjection[]> {
+    await this.initialize();
+    const rows = await this.db.query("SELECT id,value FROM sync3_watch_entities WHERE scope=? AND stage=0 AND kind='book' AND deleted=0 AND id>? ORDER BY id LIMIT 24",
+      [this.scope, after]);
+    return Promise.all(rows.map(async row => await this.cipher.open(this.aad('entity', 'book', String(row.id)), String(row.value)) as StoredProjection));
+  }
   private async upserts(rows: Projection[], stage: 0 | 1): Promise<Statement[]> {
     const result: Statement[] = [];
     for (const row of rows) {
       const {entityType: kind, entityId: id, deleted} = row.envelope;
       const owner = kind === 'book_progress' || kind === 'channel_cursor' ? id : null;
-      const value = await this.cipher.seal(this.aad('entity', kind, id), row);
+      const {revision,lastSeq,hlc} = row.envelope;
+      const value = await this.cipher.seal(this.aad('entity', kind, id), {
+        envelope:{entityType:kind,entityId:id,revision,lastSeq,hlc,deleted},payload:row.payload,
+      });
       result.push({
         sql: 'INSERT OR REPLACE INTO sync3_watch_entities (scope,stage,kind,id,deleted,owner,value) VALUES (?,?,?,?,?,?,?)',
         params: [this.scope, stage, kind, id, Number(deleted), owner, value],
@@ -75,11 +99,17 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
     await this.initialize();
     await this.db.transaction([...await this.upserts(rows, 0), this.cascade(0), this.setCursor(libraryId, after)]);
   }
-  async project(kind: EntityType, id: string): Promise<Projection | undefined> {
+  async project(kind: EntityType, id: string): Promise<StoredProjection | undefined> {
     await this.initialize();
     const [row] = await this.db.query('SELECT value FROM sync3_watch_entities WHERE scope=? AND stage=0 AND kind=? AND id=?',
       [this.scope, kind, id]);
-    return row ? await this.cipher.open(this.aad('entity', kind, id), String(row.value)) as Projection : undefined;
+    return row ? await this.cipher.open(this.aad('entity', kind, id), String(row.value)) as StoredProjection : undefined;
+  }
+  async intent(kind: EntityType, id: string) {
+    await this.initialize();
+    const [row] = await this.db.query('SELECT kind,id,value FROM sync3_watch_outbox WHERE scope=? AND kind=? AND id=? AND legacy_blocked=0',
+      [this.scope, kind, id]);
+    return row ? this.readIntent(row) : undefined;
   }
   async queue(intent: Intent) {
     await this.initialize();

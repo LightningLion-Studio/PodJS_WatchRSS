@@ -1,3 +1,5 @@
+import type {WatchV3Runtime} from '../sync-v3/watch-runtime';
+import type {Status as SyncV3Status} from '../sync-v3/http';
 import type {NoteSyncTimes,SyncProgress} from './sync-progress';
 import {isTransportFailure} from '../network/recovery';
 import type {SyncV2RoundResult} from '../sync-v2/product-start';
@@ -33,9 +35,10 @@ export function followsV2Head(code:string|null|undefined){
   code==='body_channel_source_missing'||code==='body_channel_capacity_pending';
 }
 export type WatchV2Attention='choice_pending'|'cloud_v2_read_only'|'body_channel_write_disabled'|'body_channel_waiting_wifi'|'body_channel_source_missing'|'body_channel_capacity_pending'|'cloud_v2_pending'|'cloud_v2_repo_missing'|'feature_disabled';
-export interface WatchCloudStatus {v2Failure?:true;v2Attention?:WatchV2Attention;resultSequence?:number;restoreProgress?:RestoreProgress;/** A soft deadline after a newly persisted restore unit, not begin/cycle counters. */continuationReady?:boolean;yieldedToWriter?:boolean;ownerChoiceRequired?:boolean;errorCode?:typeof SNAPSHOT_DEFER_CODES[number]|'cloud_host_capability_unavailable'|'cloud_format_upgrade_required'|'library_owner_mismatch'|'cloud_snapshot_progress_stalled'|'cloud_snapshot_unit_capacity';formatEvolution?:{writeV1Enabled:boolean;migrationV1Enabled:false;privateOverlayHeads:number;acceptedOutputObjects:number};formatCompatibility?:CloudCompatibilityStatus;phase:WatchCloudPhase;message:string;usedBytes:number;reservedBytes:number;quotaBytes:number;lastCompletedAt:number;member?:CloudMemberState;retryAtMillis?:number;pendingItems?:number;abandonedItems?:number;retryable?:boolean}
+export interface WatchCloudStatus {syncProtocol?:2|3;v2Failure?:true;v2Attention?:WatchV2Attention;resultSequence?:number;restoreProgress?:RestoreProgress;/** A soft deadline after a newly persisted restore unit, not begin/cycle counters. */continuationReady?:boolean;yieldedToWriter?:boolean;ownerChoiceRequired?:boolean;errorCode?:typeof SNAPSHOT_DEFER_CODES[number]|'cloud_host_capability_unavailable'|'cloud_format_upgrade_required'|'sync_upgrade_required'|'library_owner_mismatch'|'cloud_snapshot_progress_stalled'|'cloud_snapshot_unit_capacity';formatEvolution?:{writeV1Enabled:boolean;migrationV1Enabled:false;privateOverlayHeads:number;acceptedOutputObjects:number};formatCompatibility?:CloudCompatibilityStatus;phase:WatchCloudPhase;message:string;usedBytes:number;reservedBytes:number;quotaBytes:number;lastCompletedAt:number;member?:CloudMemberState;retryAtMillis?:number;pendingItems?:number;abandonedItems?:number;retryable?:boolean}
 export interface CloudSession {
  userId:string;deviceId:string;displayName:string;
+ syncV3?:Pick<WatchV3Runtime,'route'|'sync'> & {store:Pick<WatchV3Runtime['store'],'resumeV2'>};
  changes?:CloudChangeDetection;prepareRestore?():Promise<void>;
  restoreCheckpoint?:{receipt?:(id:number)=>void;guardVersion?:string;stalled?:(value:boolean)=>void;readBatch?:<T>(action:()=>Promise<T>)=>Promise<T>;assertCurrent?:()=>Promise<void>;state:WatchCloudStateStore;cache:WatchCloudCache;codec:WatchCloudCodec};
  client:Partial<Pick<WatchCloudClient,'recordsHead'|'refreshR48WriteGate'|'r48WriteEnabled'|'requiredFeatures'>>&Pick<WatchCloudClient,'setEpoch'|'setContentGeneration'|'registerDevice'|'bootstrap'|'snapshotHeads'|'snapshot'|'download'|'acknowledge'|'resolveRssSource'|'reserveSnapshot'|'completeSnapshot'>;
@@ -54,7 +57,7 @@ export interface CloudSyncPorts {
  snapshotDiagnostic?:(value:string)=>void;
  /** 26.4 P6-10: v1 account and keys verified ready. Only set when the Sync v2 product switch is on. */
  primaryV2?:boolean;
- syncV2?:(expectedScope?:string)=>Promise<SyncV2RoundResult|null>;
+ syncV2?:(expectedScope?:string, migrationStatus?:SyncV3Status)=>Promise<SyncV2RoundResult|null>;
  keysReady?:(event:{userId:string;deviceId:string;keys:{currentKeyVersion(userId:string):Promise<number>;accountKey(userId:string,version?:number):Promise<Uint8Array|undefined>};syncV2:unknown;bootstrap:import('./types').CloudBootstrap})=>void|Promise<void>;
  recordDiagnostic?:(value:string)=>void;
  formatDiagnostic?:(value:string)=>void;
@@ -69,6 +72,7 @@ function headValid(h:CloudSnapshotHead){if(!/^[A-Za-z0-9-]{1,128}$/.test(h.id)||
 const headsToken=(heads:CloudSnapshotHead[],recordsFormat:number)=>JSON.stringify([recordsFormat,[...heads].sort((a,b)=>a.sourceDeviceId<b.sourceDeviceId?-1:a.sourceDeviceId>b.sourceDeviceId?1:0).map(h=>[h.sourceDeviceId,h.id,h.manifestSha256,h.deviceSequence])]);
 const sameRecord=(a:Record<string,unknown>,b:Record<string,unknown>)=>Object.keys(a).length===Object.keys(b).length&&Object.keys(a).every(k=>a[k]===b[k]);
 export class WatchCloudSyncService {
+ private migrationStatus?:SyncV3Status;
  private failureStage:CloudSyncFailureStage='lease_acquire';
  private durableProgress=false;private continuationExpected=false;private transportFailed=false;
  private recordFailure?:{code:string;stage:RecordFailureStage;category:CloudFormatFailure};
@@ -159,6 +163,7 @@ export class WatchCloudSyncService {
    this.ports.progress?.start(note);
    this.runEpoch=epoch;this.completion=undefined;this.networkFailure=false;this.durableProgress=false;this.continuationExpected=false;this.transportFailed=false;this.failureStage='lease_acquire';
    this.value={...this.value,restoreProgress:undefined,continuationReady:false,yieldedToWriter:false};
+   this.migrationStatus=undefined;
    this.budget=new CloudSyncBudget(this.ports.now);this.recordFailure=undefined;
    const prepared=await this.ports.exclusive(async()=>{
     const ready=await this.recover(manual,mode,expectedScope);
@@ -167,10 +172,11 @@ export class WatchCloudSyncService {
    });
    if(!this.ports.primaryV2)return prepared;
    if(!prepared||epoch!==this.statusEpoch)return false;
+   if(this.value.syncProtocol===3){headObserved=true;return true;}
    this.ports.progress?.stage('compare');
    this.failureStage='sync_v2';
    this.budget.check();
-   const result=await this.ports.syncV2?.(expectedScope);
+   const result=await this.ports.syncV2?.(expectedScope,this.migrationStatus);
    if(epoch!==this.statusEpoch)return false;
    if(!result)throw Error('cloud_v2_start_unavailable');
    if(result.completionError){
@@ -183,6 +189,11 @@ export class WatchCloudSyncService {
    return true;
   }).catch(original=>{const error=cloudSyncFailure(original,this.failureStage);this.failureStage=cloudFailureStage(error,this.failureStage);failure=cloudFormatFailure(error);const diagnostic=JSON.parse(recordFailureDiagnostic(error));failureCode=diagnostic.code;failureMethod=diagnostic.method;failureStatus=diagnostic.status;const cleanup=(error as {cleanupCode?:unknown})?.cleanupCode;if(typeof cleanup==='string'&&JSON.parse(recordFailureDiagnostic(Error(cleanup))).code!=='unclassified')cleanupCode=cleanup;if(epoch!==this.statusEpoch)return false;
   if(confirmed)return true;
+  if((original as {status?:number})?.status===426&&(original as {code?:string})?.code!=='cloud_format_upgrade_required'){
+   this.value={...this.value,errorCode:'sync_upgrade_required',retryable:false,retryAtMillis:undefined};
+   this.set('error','请升级腕上RSS以继续云同步');
+   return false;
+  }
   if(this.ports.primaryV2&&(this.failureStage==='sync_v2'||isTransportFailure(original)||failure==='timeout')&&failure!=='suspended'&&!isLibraryOwnerMismatch(original)){
    this.failV2(original,undefined,v2Chunked);
    return false;
@@ -228,7 +239,7 @@ export class WatchCloudSyncService {
   this.ports.progress?.stage('keys');
   this.failureStage='bootstrap';let bootstrap=await s.client.bootstrap();await current();
   const continueWithAnnouncement=async(boot:typeof bootstrap)=>{
-   if(boot.syncV2)return true;
+   if(boot.syncV2||s.syncV3&&boot.devices.some(device=>device.deviceId===s.deviceId&&!device.revokedAt))return true;
    await this.ports.keysReady?.({userId:s.userId,deviceId:s.deviceId,keys:s.keys,syncV2:boot.syncV2,bootstrap:boot});
    if(!this.ports.primaryV2)return true;
    this.completion=undefined;
@@ -240,7 +251,7 @@ export class WatchCloudSyncService {
   s.client.setEpoch(bootstrap.libraryEpoch);s.client.setContentGeneration(content.contentGeneration);
   let changeRead:CloudChangeRead|undefined,changeContext='',checkedHeads:CloudSnapshotHead[]|undefined,checkedRecordsFormat:number|undefined,checkedRecordsRevision:string|undefined,remoteSame=false,remoteVerifiedAt:number|undefined;
   const probeDevice=bootstrap.devices.find(d=>d.deviceId===s.deviceId);
-  if(!(this.ports.primaryV2&&bootstrap.syncV2)&&s.changes&&s.client.recordsHead&&probeDevice&&!probeDevice.revokedAt&&!forceContentReset&&!freshPlan){
+  if(!this.ports.primaryV2&&s.changes&&s.client.recordsHead&&probeDevice&&!probeDevice.revokedAt&&!forceContentReset&&!freshPlan){
    try{
     idleHit(80);changeContext=JSON.stringify([bootstrap.libraryEpoch,content.contentGeneration,content.contentEmpty,content.contentClearedAt,full,mode,bootstrap.keyVersionFloor,bootstrap.keyCommitments,bootstrap.keyEnvelopes.map(e=>[e.id,e.envelope.keyVersion]),probeDevice.attestationKeyVersion??null,probeDevice.publicKeySpki,probeDevice.attestation,bootstrap.member.plan,bootstrap.member.readable,bootstrap.member.writable,bootstrap.member.active]);
     changeRead=await s.changes.read(changeContext);checkedHeads=await s.client.snapshotHeads();checkedHeads.forEach(headValid);
@@ -257,7 +268,7 @@ export class WatchCloudSyncService {
     idleHit(82);
    }catch(error){await current();if(contentRecovery(error)==='upgrade')throw error;idleHit(84);changeRead=undefined;checkedHeads=undefined;checkedRecordsFormat=undefined;remoteSame=false;remoteVerifiedAt=undefined;}
   }
-  if(!(this.ports.primaryV2&&bootstrap.syncV2)){
+  if(!this.ports.primaryV2){
   await s.prepareRestore?.();
   const changedEpoch=await s.state.acceptEpoch(bootstrap.libraryEpoch);if(changedEpoch){await s.invalidate?.();this.set('waiting-approval','资料库已重置，请重新批准',bootstrap.member);return false;}
   const previousGeneration=await s.state.contentGeneration();
@@ -286,6 +297,30 @@ export class WatchCloudSyncService {
   if(this.ports.primaryV2){
    this.failureStage='sync_v2';
    await this.ports.keysReady?.(event);
+   const route=member.readable?await s.syncV3?.route():undefined;
+   await current();
+   if(route&&route.track!=='v2')this.usageRefresh=undefined;
+   if(route?.track==='fenced'){
+    this.value={...this.value,syncProtocol:3,retryable:true,retryAtMillis:(this.ports.now??Date.now)()+Math.max(1000,route.status.migration?.retryAfterMillis??5000)};
+    this.set('waiting','云端正在迁移资料，稍后自动继续',member);
+    return false;
+   }
+   if(route?.track==='v3'){
+    this.value={...this.value,syncProtocol:3};
+    this.set('downloading','正在同步云端资料',member);
+    await s.syncV3!.sync(route.status);
+    await current();
+    await this.ports.onChanged?.();
+    this.set('complete','云同步完成',member);
+    return true;
+   }
+   if(route?.track==='v2')await s.syncV3!.store.resumeV2();
+   this.value={...this.value,syncProtocol:2};
+   if(!bootstrap.syncV2){
+    this.failV2(Error('cloud_v2_not_announced'),member);
+    return false;
+   }
+   this.migrationStatus=route?.status.migrationState==='not_started'?route.status:undefined;
    this.set('registering','正在同步云端资料',member);
    return true;
   }

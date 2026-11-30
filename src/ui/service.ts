@@ -66,6 +66,10 @@ export type AddChannelPreview =
 export interface AppServices {
   readAccountStatus():Promise<import('../account/status.ts').AccountStatusSnapshot|null>;
   subscribeAccountStatus(listener:(change?:import('../account/status.ts').AccountStatusChange)=>void):()=>void;
+  syncV3ReadingProgress?: {
+    load(id:string):Promise<import('../reader/types').ReadingProgress>;
+    saveSnapshot(id:string,value:import('../reader/types').ReadingProgress):Promise<void>;
+  };
   readingProgress?: Pick<import("../reader/progress.ts").ReadingProgressStore,"load"|"save">;
   retryOfflineMedia?(id:string):Promise<{available:Record<string,string>;failed:number}>;
   readSummaryUsage?():Promise<import("../llm/usage.ts").UsageSnapshot>;
@@ -90,7 +94,7 @@ export interface AppServices {
   deleteArticle(id: string): Promise<void>;
   listArticles(query?: ArticleQuery): Promise<Article[]>;
   /** Directory metadata only; never reads chapter bodies. */
-  listNovelChapters?(source:string):Promise<import("../reader/novel.ts").NovelChapter[]>;
+  listNovelChapters?(source:string,around?:string):Promise<import("../reader/novel.ts").NovelChapter[]>;
   searchArticles?(channelId:string,keyword:string):Promise<Article[]>;
   getArticle(id: string, previous?: Article | null): Promise<Article | null>;
   getOriginalArticle(id: string): Promise<Article>;

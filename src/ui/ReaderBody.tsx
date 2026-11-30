@@ -1,3 +1,4 @@
+import {isSyncV3Book} from '../sync-v3/book-id';
 import {onMemoryTrim,memoryPressureLevel} from '@podjs/framework/memory';
 import {WindowedReaderDocument,needsReaderWindows} from '../reader/windowed-document';
 import {rectInsideCircle} from "./safe-qr-layout.ts";
@@ -70,6 +71,7 @@ function ReaderBodyImpl(props:{
   fitRoundText?:boolean;
   touchOrigin?:{left:number;top:number};
   onMoving?:(moving:boolean)=>void;
+  syncV3ReadingProgress?:import('./service').AppServices['syncV3ReadingProgress'];
   progressStore?:Pick<ReadingProgressStore,"load"|"save">;
   imported?:{handle:ImportedTextHandle;read:(index:number)=>Promise<string|null>};
   onImportedError?:()=>void;
@@ -249,7 +251,15 @@ function ReaderBodyImpl(props:{
   const scroller=createScroller({max});
   const controller=new AutoScrollController(0,offset=>scroller.scrollTo(offset,{immediate:true}));
   const [playing,setPlayingState]=createSignal(false),[restored,setRestored]=createSignal(false),[feedback,setFeedback]=createSignal("");
-  const store=new LifecycleReadingProgressStore(props.progressStore??new ReadingProgressStore({get:async key=>kv.get<string>(key)??null,set:async(key,value)=>{kv.set(key,value);}}),kv);
+  const localProgress=props.progressStore??new ReadingProgressStore({get:async key=>kv.get<string>(key)??null,set:async(key,value)=>{kv.set(key,value);}});
+  const store=new LifecycleReadingProgressStore<string>({
+    load:id=>isSyncV3Book(id)&&props.syncV3ReadingProgress?props.syncV3ReadingProgress.load(id):localProgress.load(Number(id)),
+    saveSnapshot:(id,value)=>{
+      if(isSyncV3Book(id)&&props.syncV3ReadingProgress)return props.syncV3ReadingProgress.saveSnapshot(id,value);
+      const local=localProgress as typeof localProgress & Partial<Pick<ReadingProgressStore,'saveSnapshot'>>;
+      return local.saveSnapshot?local.saveSnapshot(Number(id),value):local.save(Number(id),value.offset,value.progress,value.textAnchor,value.importedAnchor);
+    },
+  },kv);
   const writes=new ReadingProgressWriteQueue();
   let initialBookProgress:Awaited<ReturnType<typeof store.load>>|undefined;
   const [lastManualScroll,setLastManualScroll]=createSignal(-Infinity);
@@ -307,7 +317,7 @@ function ReaderBodyImpl(props:{
     const value=currentProgress();if(!value)return writes.flush();
     const {offset}=value;
     lastOffset=offset;lastSavedPage=props.pageMode?bookPage()?.anchor:undefined;lastSave=value.updatedAt;
-    const task=writes.enqueue(store.prepareSave(Number(props.articleId),value));
+    const task=writes.enqueue(store.prepareSave(props.articleId,value));
     void task.catch(error=>{if(lastOffset===offset)lastOffset=-1;if(!disposed)props.onError(String(error));});return task;
   };
   // After the last input the host can sleep. Arm one trailing save for a dirty
@@ -324,7 +334,7 @@ function ReaderBodyImpl(props:{
   };
   const removeCheckpoint=onLifecycleCheckpoint(()=>{
     const value=currentProgress();
-    if(value)store.checkpoint(Number(props.articleId),value);
+    if(value)store.checkpoint(props.articleId,value);
   });
   const setPlaying=(value:boolean,notify=true)=>{
     resetPageClock();
@@ -467,7 +477,7 @@ function ReaderBodyImpl(props:{
   };
   createEffect(()=>{prepared();untrack(restoreProgress);});
   onMount(()=>{
-    void store.load(Number(props.articleId)).then(async progress=>{
+    void store.load(props.articleId).then(async progress=>{
       if(disposed)return;
       initialBookProgress=props.pageMode?progress:undefined;
       if(imported){

@@ -1,4 +1,4 @@
-import handler from '../../src/cloud/background';
+import legacyHandler from './legacy-background-fixture';
 import {tmpdir} from 'node:os';
 
 import {test,expect} from 'bun:test';
@@ -18,8 +18,14 @@ export const workerMethods=javaHostMethods(workerSource);
 test('tree-shaken background source and host-port requests fit the Java closed METHODS set',async()=>{
  const output=mkdtempSync(join(tmpdir(),'wrss-host-contract-'));try{
  const artifact=(await buildBackground({cloud:root+'/src/cloud/background.ts'},output)).cloud!;
- const sources=[{path:root+'/src/cloud/host-ports.ts',text:readFileSync(root+'/src/cloud/host-ports.ts','utf8')},{path:join(output,artifact.file),text:readFileSync(join(output,artifact.file),'utf8')}],required=literalHostMethods(sources),outer=new Set(JSON.parse(readFileSync(root+'/pod.config.json','utf8')).backgroundServices as string[]);
- expect(sources.some(s=>s.path.endsWith('/cloud/host-ports.ts'))).toBe(true);expect(sources[1]!.text).toContain('crypto.verifyP256');
+ const sourcePaths=['src/cloud/host-ports.ts','src/cloud/background-v2.ts'];
+ // Keep the actual v2/v3 artifact for the size gate, and preserve adapter names
+ // for the source inspector after identifier minification in the CLI build.
+ const readable=await Bun.build({entrypoints:[root+'/src/cloud/background.ts'],target:'browser',format:'iife'});
+ expect(readable.success).toBe(true);
+ const sources=[...sourcePaths.map(file=>({path:root+'/'+file,text:readFileSync(root+'/'+file,'utf8')})),
+  {path:root+'/worker.js',text:await readable.outputs[0]!.text()}],required=literalHostMethods(sources),outer=new Set(JSON.parse(readFileSync(root+'/pod.config.json','utf8')).backgroundServices as string[]);
+ expect(readFileSync(join(output,artifact.file),'utf8')).toContain('crypto.verifyP256');
  expect(required.has('runtime.delay')).toBe(true);expect(required.has('crypto.verifyP256')).toBe(true);expect(required.has('sql.transaction')).toBe(true);
  const inner=[...required].filter(m=>!outer.has(m));
  expect(inner.filter(m=>!workerMethods.has(m))).toEqual([]);
@@ -43,7 +49,7 @@ test('capability code, canonical records-failed event and fixed method survive c
 test('capability rejection before service initialization is diagnosed and never becomes gate success',async()=>{
  for(const denied of ['app.buildInfo','secure.get']){
   const lines:string[]=[],calls:string[]=[];
-  const result=await handler({appId:'fixture',taskId:'watchrss-cloud-sync',deadlineMs:Date.now()+300000,payload:null,isCancelled:()=>false,request:async(route,args:any)=>{
+  const result=await legacyHandler({appId:'fixture',taskId:'watchrss-cloud-sync',deadlineMs:Date.now()+300000,payload:null,isCancelled:()=>false,request:async(route,args:any)=>{
    if(route==='kv.get')return {exists:true,value:{oobeSeenVersion:3,privacyPolicyAgreedVersion:2}};
    expect(route).toBe('cloud.host');calls.push(args.method);if(args.method===denied)throw Error('permission_denied');if(args.method==='log.append'){lines.push(args.args.text);return {};}
    if(args.method==='app.buildInfo')return {debugBuild:false};throw Error('unexpected preflight call');

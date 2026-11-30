@@ -1,18 +1,29 @@
+import {bodyObjectName, carrierBodyRevision, prepareCarrier} from '../../src/sync-v2/body-channel-codec';
+import type {SigningPort} from '../../src/sync-v2/signing';
+import {WatchV3Books} from '../../src/sync-v3/book-reader';
+import {WatchCloudCodec} from '../../src/cloud/codec';
+import {WatchCloudSyncService} from '../../src/cloud/service';
+import {fixture as cloudFixture} from '../cloud/service-fixture';
+import {enabled} from '../cloud/k2-crypto';
+import {routeWatchSync} from '../../src/sync-v3/round';
+import {v2MetadataIntents, type V2MetadataRow} from '../../src/sync-v3/v2-migration-source';
+import {encodeCatalogPage} from '../../src/sync-v3/catalog';
+import {blobIdentity, catalogGzip, cid, sealManifest, sealRecord, type BlobKind} from '../../src/sync-v3/wrc3';
 import type {HttpResponse} from '../../src/cloud/types';
 import {Database} from 'bun:sqlite';
 import {expect, test} from 'bun:test';
 import {hex, unhex} from '@podjs/framework/crypto';
 import {bluetoothCapability, encodeFrame, FrameType, haveChunks, receiveWrb3, type BlockCache} from '../../src/sync-v3/bluetooth';
 import {WatchBlockCache} from '../../src/sync-v3/block-cache';
-import {b64url, canonical, concat, context, sealOp, text, u32, unb64url, utf8, view} from '../../src/sync-v3/crypto';
+import {b64url, canonical, concat, context, openOp, sealOp, text, u32, unb64url, utf8, view} from '../../src/sync-v3/crypto';
 import {DemandReader} from '../../src/sync-v3/demand';
 import {flushOps, SyncV3Pull, type Intent} from '../../src/sync-v3/engine';
-import {splitOps, SyncV3Error, SyncV3Http, type Status} from '../../src/sync-v3/http';
+import {splitOps, SyncV3Error, SyncV3Http, type Entity, type Status} from '../../src/sync-v3/http';
 import {migrateWatchMetadata} from '../../src/sync-v3/migration';
 import {WatchSyncRound} from '../../src/sync-v3/round';
 import {WatchSyncV3Store} from '../../src/sync-v3/store';
 import {readHeader} from '../../src/sync-v3/wrc3';
-import {crypto} from './crypto-fixture';
+import {crypto, snapshotCrypto} from './crypto-fixture';
 import fixture from './golden-vectors-v3.json';
 
 const vectors = Object.fromEntries(fixture.vectors.map(v => [v.id, v])) as Record<string, {input: any; expected: any}>;
@@ -78,7 +89,7 @@ test('410 bootstraps all pages, prunes clean extras, cascades owners and preserv
   const sql = new Database();
   try {
     const store = new WatchSyncV3Store(database(sql), 'test', cipher, async () => new Uint8Array());
-    const entity = async (entityType: 'book' | 'book_progress' | 'folder', entityId: string, lastSeq: string, deleted = false) => {
+    const entity = async (entityType: 'book' | 'book_progress' | 'channel' | 'channel_cursor' | 'folder', entityId: string, lastSeq: string, deleted = false) => {
       const route = {entityId, entityType, hlc, opId: 'f1234567-0000-4000-8000-123456789000', keyVersion: 1,
         salt: b64url(await crypto.random(16)), nonce: b64url(await crypto.random(12))};
       return {...await sealOp(ctx, route, {deleted}), revision: '1', lastSeq, deleted};
@@ -88,12 +99,14 @@ test('410 bootstraps all pages, prunes clean extras, cascades owners and preserv
     await store.queue({...intent, entityId: clean.entityId});
     const child = await entity('book_progress', 'book', '2');
     const parent = await entity('book', 'book', '3', true);
+    const channelState = await entity('channel_cursor', 'channel', '4');
+    const channelTombstone = await entity('channel', 'channel', '5', true);
     const observed: string[] = [];
     const pull = new SyncV3Pull(ctx, {
       async bootstrap(cursor) {
         observed.push('bootstrap:' + cursor);
-        return {libraryId: id, snapshotSeq: '3', hasMore: !cursor, nextCursor: cursor ? null : 'page2',
-          entities: cursor ? [parent] : [child]};
+        return {libraryId: id, snapshotSeq: '5', hasMore: !cursor, nextCursor: cursor ? null : 'page2',
+          entities: cursor ? [parent,channelTombstone] : [child,channelState]};
       },
       async updates(after) {
         observed.push('updates:' + after);
@@ -102,9 +115,10 @@ test('410 bootstraps all pages, prunes clean extras, cascades owners and preserv
       },
     }, store);
     await pull.pull(status);
-    expect(observed).toEqual(['updates:1','bootstrap:undefined','bootstrap:page2','updates:3']);
+    expect(observed).toEqual(['updates:1','bootstrap:undefined','bootstrap:page2','updates:5']);
     expect(await store.project('folder','extra')).toBeUndefined();
     expect(await store.project('book_progress','book')).toBeUndefined();
+    expect(await store.project('channel_cursor','channel')).toBeUndefined();
     expect((await store.project('book','book'))?.envelope.deleted).toBe(true);
     expect((await store.pending()).map(row => row.entityId)).toEqual(['extra']);
     expect(await store.cursor()).toEqual({libraryId: id, after: '5'});
@@ -316,4 +330,229 @@ test('book_progress accepts 256 KiB and the Op batch keeps the 480 KiB and 64 it
   expect(utf8(canonical({ops: [medium, medium]})).length).toBeLessThan(512 * 1024);
   expect(splitOps([medium, medium]).map(batch => batch.length)).toEqual([1,1]);
   await expect(sealOp(ctx, route, {fill: fill + 'x'})).rejects.toThrow('entity_too_large');
+});
+
+test('the foreground service uses v2, active v3, and authenticated rollback with terminal 426', async () => {
+  const f = await cloudFixture(), sql = new Database();
+  try {
+    const boot = f.client.bootstrap.bind(f.client);
+    const store = new WatchSyncV3Store(database(sql), 'service', cipher, async () => { throw Error('unexpected body'); });
+    let state: Status['migrationState'] = 'not_started', v2 = 0, upgrade = false, announce = true;
+    f.client.bootstrap = async () => ({...await boot(), ...(announce ? {syncV2: {algorithm:'ES256',receiptKeyId:'a'.repeat(32),receiptSigningPublicKey:'fixture'}} : {})});
+    const api = new SyncV3Http({request: async req => {
+      const path = req.url.split('/v3')[1];
+      if (path === '/status') return upgrade ? {status:426, headers:{}, body:new Uint8Array()} : {
+        status:200,headers:{},body:utf8(canonical({...status, migrationState:state,libraryId:state==='v3_ready'?id:null})),
+      };
+      expect(v2).toBe(1);
+      expect(req.headers['X-WatchRSS-Library-Id']).toBe(id);
+      const page = path.startsWith('/bootstrap') ? {libraryId:id,snapshotSeq:'5',hasMore:false,entities:[]} :
+        {libraryId:id,nextAfter:'5',hasMore:false,ops:[]};
+      return {status:200,headers:{},body:utf8(canonical(page))};
+    }}, 'https://sync.example',async()=>({token:'test',deviceId:'watch'}));
+    const service = new WatchCloudSyncService({
+      primaryV2:true, open:async()=>({...f.session,syncV3:{
+        route:()=>routeWatchSync(ctx,api,store),store,
+        sync: async meta => { await store.markAdopted(); await new SyncV3Pull(ctx,api,store).pull(meta); },
+      }}),
+      syncV2:async()=>{v2++;return {completionError:null};},
+      exclusive:work=>work(), network:async()=>f.network,hash:snapshotCrypto.sha256,uuid:async()=>id,
+    },enabled);
+    expect(await service.syncNow()).toBe(true);
+    expect(service.status.syncProtocol).toBe(2);
+    state='v3_ready';
+    announce=false;
+    expect(await service.syncNow()).toBe(true);
+    expect(service.status.syncProtocol).toBe(3);
+    expect(await store.cursor()).toEqual({libraryId:id,after:'5'});
+    expect(v2).toBe(1);
+    state='not_started';
+    announce=true;
+    expect(await service.syncNow()).toBe(true);
+    expect(await store.cursor()).toBeUndefined();
+    expect(v2).toBe(2);
+    upgrade=true;
+    expect(await service.syncNow()).toBe(false);
+    expect(service.status).toMatchObject({phase:'error',errorCode:'sync_upgrade_required',retryable:false,message:'请升级腕上RSS以继续云同步'});
+    expect(v2).toBe(2);
+  } finally { sql.close(); }
+});
+
+test('server-elected metadata driver imports a legacy pointer and compressed reading state without uploading book bytes', async () => {
+  const carrier = 'a'.repeat(32), bookId = 'b'.repeat(64), sourceHash = 'c'.repeat(64);
+  const sequence: Entity[] = [];
+  let calls: string[] = [], higherPriority = true;
+  const source = {
+    followHead: async (fence: {commitOid: string|null}) => { expect(fence.commitOid).toBe('commit:test'); },
+    async *metadataBlobs(){},
+    intents: () => v2MetadataIntents(ctx, 1, auth.watchDeviceId, (async function*():AsyncGenerator<V2MetadataRow>{
+      yield {kind:'book-reading',id:bookId+':1',deleted:false,value:{bookId,chapterIndex:1,isRead:true,
+        readingProgressMicros:500000,readingPositionBytes:40,readingPositionChangedAt:100}};
+      yield {kind:'book',id:bookId,deleted:false,value:{title:'V2',bookId,chapterCount:1000,deletedChapters:[],deletionClock:0},
+        legacy:{carrierId:carrier,sourceHash,packageBytes:2000}};
+    })()),
+  };
+  const api = new SyncV3Http({request: async req => {
+    const path=req.url.split('/v3')[1];
+    calls.push(path);
+    let value: unknown;
+    if(path==='/migration/begin') value=higherPriority?{status:'deferred',driverPlatform:'phone'}:{status:'granted',libraryId:id};
+    else if(path==='/migration/fence')value={libraryId:id,commitOid:'commit:test',serverRevision:'1',importMode:'head',fenceDeadlineMs:5000};
+    else if(path==='/migration/import'){
+      const {ops}=JSON.parse(text(req.body!));
+      for(const op of ops)sequence.push({...op,revision:'1',lastSeq:String(sequence.length+1)});
+      value={headSeq:'2',results:ops.map((op:Entity)=>({opId:op.opId,status:'applied',newVersion:'1',seq:'1'}))};
+    }else if(path.startsWith('/bootstrap'))value={libraryId:id,snapshotSeq:'2',hasMore:false,entities:sequence};
+    else if(path==='/migration/activate'){
+      expect(JSON.parse(text(req.body!))).toEqual({expected:{entities:{book:1,book_progress:1},refs:0,legacyRefs:1}});
+      value={status:'active',libraryId:id};
+    }else throw Error(path);
+    return {status:200,headers:{},body:utf8(canonical(value))};
+  }},'https://sync.example',async()=>({token:'test',deviceId:'watch'}));
+  const power={enabled:true,charging:false,batteryPercent:60,v2Busy:false};
+  const notStarted={...status,migrationState:'not_started' as const};
+  expect(await migrateWatchMetadata(ctx,api,notStarted,source,power,()=>1000)).toBe('deferred');
+  expect(calls).toEqual(['/migration/begin']);
+  calls=[];
+  higherPriority=false;
+  expect(await migrateWatchMetadata(ctx,api,notStarted,source,power,()=>1000)).toBe('active');
+  expect(calls).toEqual(['/migration/begin','/migration/fence','/migration/import','/bootstrap?limit=20','/migration/activate']);
+  expect(sequence[0]).toMatchObject({entityType:'book',legacyCarrierIds:[carrier]});
+  expect(await openOp(ctx,sequence[0])).toMatchObject({legacyBody:{carrierId:carrier,packageBytes:2000},
+    sourceHash,bodyManifestCid:null,catalogCid:null});
+  expect(await openOp(ctx,sequence[1])).toMatchObject({bookId,readMaxOrdinal:1,extraRead:[],currentOrdinal:1,currentProgressMicros:500000});
+});
+
+async function bookBlob(kind: BlobKind, pages: Uint8Array[]) {
+  const plain=concat(...pages), hash=await crypto.sha256(plain);
+  const identity=await blobIdentity(ctx,1,kind,hash), compressed=kind==='catalog';
+  const records=await Promise.all(pages.map((page,i)=>sealRecord(ctx,1,identity,i,plain.length,page,compressed?catalogGzip(page):undefined)));
+  const wire=concat(...records), segmentCid=await cid(ctx,wire);
+  const manifest=await sealManifest(ctx,1,identity,{version:3,blobKind:kind,blobId:hex(identity.id),
+    chunkCount:pages.length,chunkPlainSize:65536,chunksPerSegment:2,compressed,plainSha256:hex(hash),plainTotalBytes:plain.length,
+    segments:[{cid:segmentCid,chunkStart:0,chunkCount:pages.length,wireBytes:wire.length,
+      ...(compressed?{chunkWireLens:records.map(record=>record.length)}:{})}]});
+  return {records,wire,segmentCid,manifest,manifestCid:await cid(ctx,manifest),identity};
+}
+
+test('the shelf pages the catalog and the reader consumes the exact WRC3 record received over WRB3',async()=>{
+  const sql=new Database();
+  try{
+    const chapters=Array.from({length:101},(_,i)=>utf8(canonical({chapterIndex:i+1,title:'Chapter '+(i+1),
+      contentText:'正文 '+(i+1),contentHtml:null,url:''})+'\n'));
+    let offset=0;
+    const entries=chapters.map((part,i)=>{
+      const entry={ordinal:i+1,title:'Chapter '+(i+1),byteOffset:offset,byteLength:part.length};
+      offset+=part.length;
+      return entry;
+    });
+    const body=await bookBlob('book_body',[concat(...chapters)]);
+    const catalog=await bookBlob('catalog',[encodeCatalogPage(entries.slice(0,100),false),encodeCatalogPage(entries.slice(100),true)]);
+    const files=new Map<string,Uint8Array>();
+    const makeCache=()=>new WatchBlockCache(database(sql),{read:async path=>files.get(path),
+      writeAtomic:async(path,wire)=>{files.set(path,wire.slice());},remove:async path=>{files.delete(path);}},'reader');
+    const control=(payload:unknown)=>encodeFrame({type:FrameType.Control,flags:0,streamId:1,payload:utf8(canonical(payload))});
+    const record=body.records[0], blobId=hex(body.identity.id);
+    const input=concat(
+      control({action:'AUTH_HELLO',accountId:ctx.accountId,deviceId:auth.phoneDeviceId,keyVersion:1,sessionId:auth.sessionId,nonce:auth.phoneNonce}),
+      control({action:'AUTH_PROOF',proof:vectors['TV-08'].expected.phoneProofB64u}),
+      control({action:'v3.haveChunks',blobId,chunkCount:1,wantRange:[0,0]}),
+      encodeFrame({type:FrameType.Chunk,flags:1,streamId:1,payload:concat(u32(8),await crypto.sha256(record),record)}));
+    let at=0;
+    await receiveWrb3({
+      read:async max=>{if(at>=input.length)return null;const slice=input.subarray(at,at+max);at+=slice.length;return slice;},
+      write:async()=>{},close:async()=>{},
+    },context({...crypto,random:async()=>unhex(auth.watchNonce),encrypt:async()=>{throw Error('WRB3 re-encrypted');}},
+      ctx.accountId,ctx.readKey),auth.watchDeviceId,makeCache());
+
+    const ranges:string[]=[];
+    const api=new SyncV3Http({request:async (req):Promise<HttpResponse>=>{
+      const digest=req.url.split('/').at(-1);
+      if(digest===catalog.manifestCid)return {status:200,headers:{},body:catalog.manifest};
+      if(digest===body.manifestCid)return {status:200,headers:{},body:body.manifest};
+      expect(digest).toBe(catalog.segmentCid); // A body Range would fail this assertion.
+      const range=req.headers.Range;
+      ranges.push(range);
+      const [first,last]=range.slice(6).split('-').map(Number);
+      return {status:206,headers:{'content-range':'bytes '+first+'-'+last+'/'+catalog.wire.length},body:catalog.wire.subarray(first,last+1)};
+    }},'https://sync.example',async()=>({token:'test',deviceId:'watch'}));
+    const store=new WatchSyncV3Store(database(sql),'reader',cipher,async()=>{throw Error('unexpected upload');});
+    const payload={title:'Range book',chapterCount:101,bodyManifestCid:body.manifestCid,catalogCid:catalog.manifestCid};
+    const book='a'.repeat(64);
+    const envelope=await sealOp(ctx,{entityId:book,entityType:'book',hlc,opId:'f1234567-0000-4000-8000-123456789000',
+      keyVersion:1,salt:b64url(await crypto.random(16)),nonce:b64url(await crypto.random(12))},payload);
+    await store.apply(id,'1',[{envelope:{...envelope,revision:'1',lastSeq:'1',deleted:false},payload}]);
+    const books=new WatchV3Books({context:ctx,api,store},async()=>{throw Error('unexpected file request');},
+      makeCache(),new WatchCloudCodec(snapshotCrypto,{require(){}}),auth.watchDeviceId,async()=>{},()=>{});
+    expect((await books.shelf())[0]).toMatchObject({id:'sync3:'+book,title:'Range book'});
+    expect((await books.directory(book,0,1))[0].title).toBe('Chapter 1');
+    expect((await books.directory(book,100,1))[0].title).toBe('Chapter 101');
+    expect(await books.chapter('sync3:'+book+':101')).toMatchObject({title:'Chapter 101',content:'正文 101'});
+    expect(new Set(ranges)).toEqual(new Set(['bytes=0-'+(catalog.records[0].length-1),
+      'bytes='+catalog.records[0].length+'-'+(catalog.wire.length-1)]));
+    expect(await makeCache().get(blobId,0)).toEqual(record);
+    books.close();
+  }finally{sql.close();}
+});
+
+test('shelf and reader consume an independent v2 carrier and discard it on library_changed',async()=>{
+  const sql=new Database();
+  try {
+    const book='d'.repeat(64),entityKey='e'.repeat(64),scope={repoId:'0'.repeat(32),libraryEpoch:'1',contentGeneration:'2'};
+    const url='https://watchrss.local/import-txt-novel/carrier';
+    const raw=utf8(canonical({format:'watchrss-book',version:1,title:'Old book',chapterCount:1,kind:'txt',sourceUrl:url})+'\n'+
+      canonical({chapterIndex:1,title:'Old chapter',contentText:'旧载体正文',contentHtml:null,url:url+'/chapter/1'})+'\n');
+    const sourceHash=await cid(ctx,raw);
+    const ready=await prepareCarrier({
+      crypto:snapshotCrypto,signer:{sign:async()=>new Uint8Array(64).fill(1)} as unknown as SigningPort,
+      alias:'test',authorDeviceId:'3'.repeat(32),scope,
+      anchor:{commitOid:'commit:sha256:'+ '4'.repeat(64),revision:'1',rollbackGeneration:'0'},
+      binding:{entityKey,bodyRevision:carrierBodyRevision('book',entityKey,sourceHash),kind:'book',logicalId:book},
+      key:accountKey,keyVersion:1,objects:[{name:bodyObjectName('book',book),bytes:raw}],
+    });
+    const {carrierId}=ready.descriptor.body;
+    let reset=false;
+    const requests:string[]=[];
+    const api=new SyncV3Http({request:async (req):Promise<HttpResponse>=>{
+      const path=req.url.split('/v3')[1];
+      requests.push(path);
+      if(reset)return {status:409,headers:{},body:utf8('{"error":{"code":"library_changed"}}')};
+      if(path==='/legacy/carriers/'+carrierId)return {status:200,headers:{},body:utf8(canonical(ready.descriptor.body))};
+      const body=ready.objects.get(path.split('/').at(-1)!);
+      if(!body||req.method!=='GET')throw Error('unexpected carrier request');
+      return {status:200,headers:{},body};
+    }},'https://sync.example',async()=>({token:'test',deviceId:'watch'}));
+    const store=new WatchSyncV3Store(database(sql),'legacy',cipher,async()=>{throw Error('unexpected upload');});
+    const payload={title:'Old book',chapterCount:1,legacyBody:{carrierId,packageBytes:raw.length},sourceHash};
+    const envelope=await sealOp(ctx,{entityId:book,entityType:'book',hlc,opId:'f1234567-0000-4000-8000-123456789000',
+      keyVersion:1,salt:b64url(await crypto.random(16)),nonce:b64url(await crypto.random(12))},payload);
+    await store.apply(id,'1',[{envelope:{...envelope,revision:'1',lastSeq:'1',deleted:false},payload}]);
+    const scratch='books/.pod-write-test.part';
+    let file: Uint8Array|undefined;
+    const host=async<T>(method:string,args:Record<string,unknown>):Promise<T>=>{
+      switch (method){
+        case 'cloud.acquire':return {acquired:true} as T;
+        case 'cloud.release':
+        case 'file.closeText':return undefined as T;
+        case 'file.createTemp':file=new Uint8Array();return {path:scratch} as T;
+        case 'file.delete':file=undefined;return undefined as T;
+        case 'file.write':expect(file?.length).toBe(args.expectedOffset as number);file=concat(file!,Buffer.from(String(args.dataBase64),'base64'));return {size:file.length} as T;
+        case 'file.openText':return {id:'legacy-text'} as T;
+        case 'file.readTextChunk':return {text:text(file!),eof:true} as T;
+        case 'file.read':return {dataBase64:Buffer.from(file!.subarray(Number(args.offset),Number(args.offset)+Number(args.maxBytes))).toString('base64')} as T;
+        default:throw Error(method);
+      }
+    };
+    const books=new WatchV3Books({api,store,context:ctx},host,memoryCache(),new WatchCloudCodec(snapshotCrypto,{require(){}}),
+      auth.watchDeviceId,async()=>{},()=>{});
+    expect((await books.directory(book,0,1))[0].title).toBe('Old chapter');
+    expect(await books.chapter('sync3:'+book+':1')).toMatchObject({content:'旧载体正文'});
+    expect(file).toEqual(raw);
+    expect(requests).toHaveLength(3);
+    books.close();
+    reset=true;
+    await expect(books.directory(book,0,1)).rejects.toMatchObject({code:'library_changed'});
+    expect(await store.project('book', book)).toBeUndefined();
+    expect(file).toBeUndefined();
+  } finally {sql.close();}
 });

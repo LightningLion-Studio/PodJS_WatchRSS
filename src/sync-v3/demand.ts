@@ -20,6 +20,7 @@ export class DemandReader {
 
   closeWindow() {
     this.generation++;
+    this.manifests.clear();
     this.cancelQueuedPrefetch();
   }
   private cancelQueuedPrefetch() {

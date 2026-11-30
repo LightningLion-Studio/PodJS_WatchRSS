@@ -1,3 +1,4 @@
+import {carrierBodyRevision} from './body-channel-codec';
 import {NoteAssetFileIndex} from '../notes/asset-files';
 import {LocalBodyClaims} from './local-body-claims';
 import {createCloudHostPorts} from '../cloud/host-ports';
@@ -45,7 +46,6 @@ import {digest,canonical} from './protocol';
 import {unhex} from '@podjs/framework/crypto';
 import {TrustedClock} from './trusted-time';
 import {articleBodyBytes,articleBodyResolver,articleBodyRevision} from './article-body';
-import {carrierBodyRevision} from './body-channel-codec';
 import type {SyncV2UiStateOptions} from './ui-state';
 import {WatchAccountBusinessSql} from './account-business';
 import {accountBodyVerifier} from './account-body';
@@ -65,7 +65,7 @@ const NEXT_CHUNK_RESERVE_MILLIS=180_000;
 
 /** Product assembly over the original v1 library and authenticated account.
  * The caller serializes this opener after v1 releases its writer lease. */
-export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(options:{singleRound?:true;prepareLibrary?:()=>Promise<void>;lifetime?:SyncV2Lifetime;host:CloudHostRequest;cleanupHost?:CloudHostRequest;transport:HttpTransport;account:ApplicationSyncV2Account;legacyDeviceId:string;keys:AccountKeyring;repository:Pick<SqlLibrarySessionRepository,'cloudRestoreMetadata'|'cloudArticleBody'>&Partial<BodyRepository&Pick<SqlLibrarySessionRepository,'cloudArticlePlain'|'prepareArchivedArticle'|'cloudBookRecovery'>>;session:()=>Promise<ApplicationSyncV2Account>;bootstrap:()=>Promise<{accountId:string;syncV2:unknown;devices:import('./signing-keys').ApprovedLegacyDevice[];libraryEpoch?:string;contentGeneration?:string}>;createUi?:(ports:SyncV2UiStateOptions)=>Ui;allowLoopback?:boolean;bodyInstall?:<T>(work:()=>Promise<T>)=>Promise<T>;allowBodies?:()=>Promise<boolean>;prepareArchivedAsset?:import('./account-control').AccountControlOptions['prepareArchivedAsset'];prepareArchivedBook?:import('./account-control').AccountControlOptions['prepareArchivedBook'];now?:()=>number;remainingMillis?:()=>number;extendCloudChoiceBudget?:(originals?:ReadonlyMap<string,NativeBodySource>)=>void;clock?:TrustedClock;progress?:()=>import('../cloud/sync-progress').SyncProgress|undefined}){
+export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(options:{singleRound?:true;migration?:true;prepareLibrary?:()=>Promise<void>;lifetime?:SyncV2Lifetime;host:CloudHostRequest;cleanupHost?:CloudHostRequest;transport:HttpTransport;account:ApplicationSyncV2Account;legacyDeviceId:string;keys:AccountKeyring;repository:Pick<SqlLibrarySessionRepository,'cloudRestoreMetadata'|'cloudArticleBody'>&Partial<BodyRepository&Pick<SqlLibrarySessionRepository,'cloudArticlePlain'|'prepareArchivedArticle'|'cloudBookRecovery'>>;session:()=>Promise<ApplicationSyncV2Account>;bootstrap:()=>Promise<{accountId:string;syncV2:unknown;devices:import('./signing-keys').ApprovedLegacyDevice[];libraryEpoch?:string;contentGeneration?:string}>;createUi?:(ports:SyncV2UiStateOptions)=>Ui;allowLoopback?:boolean;bodyInstall?:<T>(work:()=>Promise<T>)=>Promise<T>;allowBodies?:()=>Promise<boolean>;prepareArchivedAsset?:import('./account-control').AccountControlOptions['prepareArchivedAsset'];prepareArchivedBook?:import('./account-control').AccountControlOptions['prepareArchivedBook'];now?:()=>number;remainingMillis?:()=>number;extendCloudChoiceBudget?:(originals?:ReadonlyMap<string,NativeBodySource>)=>void;clock?:TrustedClock;progress?:()=>import('../cloud/sync-progress').SyncProgress|undefined}){
  const {account,repository}=options,lifetime=options.lifetime??new SyncV2Lifetime();
  // Retain the writer lease through SQL. Read/crypto/network waits can unwind
  // immediately; their late results cannot cross another guarded IO boundary.
@@ -117,7 +117,7 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
    try{
     const auth=watchIndexAuthentication(authOptions,await session(),id);
     const unchanged=await readUnchangedRound(saved,auth,await options.keys.currentKeyVersion(account.userId),options.now??Date.now,originalMissing);
-    if(unchanged)return {ui:undefined as unknown as Ui,initialResult:unchanged,bodyError:()=>unchanged.completionError,close,sync:async()=>{throw Error('feature_disabled');}};
+    if(unchanged)return {ui:undefined as unknown as Ui,initialResult:unchanged,migrationInput:undefined,bodyError:()=>unchanged.completionError,close,sync:async()=>{throw Error('feature_disabled');}};
    }finally{id.fill(0);}
   }
  }
@@ -306,7 +306,8 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
   };
   const bodyPorts=createCloudHostPorts(guardedHost,{require(){lifetime.require();}});
   const bluetoothBodies=new LocalBodyClaims(projectionSql(guardedHost));
-  const channel=bodyRepository?new WatchBodyChannel({http:new BodyChannelHttp({enabled:true,origin,policy:{accountBaseUrl:origin,allowLoopback:options.allowLoopback===true},scope:fetched.scope,transport,progress:options.progress,check:async()=>{await assertCurrent();await runtime.bodyCheck();},session:async()=>{const a=await assertCurrent(),b=await options.bootstrap();if(!b.libraryEpoch||!b.contentGeneration)throw Error('scope_mismatch');return {accessToken:a.watchDeviceToken,legacyDeviceId:options.legacyDeviceId,legacyEpoch:b.libraryEpoch,legacyGeneration:b.contentGeneration};}}),scope:fetched.scope,projection:local.store,crypto:bodyPorts.crypto,signer:crypto,author:runtime.bodyAuthor,approved:runtime.approved,key:async v=>(await content.at(v)).key,currentKey:content.current,files:bodyPorts.files,root:'watch-cloud-cache/'+digest([origin,account.userId]).slice(0,32)+'/body-v1',repository:bodyRepository,localReceiving:binding=>bluetoothBodies.has(canonical(fetched.scope),binding),receivedFromPeer:(binding,sha256)=>bluetoothBodies.received(canonical(fetched.scope),binding,sha256),now:options.now,check:async()=>{await assertCurrent();},yieldControl:async()=>{await guardedHost('runtime.delay',{milliseconds:1});}}):undefined;
+  const bodyHttp=new BodyChannelHttp({enabled:true,origin,policy:{accountBaseUrl:origin,allowLoopback:options.allowLoopback===true},scope:fetched.scope,transport,progress:options.progress,check:async()=>{await assertCurrent();await runtime.bodyCheck();},session:async()=>{const a=await assertCurrent(),b=await options.bootstrap();if(!b.libraryEpoch||!b.contentGeneration)throw Error('scope_mismatch');return {accessToken:a.watchDeviceToken,legacyDeviceId:options.legacyDeviceId,legacyEpoch:b.libraryEpoch,legacyGeneration:b.contentGeneration};}});
+  const channel=bodyRepository?new WatchBodyChannel({http:bodyHttp,scope:fetched.scope,projection:local.store,crypto:bodyPorts.crypto,signer:crypto,author:runtime.bodyAuthor,approved:runtime.approved,key:async v=>(await content.at(v)).key,currentKey:content.current,files:bodyPorts.files,root:'watch-cloud-cache/'+digest([origin,account.userId]).slice(0,32)+'/body-v1',repository:bodyRepository,localReceiving:binding=>bluetoothBodies.has(canonical(fetched.scope),binding),receivedFromPeer:(binding,sha256)=>bluetoothBodies.received(canonical(fetched.scope),binding,sha256),now:options.now,check:async()=>{await assertCurrent();},yieldControl:async()=>{await guardedHost('runtime.delay',{milliseconds:1});}}):undefined;
   const bodyRound=async(expiresAtMillis:number)=>{if(!channel)return;try{if(!await channel.hasWork())return;const allowed=options.allowBodies?await options.allowBodies():(await guardedHost<{wifi:boolean;metered:boolean}>('discovery.networkSnapshot',{}));if(allowed!==true&&!(typeof allowed==='object'&&allowed.wifi&&allowed.metered===false)){bodyError=bodyError??'body_channel_waiting_wifi';return;}options.progress?.()?.stage('bodies');const result=await channel.sync(expiresAtMillis);bodyError=bodyError??result.errors[0]??null;}catch(error){bodyError=String((error as Error).message);}};
   const sync=async()=>{
    const available=options.remainingMillis?.()??CLOUD_SYNC_BUDGET_MILLIS;
@@ -371,10 +372,18 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
    }
    return {completionError};
   };
+  const migrationInput=options.migration?{
+   store:local.store,bodyHttp,scope:fetched.scope,crypto,approved:runtime.approved,content,assertCurrent,
+   async followHead(fence:Awaited<ReturnType<import('../sync-v3/http').SyncV3Http['migrationFence']>>){
+      const before=await runtime.authenticate();
+      if(before.serverRevision!==fence.serverRevision||before.account.commitOid!==fence.commitOid)throw Error('v2_head_moved');
+      if(fence.commitOid)await runtime.refreshAccount();
+   },
+  }:undefined;
   const initialResult=await synchronize();
   ui=options.createUi?.({bodyError:()=>bodyError,missingNoteAssets:()=>missingNoteAssets.size>0,runtime:{pull:sync,publish:()=>runtime.publish(),resumeChoice:async progress=>{await flush(progress);},reconcileStalePublication,signingDeviceId:runtime.signingDeviceId,signingStatus:runtime.signingStatus},control,projection:local.store,trustedNow:()=>clock.now(),productErrors:true});
   syncRound=synchronize;
-  return {ui:ui!,bodyError:()=>bodyError,initialResult,sync:async()=>{if(!syncRound)throw Error('feature_disabled');return syncRound();},close};
+  return {ui:ui!,migrationInput,bodyError:()=>bodyError,initialResult,sync:async()=>{if(!syncRound)throw Error('feature_disabled');return syncRound();},close};
  }catch(error){await close().catch(()=>{});throw productError(error);}
 }
 /** Internal compatibility codes stop at the application boundary. */

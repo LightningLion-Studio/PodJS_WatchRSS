@@ -1,3 +1,6 @@
+import {createCloudHostPorts, type CloudHostRequest} from '../cloud/host-ports';
+import type {CloudGuard} from '../cloud/guard';
+import {projectionSql} from '../sync-v2/host';
 import {hex, sha256Hex} from '@podjs/framework/crypto';
 import type {CloudBlobStore} from '../cloud/cache';
 import type {SqlDatabase} from '../core/types';
@@ -90,4 +93,19 @@ export class WatchBlockCache implements BlockCache {
     await this.initialize();
     return this.lock(() => this.removePath(this.path(blob, index)));
   }
+}
+
+export function createWatchBlockCache(host: CloudHostRequest, guard: CloudGuard, scope: string,
+  check: () => Promise<unknown>) {
+  const {files} = createCloudHostPorts(host, guard);
+  return new WatchBlockCache(projectionSql(host), {
+    read: async path => { await check(); return files.read(path); },
+    writeAtomic: async (path, bytes) => { await check(); await files.writeAtomic(path, bytes); },
+    remove: async path => { await host('file.delete', {path}); },
+    size: async path => {
+      await check();
+      const stat = await host<{exists: boolean; file: boolean; size: number}>('file.stat', {path});
+      return stat.exists && stat.file ? stat.size : undefined;
+    },
+  }, scope);
 }

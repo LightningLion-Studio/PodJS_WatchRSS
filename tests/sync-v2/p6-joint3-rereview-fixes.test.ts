@@ -30,7 +30,7 @@ for(const boundary of ['authentication','page','late-page','commit'] as const)te
   if(!started&&path.endsWith('/objects/reserve')){started=true;other=await openApplicationSyncV2(b.options);}
   if(blocked&&path.includes('/requests/'))throw Error('query_unavailable');
   if(arm&&path.endsWith('/account/publish')){arm=false;throw Error('response_lost');}
-  if(blocked&&!closed&&(boundary==='authentication'&&path.endsWith('/devices/signing-keys')&&++keyReads===2||boundary==='page'&&path.endsWith('/objects/batch-get')||boundary==='late-page'&&path.endsWith('/objects/batch-get')&&++pageReads===34)){
+  if(blocked&&!closed&&(boundary==='authentication'&&path.endsWith('/devices/signing-keys')&&++keyReads===2||boundary==='page'&&path.endsWith('/objects/batch-get')||boundary==='late-page'&&path.endsWith('/objects/batch-get')&&++pageReads===2)){
    await opened.ui.o.control.setWriteGates({history_restore:true,choice_apply:false});closed=await opened.ui.o.projection.readState();
   }
   return t.request(r);

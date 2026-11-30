@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomBytes} from 'node:crypto';
 import {ContentFiles} from '@podjs/framework/content-files';
-import {scope,idKey,libraryId,binding,cipher,noteValue,SqlFixture} from './fixture';
+import {scope,idKey,libraryId,binding,resumeProjection,cipher,noteValue,SqlFixture} from './fixture';
 import {SyntheticIndexBackend,crypto,publicBytes,serverPin} from './p2-fixture';
 import {P5Backend} from './p5-fixture';
 import {FileHost} from './p3-fixture';
@@ -198,7 +198,7 @@ test('R4: the follow peak does not grow with the number of long notes',async()=>
    let on=false,base=0,peak=0;const sample=()=>{if(!on)return;Bun.gc(true);peak=Math.max(peak,process.memoryUsage().heapUsed-base);};
    const wrap=(target:any,names:string[])=>{for(const name of names){const f=target[name].bind(target);target[name]=async(...a:any[])=>{sample();const r=await f(...a);sample();return r;};}};
    wrap(watch.projection,['cloudRow','cloudRows','candidatePage','readCandidate','controlUpdate']);wrap(watch.db,['transaction']);
-   Bun.gc(true);base=process.memoryUsage().heapUsed;on=true;const r=await watch.control.follow(server.window());sample();on=false;
+   Bun.gc(true);base=process.memoryUsage().heapUsed;on=true;const r=await resumeProjection(()=>watch.control.follow(server.window()));sample();on=false;
    expect(r).toEqual({applied:true});for(let i=0;i<n;i++)expect((await watch.note('n'+i)).markdown).toBe(notes[i]!.value.markdown);
    out.push({n,peakMiB:+(peak/MiB).toFixed(2)});
   }finally{phone.close();watch.close();}

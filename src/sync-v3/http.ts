@@ -102,16 +102,16 @@ export class SyncV3Http {
     return reply;
   }
   provision() { return this.json<Provision>('POST', '/provision', {}); }
-  bootstrap(cursor?: string, snapshotSeq?: string) {
+  bootstrap(cursor?: string, snapshotSeq?: string, libraryId?: string) {
     if ((cursor !== undefined) !== (snapshotSeq !== undefined) ||
         (snapshotSeq !== undefined && !isDecimal(snapshotSeq))) throw Error('invalid_request');
     return this.json<{libraryId: string; snapshotSeq: string; hasMore: boolean; nextCursor: string | null; entities: Entity[]}>(
-      'GET', '/bootstrap?limit=20' + (cursor ? '&cursor=' + encodeURIComponent(cursor) + '&snapshotSeq=' + snapshotSeq : ''));
+      'GET', '/bootstrap?limit=20' + (cursor ? '&cursor=' + encodeURIComponent(cursor) + '&snapshotSeq=' + snapshotSeq : ''), undefined, libraryId);
   }
-  updates(after: string) {
+  updates(after: string, libraryId?: string) {
     if (!isDecimal(after)) throw Error('invalid_request');
     return this.json<{libraryId: string; headSeq: string; hasMore: boolean; nextAfter: string; ops: (Entity & {seq: string})[]}>(
-      'GET', '/updates?limit=6&after=' + after);
+      'GET', '/updates?limit=6&after=' + after, undefined, libraryId);
   }
   private postOps(path: '/ops' | '/migration/import', ops: Op[], libraryId?: string) {
     if (splitOps(ops).length !== 1) throw Error('invalid_op_batch');
@@ -126,8 +126,8 @@ export class SyncV3Http {
     return this.json<unknown>('GET', '/public/sources/' + encodeURIComponent(sourceId) + '/items?limit=20' +
       (before ? '&before=' + encodeURIComponent(before) : ''));
   }
-  async blob(id: string, range?: Range) {
-    return (await this.send('GET', '/blobs/' + pathCid(id), undefined, undefined, range)).body;
+  async blob(id: string, range?: Range, libraryId?: string) {
+    return (await this.send('GET', '/blobs/' + pathCid(id), undefined, libraryId, range)).body;
   }
   checkBlobs(libraryId: string, cids: string[]) {
     return this.json<{present: {cid: string; wireBytes: number}[]; missing: string[]}>('POST', '/blobs/check', {cids: cids.map(pathCid)}, libraryId);
@@ -135,15 +135,15 @@ export class SyncV3Http {
   putBlob(libraryId: string, id: string, wire: Uint8Array) {
     return this.send('PUT', '/blobs/' + pathCid(id), wire, libraryId);
   }
-  legacyDescriptor(id: string) { return this.json<LegacyDescriptor>('GET', legacyPath(id)); }
-  async legacyObject(id: string, digest: string, range?: Range) {
-    return (await this.send('GET', legacyPath(id) + '/objects/' + pathCid(digest), undefined, undefined, range)).body;
+  legacyDescriptor(id: string, libraryId?: string) { return this.json<LegacyDescriptor>('GET', legacyPath(id), undefined, libraryId); }
+  async legacyObject(id: string, digest: string, range?: Range, libraryId?: string) {
+    return (await this.send('GET', legacyPath(id) + '/objects/' + pathCid(digest), undefined, libraryId, range)).body;
   }
   migrationHeartbeat(progress: Record<string, number>) {
     return this.json<{status: string}>('POST', '/migration/heartbeat', {progress});
   }
   migrationFence() {
-    return this.json<{commitOid: string; serverRevision: string; importMode: 'head'; fenceDeadlineMs: number; libraryId: string}>(
+    return this.json<{commitOid: string | null; serverRevision: string; importMode: 'head'; fenceDeadlineMs: number; libraryId: string}>(
       'POST', '/migration/fence', {mode: 'head'});
   }
   migrationImport(ops: Op[]) {

@@ -25,9 +25,9 @@ const yieldHosts=new WeakMap<BackgroundContext,CloudHostRequest>();
 /** Retry metadata is emitted only after the coordinator certified a new durable
  * unit and a soft deadline. Network errors, suspension and stalled runs do not
  * receive a fast continuation. The next guest revalidates the original grant. */
-export default defineBackgroundHandler(async context=>{
+export const legacyCloudBackground = (enabled: boolean) => defineBackgroundHandler(async context=>{
  if(!context.request)return 'failure';
- if(SYNC_V2_PRODUCT_ENABLED)return 'success'; // A v2 build never falls back to legacy business.
+ if(!enabled)return 'success'; // A v2 build never falls back to legacy business.
 
  const gate=new CloudGate();
  const yieldBudget=new SnapshotYieldBudget();
@@ -87,3 +87,5 @@ export default defineBackgroundHandler(async context=>{
  if(Date.now()>=context.deadlineMs-10000)throw new CloudSyncDeadlineError();
  try{const host=yieldHosts.get(context);if(host)await host('runtime.delay',{milliseconds:1});else await context.request!('cloud.host',{method:'runtime.delay',args:{milliseconds:1}});}catch(error){throw cloudHostFailure(error,'runtime.delay');}
 }});
+
+export default legacyCloudBackground(!SYNC_V2_PRODUCT_ENABLED);

@@ -1,0 +1,316 @@
+import {decodeBase64, encodeBase64} from '@podjs/framework/bytes';
+import type {WatchCloudCodec} from '../cloud/codec';
+import type {BlockCache} from './bluetooth';
+import type {CloudHostRequest} from '../cloud/host-ports';
+import {createBookFiles} from '../books/files-port';
+import {parseBookChapter, parseBookHeader} from '../books/package';
+import type {NovelChapter} from '../reader/novel';
+import {normalizeReadingProgress} from '../reader/progress';
+import type {ReadingProgress} from '../reader/types';
+import type {Article, Channel} from '../ui/service';
+import {entriesPerPage, type CatalogEntry} from './catalog';
+import {cidPattern, concat, text, utf8} from './crypto';
+import {DemandReader, type BookLocation} from './demand';
+import {SyncV3Error} from './http';
+import {restoreLegacy} from './legacy';
+import type {BookProgress} from './merge';
+import {watchHlc} from './v2-migration-source';
+import type {WatchV3Runtime} from './watch-runtime';
+
+import {bookIdPrefix as idPrefix, bookUrlPrefix as urlPrefix, syncV3ChapterId as chapterId} from './book-id';
+
+type Book = {id: string; title: string; chapterCount: number; sourceHash?: string; body?: BookLocation;
+  legacy?: {carrierId: string; packageBytes: number}; progress?: BookProgress};
+type LegacyIndex = {path: string; entries: CatalogEntry[]};
+const zeroHlc = '0000000000000-0000-0';
+
+export class WatchV3Books {
+  private readonly demand: DemandReader;
+  private readonly files: ReturnType<typeof createBookFiles>;
+  private legacy?: {library: string; carrier: string; hash: string; index: LegacyIndex};
+  private legacyTail: Promise<unknown> = Promise.resolve();
+  private library?: string;
+  private edits: Promise<unknown> = Promise.resolve();
+  private loaded?: {id:string;bytes:number};
+
+  constructor(private readonly runtime: Pick<WatchV3Runtime,'api'|'context'|'store'>, private readonly host: CloudHostRequest,
+    cache:BlockCache, private readonly codec:WatchCloudCodec, private readonly deviceId: string, private readonly check: () => Promise<unknown>, private readonly changed: () => void) {
+    this.demand = new DemandReader(runtime.context, {
+      blob: (id,range) => this.read(() => runtime.api.blob(id,range,this.library)),
+    }, cache);
+    this.files = createBookFiles(host);
+  }
+
+  private async read<T>(work: () => Promise<T>) {
+    const library=this.library;
+    try {
+      const value = await work();
+      await this.check();
+      return value;
+    } catch (error) {
+      if (error instanceof SyncV3Error && error.code === 'library_changed') {
+        const lease=await this.host<{acquired:boolean}>('cloud.acquire',{});
+        if(lease.acquired)try{
+          if((await this.runtime.store.cursor())?.libraryId===library)await this.runtime.store.invalidateLegacy();
+        }finally{await this.host('cloud.release',{});}
+        this.changed();
+      }
+      throw error;
+    }
+  }
+
+  close() {
+    this.demand.closeWindow();
+    this.loaded=undefined;
+    void this.legacyWork(async () => {
+      const saved = this.legacy;
+      this.legacy = undefined;
+      if (saved) await this.files.remove(saved.index.path);
+    }).catch(() => {});
+  }
+
+  private async book(id: string): Promise<Book | undefined> {
+    const current = await this.runtime.store.cursor();
+    if (current?.libraryId !== this.library) {
+      this.library = current?.libraryId;
+      this.close();
+    }
+    if (!current) return;
+    const row = await this.runtime.store.project('book', id);
+    if (!row || row.envelope.deleted) return;
+    const {title, chapterCount, sourceHash, bodyManifestCid, catalogCid, legacyBody} = row.payload;
+    if (typeof title !== 'string' || typeof chapterCount !== 'number' || !Number.isInteger(chapterCount) ||
+      chapterCount < 1 || chapterCount > 100000) throw Error('invalid_book_metadata');
+    const pending = await this.runtime.store.intent('book_progress', id);
+    const saved = await this.runtime.store.project('book_progress', id);
+    const progress = (pending?.payload ?? saved?.payload) as BookProgress | undefined;
+    const body = typeof bodyManifestCid === 'string' && typeof catalogCid === 'string' &&
+      cidPattern.test(bodyManifestCid) && cidPattern.test(catalogCid) ? {bodyManifestCid,catalogCid,chapterCount} : undefined;
+    return {id,title,chapterCount,body,sourceHash:typeof sourceHash === 'string' ? sourceHash : undefined,
+      legacy:legacyBody as Book['legacy'],progress: progress?.bookId === id && !saved?.envelope.deleted ? progress : undefined};
+  }
+
+  async shelf(): Promise<Channel[]> {
+    const result: Channel[] = [];
+    let after = '';
+    for (;;) {
+      const rows = await this.runtime.store.books(after);
+      if (!rows.length) break;
+      for (const {envelope,payload} of rows) {
+        if (typeof payload.title === 'string' && (payload.bodyManifestCid && payload.catalogCid || payload.legacyBody)) {
+          result.push({id:idPrefix+envelope.entityId,title:payload.title,url:urlPrefix+envelope.entityId});
+        }
+      }
+      after = rows.at(-1)!.envelope.entityId;
+    }
+    await this.check();
+    return result;
+  }
+
+  private legacyWork<T>(work: () => Promise<T>) {
+    const task = this.legacyTail.catch(() => {}).then(work);
+    this.legacyTail = task;
+    return task;
+  }
+
+  private async legacyIndex(book: Book) {
+    if (!book.legacy || !book.sourceHash || !this.library) throw Error('book_body_unavailable');
+    const {carrierId, packageBytes} = book.legacy, library = this.library, sourceHash = book.sourceHash;
+    if (this.legacy?.carrier === carrierId && this.legacy.hash === sourceHash && this.legacy.library === library)
+      return this.legacy.index;
+    if (this.legacy) {
+      await this.files.remove(this.legacy.index.path);
+      this.legacy = undefined;
+    }
+    const {path} = await this.host<{path: string}>('file.createTemp', {directory:'books'});
+    try {
+      await this.read(() => restoreLegacy(this.runtime.context, this.codec, {
+        legacyDescriptor:id=>this.runtime.api.legacyDescriptor(id,library),
+        legacyObject:(id,digest,range)=>this.runtime.api.legacyObject(id,digest,range,library),
+      }, {
+        legacyBody:{carrierId,packageBytes},sourceHash,bookId:book.id,
+      }, {
+        append: async (offset, bytes) => {
+          for (let at = 0; at < bytes.length; at += 32768) {
+            await this.check();
+            const part = bytes.subarray(at, at+32768);
+            const result = await this.host<{size:number}>('file.write', {path,append:true,expectedOffset:offset+at,dataBase64:encodeBase64(part)});
+            if (result.size !== offset+at+part.length) throw Error('client_chunk_corrupt');
+          }
+        },
+        commit: async () => { await this.check(); },
+        discard: async () => {}, // The enclosing catch owns the scratch file.
+      }));
+      const entries: CatalogEntry[] = [];
+      let byteOffset = 0, header = false;
+      for await (const line of this.files.lines(path)) {
+        await this.check();
+        const byteLength = utf8(line).length + 1;
+        if (!header) {
+          header = true;
+          if (parseBookHeader(line,true).chapterCount !== book.chapterCount) throw Error('invalid_legacy_book');
+        } else {
+          const ordinal = entries.length+1;
+          const chapter = parseBookChapter(line, ordinal, true);
+          entries.push({ordinal,title:chapter.title,byteOffset,byteLength});
+        }
+        byteOffset += byteLength;
+      }
+      if (byteOffset !== packageBytes || entries.length !== book.chapterCount) throw Error('invalid_legacy_book');
+      const index = {entries,path};
+      this.legacy = {index, library, carrier:carrierId,hash:sourceHash};
+      return index;
+    } catch (error) {
+      await this.files.remove(path).catch(() => {});
+      throw error;
+    }
+  }
+
+  private page(book: Book, page: number): Promise<CatalogEntry[]> {
+    return book.body ? this.demand.directory(book.body,page) : this.legacyWork(async () =>
+      (await this.legacyIndex(book)).entries.slice(page*entriesPerPage,(page+1)*entriesPerPage));
+  }
+
+  private article(book: Book, entry: CatalogEntry): NovelChapter {
+    const {ordinal,title} = entry, progress = book.progress;
+    return {id:idPrefix+book.id+':'+ordinal,channelId:idPrefix+book.id,channelTitle:book.title,title,
+      link:urlPrefix+book.id+'/chapter/'+ordinal,content:'',
+      read:!!progress && (progress.extraRead.includes(ordinal) || ordinal<=progress.readMaxOrdinal && !progress.unreadExceptions.includes(ordinal)),
+      saved:progress?.starredOrdinals.includes(ordinal),
+      readingPositionChangedAt: progress?.currentOrdinal===ordinal ? Number(progress.cursorHlc.slice(0,13)) : 0};
+  }
+
+  private async entries(book: Book, first: number, count: number) {
+    const result: NovelChapter[] = [];
+    const library=this.library;
+    const deleted = new Set(book.progress?.deletedOrdinals);
+    for (let page = Math.floor((first-1)/entriesPerPage); page*entriesPerPage < book.chapterCount && result.length < count; page++) {
+      for (const entry of await this.page(book,page)) {
+        if (entry.ordinal >= first && !deleted.has(entry.ordinal)) result.push(this.article(book,entry));
+        if (result.length === count) break;
+      }
+    }
+    await this.check();
+    if ((await this.runtime.store.cursor())?.libraryId !== library) throw new SyncV3Error(409,'library_changed');
+    return result;
+  }
+
+  async directory(id: string, offset: number, limit: number) {
+    const book = await this.book(id);
+    if (!book) return [];
+    let first = offset+1;
+    for (const ordinal of book.progress?.deletedOrdinals ?? []) {
+      if (ordinal > first) break;
+      first++;
+    }
+    return this.entries(book,first,limit);
+  }
+
+  async around(id: string, chapter?: string) {
+    const book = await this.book(id);
+    if (!book) return [];
+    const deleted = new Set(book.progress?.deletedOrdinals);
+    const requested = chapter ? chapterId(chapter)?.ordinal : book.progress?.currentOrdinal;
+    let first = Math.max(1,(requested || 1)-1);
+    while (first > 1 && deleted.has(first)) first--;
+    return this.entries(book,first,3);
+  }
+
+  async chapter(id: string): Promise<Article | null> {
+    const route = chapterId(id);
+    if (!route) return null;
+    const book = await this.book(route.book), ordinal = route.ordinal;
+    if (!book || ordinal > book.chapterCount || book.progress?.deletedOrdinals.includes(ordinal)) return null;
+    const [entry] = await this.entries(book,ordinal,1);
+    if (!entry) return null;
+    const library=this.library;
+    let raw: string;
+    if (book.body) {
+      const parts: Uint8Array[] = [];
+      await this.demand.chapter(book.body,ordinal,bytes => { parts.push(bytes); });
+      raw = text(concat(...parts));
+    } else {
+      raw = await this.legacyWork(async () => {
+        const {path,entries} = await this.legacyIndex(book), {byteOffset,byteLength} = entries[ordinal-1];
+        const bytes = new Uint8Array(byteLength);
+        for (let at=0;at<byteLength;at+=32768) {
+          await this.check();
+          const part = await this.host<{dataBase64:string}>('file.read',{path,offset:byteOffset+at,maxBytes:Math.min(byteLength-at,32768)});
+          const decoded=decodeBase64(part.dataBase64);
+          if(decoded.length!==Math.min(byteLength-at,32768))throw Error('client_chunk_corrupt');
+          bytes.set(decoded,at);
+        }
+        return text(bytes);
+      });
+    }
+    await this.check();
+    const latest=await this.book(book.id);
+    if (!latest || this.library!==library || latest.body?.bodyManifestCid!==book.body?.bodyManifestCid ||
+        latest.legacy?.carrierId!==book.legacy?.carrierId || latest.progress?.deletedOrdinals.includes(ordinal)) return null;
+    const parsed = parseBookChapter(raw.trimEnd(),ordinal,true);
+    this.loaded={id,bytes:utf8(parsed.contentText).length};
+    return {...entry,content:parsed.contentText,rawContent:parsed.contentHtml??'',contentBlocks:[{type:'text',text:parsed.contentText,style:'body'}]};
+  }
+
+  async progress(id: string) {
+    const route = chapterId(id);
+    const progress = route && (await this.book(route.book))?.progress;
+    return normalizeReadingProgress(progress && progress.currentOrdinal === route.ordinal ? {
+      progress:progress.currentProgressMicros/1_000_000,updatedAt:Number(progress.cursorHlc.slice(0,13)),
+    } : {});
+  }
+
+  edit(id: string, change: {read: boolean} | {progress: ReadingProgress}) {
+    const task = this.edits.catch(() => {}).then(async () => {
+      const route = chapterId(id);
+      if (!route) return;
+      const {book:bookId,ordinal} = route;
+      const book = await this.book(bookId);
+      if (!book || ordinal > book.chapterCount || book.progress?.deletedOrdinals.includes(ordinal)) return;
+      const at = 'progress' in change ? change.progress.updatedAt : Date.now();
+      const hlc = watchHlc(at,this.deviceId);
+      const old = book.progress;
+      const progress: BookProgress = old ? structuredClone(old) : {
+        bookId,cursorHlc:zeroHlc,currentOrdinal:0,currentOffsetBytes:0,currentProgressMicros:0,
+        readMaxOrdinal:0,readMaxHlc:zeroHlc,unreadExceptions:[],extraRead:[],starredOrdinals:[],deletedOrdinals:[],ordinalStamps:{},
+      };
+      if ('read' in change) {
+        const key = ordinal<=progress.readMaxOrdinal ? 'unreadExceptions' : 'extraRead';
+        const include = key==='extraRead' ? change.read : !change.read;
+        if (progress[key].includes(ordinal)===include) return;
+        const ordinals = progress[key].filter(n=>n!==ordinal);
+        if (include) ordinals.push(ordinal);
+        if (ordinals.length>2048) throw Error('client_progress_exception_limit');
+        progress[key]=ordinals.sort((a,b)=>a-b);
+        (progress.ordinalStamps[ordinal]??={}).read={hlc,v:change.read?1:0};
+        while(progress.extraRead[0]===progress.readMaxOrdinal+1){
+          const next=progress.extraRead.shift()!;
+          progress.readMaxOrdinal=next;
+          const stamps=progress.ordinalStamps[next];
+          if(stamps?.read){
+            if(stamps.read.hlc>progress.readMaxHlc)progress.readMaxHlc=stamps.read.hlc;
+            delete stamps.read;
+            if(!Object.keys(stamps).length)delete progress.ordinalStamps[next];
+          }
+        }
+      } else {
+        progress.cursorHlc=hlc;
+        progress.currentOrdinal=ordinal;
+        progress.currentProgressMicros=Math.round(change.progress.progress*1_000_000);
+        progress.currentOffsetBytes=Math.round(change.progress.progress*(this.loaded?.id===id?this.loaded.bytes:0));
+      }
+      const revision = (await this.runtime.store.project('book_progress',bookId))?.envelope.revision ?? '0';
+      await this.runtime.store.queue({entityType:'book_progress',entityId:bookId,expectedVersion:revision,hlc,payload:{...progress}});
+      this.changed();
+    });
+    this.edits=task;
+    return task;
+  }
+}
+
+let opener: (() => Promise<WatchV3Books | undefined>) | undefined;
+export function bindWatchV3Books(open: typeof opener) {
+  opener=open;
+  return () => { if (opener===open) opener=undefined; };
+}
+export const openWatchV3Books = async () => opener?.();

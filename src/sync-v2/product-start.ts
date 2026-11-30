@@ -10,6 +10,7 @@ export interface SyncV2ProductSession<Port> {
  ui:Port;
  initialResult?:SyncV2RoundResult;
  sync?():Promise<SyncV2RoundResult>;
+ migrateV3?(status:import('../sync-v3/http').Status,power:import('../sync-v3/migration').WatchMigrationPower):Promise<string>;
  close():Promise<void>;
 }
 export interface SyncV2ProductOptions<Port> {
@@ -60,6 +61,9 @@ export function watchSyncV2Product<Port>(options:SyncV2ProductOptions<Port>){
    const result=existing&&ticket===generation&&current===existing?await existing.sync?.():current.initialResult;
    return session===current?result??null:null;
   },
+  async migrateV3(status:import('../sync-v3/http').Status,power:import('../sync-v3/migration').WatchMigrationPower){
+   return session?.migrateV3?.(status,power);
+  },
   stop,
   get active(){return session!==null;},
  };
@@ -75,5 +79,5 @@ export function leasedSyncV2Session<Port extends object>(session:SyncV2ProductSe
   if(key==='subscribe')return value.bind(target);
   return (...args:unknown[])=>exclusive(async()=>value.apply(target,args),key==='openChoice'||key==='chooseCloud');
  }});
- return {ui,initialResult:session.initialResult,sync:session.sync?()=>exclusive(()=>session.sync!()):undefined,close:()=>session.close()};
+ return {ui,initialResult:session.initialResult,migrateV3:session.migrateV3?(status,power)=>exclusive(()=>session.migrateV3!(status,power)):undefined,sync:session.sync?()=>exclusive(()=>session.sync!()):undefined,close:()=>session.close()};
 }

@@ -67,3 +67,11 @@ export const noteValue=(id='n')=>({noteId:id,folderId:null,title:'title '+id,mar
 /** Test boundary seed: a fully authenticated legacy-compatible state version.
  * Product callers always use the authoritative journal/state CAS. */
 export async function fixtureStateVersion(db:SqlFixture,version:string){const state=await db.store().readState();state.stateVersion=version;return {sql:'UPDATE syncv2_state SET state_version=?,body=? WHERE scope=?',params:[version,await cipher.seal(canonical({domain:'wrss.sync.v2/local-projection',version:2,scope,libraryId,purpose:'state',id:''}),state),canonical(scope)]};}
+
+/** Keep the product preparation budget and follow the same head to completion. */
+export async function resumeProjection<T>(follow:()=>Promise<T>):Promise<T>{
+ for(let round=1;;round++){
+  try{return await follow();}
+  catch(error){if(round>=8||!(error instanceof Error)||error.message!=='projection_preparing')throw error;}
+ }
+}

@@ -40,6 +40,7 @@ export function cloudSyncView(status: AccountStatusSnapshot | null | undefined, 
     ...(restoreProgressView(cloud.restoreProgress) ?? {}),
     ...(cloud.quotaBytes > 0 ? {space: {label: `已用 ${formatBytes(cloud.usedBytes)} / ${formatBytes(cloud.quotaBytes)}`, fraction: Math.min(1, Math.max(0, cloud.usedBytes / cloud.quotaBytes))}} : {}),
   };
+  if (cloud.errorCode==='sync_upgrade_required') return {...base,title:'请升级腕上RSS',detail:cloud.message,tone:'attention',button:undefined};
   const choice = v2?.enabled && v2.phase === 'awaiting_choice' ? v2.choice : null;
   if (cloud.v2Attention === 'choice_pending' || choice) {
     const detail = choice?.kind === 'rollback' ? '云端已回退，\n请选择要保留的资料' : '请选择要保留的资料';

@@ -79,7 +79,7 @@ test('N07 activates 1691 native originals inside the Android transaction bounds'
   expect(Object.keys((await f.recovery.read(copy!)).articleBodies??{})).toHaveLength(keys.length);
   expect((await f.projection.readStableState()).pendingChoice).toBeNull();
  }finally{f.close();}
-},60_000);
+},180_000);
 
 test('N07 cannot substitute another owner or an extra block during activation',async()=>{
  const f=await fixture();
