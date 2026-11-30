@@ -58,13 +58,14 @@ import {localProjectionCipher,projectionSql} from './host';
 import {watchSpaceV2} from './space-runtime';
 import {nativeArticleSource} from './native-article-archive';
 import {CloudChoiceYielded} from './account-control';
+import type {NativeBodySource} from './recovery';
 
 const UPLOAD_RESERVE_MILLIS=80_000;
 const NEXT_CHUNK_RESERVE_MILLIS=180_000;
 
 /** Product assembly over the original v1 library and authenticated account.
  * The caller serializes this opener after v1 releases its writer lease. */
-export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(options:{singleRound?:true;prepareLibrary?:()=>Promise<void>;lifetime?:SyncV2Lifetime;host:CloudHostRequest;cleanupHost?:CloudHostRequest;transport:HttpTransport;account:ApplicationSyncV2Account;legacyDeviceId:string;keys:AccountKeyring;repository:Pick<SqlLibrarySessionRepository,'cloudRestoreMetadata'|'cloudArticleBody'>&Partial<BodyRepository&Pick<SqlLibrarySessionRepository,'cloudArticlePlain'|'prepareArchivedArticle'|'cloudBookRecovery'>>;session:()=>Promise<ApplicationSyncV2Account>;bootstrap:()=>Promise<{accountId:string;syncV2:unknown;devices:import('./signing-keys').ApprovedLegacyDevice[];libraryEpoch?:string;contentGeneration?:string}>;createUi?:(ports:SyncV2UiStateOptions)=>Ui;allowLoopback?:boolean;bodyInstall?:<T>(work:()=>Promise<T>)=>Promise<T>;allowBodies?:()=>Promise<boolean>;prepareArchivedAsset?:import('./account-control').AccountControlOptions['prepareArchivedAsset'];prepareArchivedBook?:import('./account-control').AccountControlOptions['prepareArchivedBook'];now?:()=>number;remainingMillis?:()=>number;extendCloudChoiceBudget?:()=>void;clock?:TrustedClock;progress?:()=>import('../cloud/sync-progress').SyncProgress|undefined}){
+export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(options:{singleRound?:true;prepareLibrary?:()=>Promise<void>;lifetime?:SyncV2Lifetime;host:CloudHostRequest;cleanupHost?:CloudHostRequest;transport:HttpTransport;account:ApplicationSyncV2Account;legacyDeviceId:string;keys:AccountKeyring;repository:Pick<SqlLibrarySessionRepository,'cloudRestoreMetadata'|'cloudArticleBody'>&Partial<BodyRepository&Pick<SqlLibrarySessionRepository,'cloudArticlePlain'|'prepareArchivedArticle'|'cloudBookRecovery'>>;session:()=>Promise<ApplicationSyncV2Account>;bootstrap:()=>Promise<{accountId:string;syncV2:unknown;devices:import('./signing-keys').ApprovedLegacyDevice[];libraryEpoch?:string;contentGeneration?:string}>;createUi?:(ports:SyncV2UiStateOptions)=>Ui;allowLoopback?:boolean;bodyInstall?:<T>(work:()=>Promise<T>)=>Promise<T>;allowBodies?:()=>Promise<boolean>;prepareArchivedAsset?:import('./account-control').AccountControlOptions['prepareArchivedAsset'];prepareArchivedBook?:import('./account-control').AccountControlOptions['prepareArchivedBook'];now?:()=>number;remainingMillis?:()=>number;extendCloudChoiceBudget?:(originals?:ReadonlyMap<string,NativeBodySource>)=>void;clock?:TrustedClock;progress?:()=>import('../cloud/sync-progress').SyncProgress|undefined}){
  const {account,repository}=options,lifetime=options.lifetime??new SyncV2Lifetime();
  // Retain the writer lease through SQL. Read/crypto/network waits can unwind
  // immediately; their late results cannot cross another guarded IO boundary.
@@ -184,7 +185,7 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
    const plain=await readArticlePlain(id);
    return plain?articleBodyRevision(entity,plain):undefined;
   });await business.initialize();
-  const control=runtime.accountControl({business,recovery:space.recovery,trustedNow:()=>clock.now(),preserveStalePublication:true,choiceShouldYield:()=>!options.singleRound&&roundDeadline!==0&&remaining()<20_000,prepareArchivedBook:options.prepareArchivedBook,prepareArchivedAsset:options.prepareArchivedAsset,prepareArchivedArticle:repository.prepareArchivedArticle?.bind(repository)});
+  const control=runtime.accountControl({business,recovery:space.recovery,trustedNow:()=>clock.now(),preserveStalePublication:true,choiceShouldYield:()=>!options.singleRound&&roundDeadline!==0&&remaining()<20_000,choiceRecoveryBudget:(originals:ReadonlyMap<string,NativeBodySource>)=>options.extendCloudChoiceBudget?.(originals),prepareArchivedBook:options.prepareArchivedBook,prepareArchivedAsset:options.prepareArchivedAsset,prepareArchivedArticle:repository.prepareArchivedArticle?.bind(repository)});
   const recoverConflict=async()=>{
    // Confirm the same immutable request first. Only a recorded CAS rejection
    // authorizes refreshing the winning identity/account and retiring its journal.

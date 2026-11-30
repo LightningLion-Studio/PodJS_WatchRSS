@@ -37,6 +37,18 @@ test('accepted work can extend a live budget without moving its start or revivin
  expect(live.remainingMillis()).toBe(2*CLOUD_SYNC_BUDGET_MILLIS);
  expect(()=>expired.extendTo(3*CLOUD_SYNC_BUDGET_MILLIS)).toThrow('cloud_sync_deadline_exceeded');
 });
+test('recovery can reserve a full window only while the foreground round is live',()=>{
+ let now=0;
+ const initial=3*CLOUD_SYNC_BUDGET_MILLIS,recovery=6*CLOUD_SYNC_BUDGET_MILLIS;
+ const live=new CloudSyncBudget(()=>now,initial),expired=new CloudSyncBudget(()=>now,initial);
+ now=initial-30_000;
+ live.extendRemaining(recovery);
+ expect(live.remainingMillis()).toBe(recovery);
+ now=initial;
+ expect(()=>expired.extendRemaining(recovery)).toThrow('cloud_sync_deadline_exceeded');
+ now+=recovery-30_000;
+ expect(live.check).toThrow('cloud_sync_deadline_exceeded');
+});
 test('records failure keeps its real lane category even when another snapshot requires an upgrade',async()=>{
  const f=await fixture(),events:any[]=[],records:any[]=[];await f.phone();Object.defineProperty(f.session.client,'requiredFeatures',{get:()=>['future.feature']});
  f.session.records=async()=>({pull:async()=>0,flushInteractions:async()=>{throw new ReferenceError('setTimeout is not defined');}}) as any;

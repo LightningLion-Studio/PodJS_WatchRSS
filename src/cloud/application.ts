@@ -40,6 +40,7 @@ import {followsV2Head,type CloudSyncResult} from './service';
 import type {WatchAccountIdentity} from '../account/store';
 let owner:ReturnType<typeof start>|undefined;let approvalPageActive=false;
 const CLOUD_CHOICE_BUDGET_MILLIS=15*60*1000;
+const CLOUD_CHOICE_RECOVERY_BUDGET_MILLIS=30*60*1000;
 let nextAccountGeneration=0;
 const progressListeners=new Set<(snapshot:import('./sync-progress').SyncProgressSnapshot|undefined)=>void>();
 const approvalListeners=new Set<()=>void>(),approverListeners=new Set<()=>void>(),handoffListeners=new Set<()=>void>();
@@ -136,7 +137,17 @@ function start(){
     v2Progress=progress;
     try{return await work();}finally{v2Progress=undefined;}
    };
-   const opened=await v2Exclusive(()=>trackV2(async()=>openApplicationSyncV2({progress:()=>v2Progress,remainingMillis:()=>v2Budget?.remainingMillis()??0,extendCloudChoiceBudget:()=>v2Budget?.extendTo(CLOUD_CHOICE_BUDGET_MILLIS),lifetime,host:accountHost,cleanupHost:<T>(method:string,args:Record<string,unknown>)=>hostOperation<T>(method,args).result,transport,account,session,legacyDeviceId:ready.deviceId,keys:{currentKeyVersion:async()=>Math.max(0,...heldKeys.keys()),accountKey:async(_u,v)=>{const key=heldKeys.get(v??Math.max(0,...heldKeys.keys()));return key?new Uint8Array(key):undefined;}},repository:await getLibrarySyncRepository(),prepareArchivedAsset:(key,archive)=>prepareArchivedNoteAsset(new NoteAssetFileIndex(projectionSql(accountHost)),fileChunks,key,archive,()=>v2Guard.require()),prepareArchivedBook:async(book,archive,native)=>{
+   const extendCloudChoiceBudget=(originals?:ReadonlyMap<string,{size:number}>)=>{
+    if(!originals){v2Budget?.extendTo(CLOUD_CHOICE_BUDGET_MILLIS);return;}
+    let bytes=0;
+    for(const original of originals.values())bytes+=original.size;
+    // Reserve time for local proof checks, one archive at a time, and byte verification.
+    const estimate=CLOUD_CHOICE_BUDGET_MILLIS+originals.size*1000+Math.ceil(bytes/16384)*1000;
+    const durationMillis=Math.max(CLOUD_CHOICE_RECOVERY_BUDGET_MILLIS,estimate);
+    v2Budget?.extendRemaining(durationMillis);
+    appLogger.i('CloudChoiceRecovery',JSON.stringify({event:'recovery-budget',rows:originals.size,durationMillis}));
+   };
+   const opened=await v2Exclusive(()=>trackV2(async()=>openApplicationSyncV2({progress:()=>v2Progress,remainingMillis:()=>v2Budget?.remainingMillis()??0,extendCloudChoiceBudget,lifetime,host:accountHost,cleanupHost:<T>(method:string,args:Record<string,unknown>)=>hostOperation<T>(method,args).result,transport,account,session,legacyDeviceId:ready.deviceId,keys:{currentKeyVersion:async()=>Math.max(0,...heldKeys.keys()),accountKey:async(_u,v)=>{const key=heldKeys.get(v??Math.max(0,...heldKeys.keys()));return key?new Uint8Array(key):undefined;}},repository:await getLibrarySyncRepository(),prepareArchivedAsset:(key,archive)=>prepareArchivedNoteAsset(new NoteAssetFileIndex(projectionSql(accountHost)),fileChunks,key,archive,()=>v2Guard.require()),prepareArchivedBook:async(book,archive,native)=>{
     const books=(await getLibrarySyncRepository()).books;
     if(!books)throw Error('book_storage_unavailable');
     const check=()=>v2Guard.require(),work=bookFileWork(fileChunks,hostOperation,check);

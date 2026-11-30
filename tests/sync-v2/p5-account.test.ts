@@ -43,11 +43,12 @@ test('P5 an accepted choice resumes verified rows and advances a saved write pla
   await dirtyRollback(f);
   const {CloudChoiceYielded,WatchAccountControl}=await import('../../src/sync-v2/account-control');
   const options=(f.control as any).o;
-  let shouldYield=false;
-  const control=new WatchAccountControl({...options,choiceShouldYield:()=>shouldYield,business:{...options.business,prepareFeed:f.native.prepareFeed.bind(f.native)}});
+  let shouldYield=false,recoveryStarted=0;
+  const control=new WatchAccountControl({...options,choiceShouldYield:()=>shouldYield,choiceRecoveryBudget:()=>{recoveryStarted++;},business:{...options.business,prepareFeed:f.native.prepareFeed.bind(f.native)}});
   const preview=await control.pendingChoice();
   await expect(control.chooseCloud(preview!.proof,id(),undefined,progress=>{if(progress.done)shouldYield=true;})).rejects.toBeInstanceOf(CloudChoiceYielded);
   expect((await f.projection.readStableState()).pendingChoice).not.toBeNull();
+  expect(recoveryStarted).toBe(0);
   shouldYield=false;
   f.projection.candidatePage=async()=>{throw Error('repeated candidate scan');};
   f.projection.cloudRows=async()=>{throw Error('repeated cloud scan');};
@@ -62,6 +63,7 @@ test('P5 an accepted choice resumes verified rows and advances a saved write pla
   const counts:number[]=[];
   await control.resumeCloudChoice(progress=>{counts.push(progress.done);});
   expect(plans).toBe(2);expect(counts[0]).toBeGreaterThan(0);
+  expect(recoveryStarted).toBe(1);
   expect(reopenedCandidates).toBe(0);
   expect((await f.projection.readStableState()).pendingChoice).toBeNull();
   expect(f.server.choiceCalls).toBe(1);expect(f.server.acks).toHaveLength(1);

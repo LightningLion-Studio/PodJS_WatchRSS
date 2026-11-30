@@ -29,6 +29,7 @@ export class CloudSyncBudget {
  private readonly started:number;private expired=false;
  constructor(private readonly now=()=>globalThis.performance?.now?.()??Date.now(),private limitMillis=CLOUD_SYNC_BUDGET_MILLIS){this.started=now();}
  extendTo(limitMillis:number){this.check();this.limitMillis=Math.max(this.limitMillis,limitMillis);}
+ extendRemaining(limitMillis:number){this.extendTo(this.now()-this.started+limitMillis);}
  remainingMillis(){return this.expired?0:Math.max(0,this.limitMillis-(this.now()-this.started));}
  check=()=>{if(this.expired||this.now()-this.started>=this.limitMillis){this.expired=true;throw new CloudSyncDeadlineError();}};
 }

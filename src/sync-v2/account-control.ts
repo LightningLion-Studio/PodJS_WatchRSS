@@ -60,6 +60,7 @@ export interface AccountControlOptions {
  progress?:()=>import('../cloud/sync-progress').SyncProgress|undefined;
  yieldControl?:()=>Promise<void>;
  choiceShouldYield?:()=>boolean;
+ choiceRecoveryBudget?:(originals:ReadonlyMap<string,NativeBodySource>)=>void;
  store:WatchProjectionStore;http:SyncV2Http;reader:WatchCloudIndex;publisher:WatchIndexPublisher;
  crypto:EnvelopeCrypto&SigningPort;approved:(id:string)=>Promise<ApprovedKey>;
  author:()=>Promise<{deviceId:string;alias:string;own:{commitOid:string|null;revision:string}}>;
@@ -519,7 +520,9 @@ export class WatchAccountControl {
    if(this.o.choiceShouldYield?.())throw new CloudChoiceYielded();
    const incomingBody=legacy?.entry.transferBody as LegacyBodyRef|undefined;
    const requiredRecovery=retained?.localOnly.length?{keys:retained.localOnly,copyId:digest(['retain-unsent-notes',capture.accountOid,intent.requestId]).slice(0,32)}:undefined;
-   checkCapture(await this.o.store.readStableState(),capture);await this.o.recovery.applyCloud({capture,local,cloud,requiredRecovery,...(capturedKeys?{capturedKeys}:{}),...(incomingBody?{incomingBody}:{}),...(legacy?.entry.localTransfer&&!incomingBody?{incomingMetadata:true}:{}),explicitCloudChoice:true,next,statements,nativeBodies,witness,releaseProjection});
+   checkCapture(await this.o.store.readStableState(),capture);
+   if(!intent.legacyKey)this.o.choiceRecoveryBudget?.(nativeBodies);
+   await this.o.recovery.applyCloud({capture,local,cloud,requiredRecovery,...(capturedKeys?{capturedKeys}:{}),...(incomingBody?{incomingBody}:{}),...(legacy?.entry.localTransfer&&!incomingBody?{incomingMetadata:true}:{}),explicitCloudChoice:true,next,statements,nativeBodies,witness,releaseProjection});
   }finally{await releaseProjection();}
   this.verifiedChoice=undefined;
   if(!intent.legacyKey)await this.flushApplied();await this.o.store.dropInactiveCloudRows(s.cloud.current.treeRoot);return {applied:!intent.legacyKey,commit:null,...(intent.legacyKey?{discarded:true}: {})};
