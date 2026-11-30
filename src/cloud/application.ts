@@ -1,3 +1,4 @@
+import {bindWrb3} from '../sync-v3/bluetooth-binding';
 import {createSignal} from 'solid-js';
 import {withAccountLease} from '../account/lease';
 import {WatchTokenManager} from '../account/token';
@@ -109,6 +110,29 @@ function start(){
    return next;
   };
   const clearV2Keys=()=>{for(const key of heldKeys.values())key.fill(0);heldKeys.clear();};cleanups.push(clearV2Keys);
+  cleanups.push(bindWrb3(async()=>{
+   const ready=syncV2Ready,keys=heldKeys,account=await summaryAccountStore.read();
+   if(!ready||!account||account.userId!==ready.userId||!keys.size||disposed)return;
+   const [{WatchBlockCache},{context,watchCrypto},{createCloudHostPorts}]=await Promise.all([
+    import('../sync-v3/block-cache'),import('../sync-v3/crypto'),import('./host-ports'),
+   ]);
+   const scope=cloudAccountIdentity(account);
+   const requireCurrent=()=>{guard.require();if(disposed||identity!==scope||heldKeys!==keys||!keys.size)throw Error('client_bt_auth_failed');};
+   requireCurrent();
+   const check=async()=>{requireCurrent();const current=await summaryAccountStore.read();if(!current||cloudAccountIdentity(current)!==scope)throw Error('client_bt_auth_failed');await summaryAccountStore.assertLibraryOwner(current);requireCurrent();};
+   await check();
+   const request:import('./host-ports').CloudHostRequest=async(method,args)=>{requireCurrent();return host(method,args);};
+   const ports=createCloudHostPorts(request,{require:requireCurrent});
+   const cache=new WatchBlockCache(projectionSql(request),{
+    read:async path=>{await check();return ports.files.read(path);},
+    writeAtomic:async(path,bytes)=>{await check();return ports.files.writeAtomic(path,bytes);},
+    remove:async path=>{requireCurrent();await request('file.delete',{path});},
+    size:async path=>{await check();const value=await request<{exists:boolean;file:boolean;size:number}>('file.stat',{path});return value.exists&&value.file?value.size:undefined;},
+   },scope);
+   return {context:context(watchCrypto(request,ports.crypto.sha256),account.userId.toLowerCase(),async version=>{
+    requireCurrent();return keys.get(version);
+   }),deviceId:ready.deviceId,cache};
+  }));
   syncV2=watchSyncV2Product({enabled:SYNC_V2_PRODUCT.syncV2,drainOnStop:true,announced:async()=>!!syncV2Ready?.syncV2,install:installApplicationSyncV2Ui,open:async lifetime=>{
    const v2Host=cloudRunHost((async<T>(method:string,args:Record<string,unknown>)=>{
     const cleanup=['file.delete','file.closeText','secure.release','cloud.release','crypto.closeSealedGzip'].includes(method);

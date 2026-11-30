@@ -1,3 +1,4 @@
+import {bluetoothCapability} from '../sync-v3/bluetooth';
 import {BOOK_STATE_ACTION} from './library-binary/book-state';
 import type {SqlCancellationCheck} from '../core/types';
 import {knownRecordValue} from '../cloud/compatibility';
@@ -65,6 +66,7 @@ export interface LibrarySessionOptions {
  binary?:BinarySessionPort;
  resume?:ResumeSessionPort;
  localObjects?:WatchLocalObjectSession;
+ wrb3?: ()=>Promise<((stream:SyncByteStream)=>Promise<void>)|undefined>;
  actionSession?:object;
  acquireSession?:()=>()=>void;
  filterRequest?:RequestFilter<JsonObject,JsonObject>;
@@ -193,6 +195,7 @@ export class LibrarySyncSession {
      if(!rejection&&request.action==='syncBooks'&&(!this.peerCapabilities.supportsBookSyncV1||this.extensionCapabilities().supportsBookSyncV1!==true))rejection={success:false,action:'syncBooks',version:1,errorCode:'book_sync_not_negotiated'};
      if(!rejection&&request.action==='syncBooks'&&['readingSummary','readingDelta','readingCommit'].includes(String(request.phase))&&(!this.peerCapabilities.supportsBookReadingDeltaV1||this.extensionCapabilities().supportsBookReadingDeltaV1!==true))rejection={success:false,action:'syncBooks',version:1,errorCode:'book_reading_delta_not_negotiated'};
     }
+    let wrb3: ((stream:SyncByteStream)=>Promise<void>)|undefined;
     let response:JsonObject,pending:PendingSyncSuccess|null=null,ackIntake:BoundLocalTransferIntake|undefined,legacySubset=false;
     if(rejection){response=accepted?{...rejection,...persistentFields}:rejection;await this.write(response);}
     else if(!unsupported()&&string(request.action)===ACTION_SYNC_LIBRARY&&string(request.phase)==='manifest'){
@@ -209,10 +212,13 @@ export class LibrarySyncSession {
      if(unsupported())response={success:false,version:PROTOCOL_VERSION,minimumPhoneProtocolVersion:MIN_SUPPORTED_PHONE_PROTOCOL_VERSION,action:ACTION_SYNC_LIBRARY,message:`手机版版本过低，请升级到最新版后再同步（最低蓝牙协议 v${MIN_SUPPORTED_PHONE_PROTOCOL_VERSION}，当前 v${optLong(request.version)}）`};
      else if(string(request.action)===ACTION_SYNC_LIBRARY&&string(request.phase)==='probe'){
       this.capabilities(request);let ipUpgradeAccepted=false;const descriptor=wireFields.object(request.ipEndpointDescriptor);
-      if(descriptor&&this.options.offerIpEndpoint)try{ipUpgradeAccepted=await this.options.offerIpEndpoint(descriptor);}catch{}
+      const offered=wireFields.object(request.syncV3);
+      if(offered?.version===3&&offered.framing==='WRB3'&&offered.maxChunkWireBytes===bluetoothCapability.maxChunkWireBytes&&this.connection.detachStream)
+       wrb3=await this.options.wrb3?.();
+      if(!wrb3&&descriptor&&this.options.offerIpEndpoint)try{ipUpgradeAccepted=await this.options.offerIpEndpoint(descriptor);}catch{}
       this.log.event("request.syncLibrary.probe",{remoteDeviceId:request.deviceId,ipUpgradeAccepted});
       const account=await this.options.handleAction?.accountBinding?.();this.check();
-      response={...buildProbeResponse(localId,{...this.options.handleAction?.capabilities,...this.options.capabilities,supportsManifestBatches:true,supportsPersistentSession:true,supportsTransferByteProgress:true},this.options.watchCapabilities),...await this.options.localObjects?.probe(request),...await this.options.resume?.probe(request,this.actionContext),...await this.options.binary?.probe(request,this.actionContext),...(account?{account}:{}),sentAt:this.now(),ipUpgradeAccepted};
+      response={...buildProbeResponse(localId,{...this.options.handleAction?.capabilities,...this.options.capabilities,supportsManifestBatches:true,supportsPersistentSession:true,supportsTransferByteProgress:true},this.options.watchCapabilities),...await this.options.localObjects?.probe(request),...await this.options.resume?.probe(request,this.actionContext),...await this.options.binary?.probe(request,this.actionContext),...(account?{account}:{}),sentAt:this.now(),ipUpgradeAccepted,...(wrb3?{syncV3:bluetoothCapability}:{})};
      }
      else if(request.action===BOOK_STATE_ACTION&&persistent&&this.options.binary?.bookState)response=await this.options.binary.bookState(request,this.actionContext);
      else if(request.action==='syncDomains')response=await this.domainAction(request,persistent,localId);
@@ -256,6 +262,13 @@ export class LibrarySyncSession {
     if(!ack?.success||!ack.applied){this.diagnosticFailed=true;for(const item of iterateRequestItems(request))this.trace?.item({...item,reasonCode:'ack_missing',result:'rejected'});}
     if(request.action==='syncBooks'&&response.success===true&&ack?.success&&ack.applied&&response.complete===true)this.trace?.item({kind:'book',id:request.bookId,result:'applied',reasonCode:'none'});
     const result={request,response,ack,libraryApplied};results.push(result);this.options.onActionCompleted?.(result);this.status(legacySubset&&libraryApplied?{phase:'handoff',message:'请在手机查看整次同步结果'}:{phase:'complete',applied:libraryApplied});
+    if(wrb3&&ack?.success&&ack.applied){
+     this.check();
+     this.status({phase:'receiving'});
+     const stream=this.connection.detachStream!();
+     try{await wrb3(stream);}finally{await stream.close();}
+     return results;
+    }
     if(!persistent)return results;
    }
   }catch(error){this.diagnosticFailed=true;this.status({phase:'error',message:error instanceof Error?error.message:String(error)});throw this.options.binary?.failed?.(error,this.actionContext)??error;}

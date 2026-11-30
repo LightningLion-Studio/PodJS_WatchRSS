@@ -1,0 +1,93 @@
+import {hex, sha256Hex} from '@podjs/framework/crypto';
+import type {CloudBlobStore} from '../cloud/cache';
+import type {SqlDatabase} from '../core/types';
+import type {BlockCache} from './bluetooth';
+import {hexId, utf8} from './crypto';
+import {manifestIndex, readHeader} from './wrc3';
+
+type Files = Pick<CloudBlobStore, 'read' | 'writeAtomic'> & {
+  remove(path: string): Promise<void>; size?(path: string): Promise<number | undefined>;
+};
+const maxCacheBytes = 96 * 1024 * 1024;
+const cacheRoot = 'watch-cloud-cache/sync3';
+let serialized: Promise<unknown> | undefined;
+export class WatchBlockCache implements BlockCache {
+  private ready?: Promise<void>;
+  private readonly root: string;
+  constructor(private readonly db: Pick<SqlDatabase, 'query' | 'transaction'>, private readonly files: Files,
+    accountScope: string, private readonly budget = maxCacheBytes, private readonly now = Date.now) {
+    if (!Number.isSafeInteger(budget) || budget < 0 || budget > maxCacheBytes) throw Error('invalid_cache_budget');
+    this.root = cacheRoot + '/' + sha256Hex(utf8(accountScope));
+  }
+  private initialize() {
+    return this.ready ??= this.db.transaction([{sql: `CREATE TABLE IF NOT EXISTS sync3_watch_chunks (
+      path TEXT PRIMARY KEY, root TEXT NOT NULL, bytes INTEGER NOT NULL, used INTEGER NOT NULL)`},
+    {sql: 'CREATE INDEX IF NOT EXISTS sync3_watch_chunks_lru ON sync3_watch_chunks(root,used)'}]).catch(error => {
+      this.ready = undefined;
+      throw error;
+    });
+  }
+  private path(blob: string, index: number) {
+    if (!hexId.test(blob) || !Number.isInteger(index) || index < 0 || index >= 4096) throw Error('invalid_block_key');
+    return this.root + '/' + blob + '-' + index + '.bin';
+  }
+  private async lock<T>(work: () => Promise<T>) {
+    const task = (serialized?.catch(() => {}) ?? Promise.resolve()).then(work);
+    serialized = task;
+    try { return await task; } finally { if (serialized === task) serialized = undefined; }
+  }
+  async has(blob: string, index: number) {
+    await this.initialize();
+    const path = this.path(blob, index);
+    const [row] = await this.db.query('SELECT bytes FROM sync3_watch_chunks WHERE path=?', [path]);
+    return !!row && (!this.files.size || await this.files.size(path) === row.bytes);
+  }
+  async get(blob: string, index: number) {
+    const path = this.path(blob, index);
+    return this.lock(async () => {
+      await this.initialize();
+      const [row] = await this.db.query('SELECT bytes FROM sync3_watch_chunks WHERE path=?', [path]);
+      if (!row) return undefined;
+      const bytes = await this.files.read(path);
+      if (bytes?.length !== row.bytes) {
+        await this.removePath(path);
+        return undefined;
+      }
+      await this.db.transaction([{sql: 'UPDATE sync3_watch_chunks SET used=? WHERE path=?', params: [this.now(), path]}]);
+      return bytes;
+    });
+  }
+  async put(blob: string, index: number, wire: Uint8Array) {
+    const header = readHeader(wire);
+    if (header.index !== index || header.index === manifestIndex || hex(header.id) !== blob) throw Error('invalid_block_key');
+    if (wire.length > this.budget) throw Error('cache_storage_full');
+    const path = this.path(blob, index);
+    await this.lock(async () => {
+      await this.initialize();
+      const [total] = await this.db.query('SELECT COALESCE(SUM(bytes),0) AS bytes FROM sync3_watch_chunks WHERE path<>?',
+        [path]);
+      let used = Number(total.bytes);
+      while (used + wire.length > this.budget) {
+        const [oldest] = await this.db.query('SELECT path,bytes FROM sync3_watch_chunks WHERE path<>? ORDER BY used,path LIMIT 1',
+          [path]);
+        if (!oldest || !/^watch-cloud-cache\/sync3\/[0-9a-f]{64}\/[0-9a-f]{32}-[0-9]+\.bin$/.test(String(oldest.path))) throw Error('invalid_cache_index');
+        await this.removePath(String(oldest.path));
+        used -= Number(oldest.bytes);
+      }
+      // Persist the index before publication. A power cut can leave a missing
+      // file, which get() removes. It cannot leave an untracked large file.
+      await this.db.transaction([{sql: 'INSERT OR REPLACE INTO sync3_watch_chunks(path,root,bytes,used) VALUES (?,?,?,?)',
+        params: [path, this.root, wire.length, this.now()]}]);
+      try { await this.files.writeAtomic(path, wire); }
+      catch (error) { await this.removePath(path); throw error; }
+    });
+  }
+  private async removePath(path: string) {
+    await this.files.remove(path);
+    await this.db.transaction([{sql: 'DELETE FROM sync3_watch_chunks WHERE path=?', params: [path]}]);
+  }
+  async remove(blob: string, index: number) {
+    await this.initialize();
+    return this.lock(() => this.removePath(this.path(blob, index)));
+  }
+}

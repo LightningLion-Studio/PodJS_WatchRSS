@@ -1,3 +1,4 @@
+import {capability, capabilityHeader} from '../sync-v3/capability';
 import {snapshotDeferred} from './snapshot-deferral';
 import {cloudFormatFailure,emitCloudFormat,type CloudFormatHttpMetric} from './format-diagnostic';
 import {cloudFormatCapabilities} from './compatibility';
@@ -57,7 +58,7 @@ export class WatchCloudClient {
     // GET/bootstrap and cancellation remain available; never invent a header.
     if(this.requiredFormatFeatures.length&&((method==='POST'&&['/functions/v1/cloud/records','/functions/v1/cloud/snapshots/reserve','/functions/v1/cloud/snapshots/complete'].includes(path))||(method==='PUT'&&path.startsWith('/functions/v1/cloud/uploads/'))))throw new CloudRequestError(426,'cloud_format_upgrade_required');
     const token=this.options.refreshToken?await this.options.refreshToken(false):this.options.accessToken;
-    const headers: Record<string, string> = { accept: "application/json", authorization: `Bearer ${token}` };
+    const headers: Record<string, string> = { accept: "application/json", authorization: `Bearer ${token}`, [capabilityHeader]:capability };
     if(method!=='GET'&&path.startsWith('/functions/v1/cloud/')&&!path.endsWith('/bootstrap')){
       const epoch=this.epoch??this.options.libraryEpoch;if(!epoch)throw Error('client_upgrade_required');headers['x-watchrss-library-epoch']=epoch;
     }

@@ -1,3 +1,4 @@
+import {capability, capabilityHeader} from '../sync-v3/capability';
 import {SYNC_V2_TEST_BUILD} from '#sync-v2-build';
 import {decodeObjectBatch} from '@podjs/framework/object-frame';
 /** Explicit isolated-backend adapter. No runtime registration or global fetch. */
@@ -52,7 +53,7 @@ export class SyncV2Http {
   if(path!=='/capabilities'){if(!this.flags)await this.capabilities();const route=decodeURIComponent(path.split('?')[0]!),write=method==='PUT'||method==='POST'&&(['/devices/signing-key','/objects/reserve','/state-refs','/recipe-refs','/refs/cas','/account/publish','/history/prepare','/choices/cloud','/acks/applied'].includes(route)||/^\/objects\/[^/]+\/complete$/.test(route));const content=(route==='/objects/reserve'&&body?.channel==='content')||route==='/recipe-refs'||/^\/objects\/(blob|recipe)(?::|%3A)/i.test(route)&&write;if((route==='/demand'||route==='/availability/check'||route==='/recipe-refs'||/^\/objects\/(blob|recipe):/.test(route))&&(!this.contentWrite||this.flags.contentWrite!==true))throw Error('feature_disabled');if(['/history','/history/prepare'].includes(route)&&this.flags.historyRestore!==true)throw Error('feature_disabled');if(this.flags.read!==true||write&&(content?this.flags.contentWrite:this.flags.indexWrite)!==true)throw Error('feature_disabled');}if(!s.accessToken||!s.legacyDeviceId)throw Error('authorization_required');
   const query=method==='GET'?(path.includes('?')?'&':'?')+Object.entries(this.scope).map(([k,v])=>encodeURIComponent(k)+'='+encodeURIComponent(v)).join('&'):'';
   if(path.split('?')[0]==='/availability/custody'&&(!this.contentWrite||this.flags?.contentWrite!==true))throw Error('feature_disabled');
-  await this.requestGuard?.();return this.transport.request({method,url:this.prefix+path+query,headers:{Authorization:'Bearer '+s.accessToken,'x-watchrss-cloud-device-id':s.legacyDeviceId,'Content-Type':raw?'application/octet-stream':'application/json',...extra},...(raw||body!==undefined?{body:raw??jsonBytes(body)}:{}),timeoutMs:10000,readTimeoutMs:path.startsWith('/events')?30000:10000,acceptHttpErrors:true});
+  await this.requestGuard?.();return this.transport.request({method,url:this.prefix+path+query,headers:{Authorization:'Bearer '+s.accessToken,'x-watchrss-cloud-device-id':s.legacyDeviceId,[capabilityHeader]:capability,'Content-Type':raw?'application/octet-stream':'application/json',...extra},...(raw||body!==undefined?{body:raw??jsonBytes(body)}:{}),timeoutMs:10000,readTimeoutMs:path.startsWith('/events')?30000:10000,acceptHttpErrors:true});
  }
  async json(method:string,path:string,body?:any){
   const route=decodeURIComponent(path.split('?')[0]!);

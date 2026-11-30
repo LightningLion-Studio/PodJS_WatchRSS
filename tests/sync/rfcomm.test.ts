@@ -3,7 +3,7 @@ import {RfcommLibraryListener,HostSyncByteStream,WATCH_RSS_RFCOMM_UUID,WATCH_RSS
 import {encodeFrame,FrameDecoder,type JsonObject} from '../../src/sync/protocol.ts';
 import type {LibrarySessionRepository} from '../../src/sync/session.ts';
 const operation=<T>(value:T)=>({result:Promise.resolve(value),cancel(){}});
-function setup(request:JsonObject={action:'syncLibrary',phase:'probe',version:14}){const chunks=[encodeFrame(request),encodeFrame({action:'responseAck',success:true,phase:'applied',applied:true})];let offset=0;const closed=new Set<string>(),listenCalls:unknown[]=[],sent:JsonObject[]=[],decoder=new FrameDecoder();
+function setup(request:JsonObject={action:'syncLibrary',phase:'probe',version:14}){const chunks=[encodeFrame(request),encodeFrame({action:'ack',success:true,phase:'applied',applied:true})];let offset=0;const closed=new Set<string>(),listenCalls:unknown[]=[],sent:JsonObject[]=[],decoder=new FrameDecoder();
  const ports:RfcommPorts={radio:{requestPermission:()=>operation("granted" as const),status:async()=>({available:true,permission:'granted',enabled:true}),listen:(name,uuid)=>{listenCalls.push([name,uuid]);return operation({id:'listener-1'});},accept:()=>operation({id:'stream-1',remoteName:'Phone',remoteAddress:'fixture'}),close:async id=>{closed.add(id);return {closed:true};}},streams:{read:(_id,max)=>{const head=chunks[0];if(!head)return operation({eof:true,dataBase64:''});const bytes=head.slice(offset,offset+Math.min(max,7));offset+=bytes.length;if(offset===head.length){chunks.shift();offset=0;}return operation({eof:false,dataBase64:Buffer.from(bytes).toString('base64')});},write:(_id,bytes)=>{sent.push(...decoder.push(bytes));return operation({written:bytes.length});},close:async id=>{closed.add(id);return {closed:true};}}};
  const repository={deviceId:async()=>'watch'} as LibrarySessionRepository;return {ports,closed,listenCalls,sent,listener:new RfcommLibraryListener(repository,ports)};
 }
@@ -79,4 +79,21 @@ test('B2 handoff uses the returned host handle and honors a racing close',async(
  finish({id:'late-owner'});
  await expect(claim).rejects.toThrow('AUTH_REVOKED');
  expect(f.closed.has('closing')).toBe(true);
+});
+
+test('RFCOMM selects WRB3 only for a mutually supported probe and detaches after the applied ACK', async () => {
+ const cap = {version:3,framing:'WRB3',maxChunkWireBytes:65616};
+ for (const offered of [undefined, cap]) {
+  const f = setup({action:'syncLibrary',phase:'probe',version:14,...(offered?{syncV3:offered}:{})});
+  let handedOff = false;
+  const result = await f.listener.start({wrb3:async()=>async stream=>{
+   expect(f.sent[0].syncV3).toEqual(cap);
+   expect(await stream.read(1,100)).toBeNull();
+   handedOff = true;
+  }});
+  expect(handedOff).toBe(!!offered);
+  expect(result[0].ack?.applied).toBe(true);
+  expect(f.sent[0].syncV3).toEqual(offered);
+  expect(f.closed).toEqual(new Set(['listener-1','stream-1']));
+ }
 });
