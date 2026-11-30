@@ -4,7 +4,7 @@ import {initializeMemoSchema} from '../../src/notes/repository';
 import {SqlBusinessSource} from '../../src/sync-v2/source';
 import {watchLocalProjection} from '../../src/sync-v2';
 import {checkCapture,initialState} from '../../src/sync-v2/state';
-import {entityKey} from '../../src/sync-v2/protocol';
+import {canonical,entityKey} from '../../src/sync-v2/protocol';
 import {addRevision,revisionDelta} from '../../src/sync-v2/business-revision';
 import {SqlFixture,binding,idKey,scope,libraryId,account} from './fixture';
 async function seed(){const db=new SqlFixture();await initializeSchema(db);await initializeMemoSchema(db);await db.execute("INSERT INTO memo_notes VALUES('n',NULL,'original','m','p','h','b','ancestor',0,1,2,'watch',0,0)");const store=db.store();await store.initialize();return {db,store};}
@@ -58,3 +58,27 @@ test('SyncV2 R09 repair and epoch rotation roll back together at every SQL bound
  await installBusinessRevision(db);expect((db.raw.query('SELECT epoch FROM business_sync_revision').get() as any).epoch).not.toBe((marker as any).epoch);expect(db.raw.query("SELECT sql FROM sqlite_master WHERE name='syncv2_memo_notes_update'").get()).not.toBeNull();
 }finally{db.close();}});
 test('SyncV2 R09 repair response loss persists epoch once; unchanged retry preserves completion',async()=>{const {installBusinessRevision}=await import('../../src/sync-v2/business-revision');const {db,store}=await seed();try{await store.beginScan(binding);await finish(db,store);const old=db.raw.query('SELECT * FROM business_sync_revision').get();db.raw.exec('DROP TRIGGER syncv2_memo_notes_update');db.afterCommit=true;await expect(installBusinessRevision(db)).rejects.toThrow('injected_after_commit');db.afterCommit=false;const repaired=db.raw.query('SELECT * FROM business_sync_revision').get();expect(repaired).not.toEqual(old);expect((await installBusinessRevision(db)).ddl).toBe(0);expect(db.raw.query('SELECT * FROM business_sync_revision').get()).toEqual(repaired);expect((await store.beginScan(binding)).hit).toBe(false);await finish(db,store);const cp=await store.checkpoint();for(let i=0;i<3;i++){db.sql=[];const next=db.store();expect((await next.initialize()).ddl).toBe(0);expect(db.sql.filter(s=>/^(?:DROP|CREATE) TRIGGER|^UPDATE business_sync_revision SET epoch/.test(s))).toEqual([]);expect(db.raw.query('SELECT * FROM business_sync_revision').get()).toEqual(repaired);expect(await next.checkpoint()).toEqual(cp);expect((await next.beginScan(binding)).hit).toBe(true);}}finally{db.close();}});
+
+test('cloud cache prune indexes reverse references when reopening an existing store',async()=>{
+ const {db,store}=await seed();
+ try{
+  const scopeKey=canonical(scope);
+  await db.execute('DROP INDEX IF EXISTS cache_ref');
+  await db.transaction([
+   {sql:'INSERT INTO podjs_sql_cache_values VALUES(?,?,?)',params:[scopeKey,'active','encrypted']},
+   {sql:'INSERT INTO podjs_sql_cache_values VALUES(?,?,?)',params:[scopeKey,'stale','encrypted']},
+   {sql:'INSERT INTO podjs_sql_cache_values VALUES(?,?,?)',params:['other','stale','encrypted']},
+   {sql:'INSERT INTO podjs_sql_cache_refs VALUES(?,?,?,?,?)',params:[scopeKey,'current','row','active','tag']},
+   {sql:'INSERT INTO podjs_sql_cache_refs VALUES(?,?,?,?,?)',params:[scopeKey,'previous','row','stale','tag']},
+  ]);
+  await db.store().initialize();
+  await store.dropInactiveCloudRows('current');
+  expect(await db.query('SELECT binding,id FROM podjs_sql_cache_values ORDER BY binding,id')).toEqual([
+   {binding:'other',id:'stale'},
+   {binding:scopeKey,id:'active'},
+  ]);
+  const prune=db.sql.find(sql=>sql.startsWith('DELETE FROM podjs_sql_cache_values WHERE'))!;
+  const plan=await db.query('EXPLAIN QUERY PLAN '+prune,[scopeKey]);
+  expect(plan.some(row=>String(row.detail).includes('cache_ref (id=?)'))).toBe(true);
+ }finally{db.close();}
+});

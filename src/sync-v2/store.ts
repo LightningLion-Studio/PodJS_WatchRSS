@@ -46,6 +46,7 @@ export interface SourceReader {
 const CLOUD_ROWS_SCHEMA=`CREATE TABLE IF NOT EXISTS syncv2_cloud_rows(scope TEXT NOT NULL,root TEXT NOT NULL,entity_key TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(scope,root,entity_key))`;
 export const PROJECTION_SCHEMA=[INDEX_OBJECT_SCHEMA,
  "CREATE TABLE IF NOT EXISTS syncv2_cloud_wire(scope TEXT NOT NULL,id TEXT NOT NULL,wire TEXT NOT NULL,tag TEXT NOT NULL,PRIMARY KEY(scope,id))",...FOLLOW_PAGES_SCHEMA,SQL_STATE_SCHEMA,...SQL_PROGRAM_SCHEMA,...SQL_AUTHENTICATED_CACHE_SCHEMA,...SQL_CHUNKED_VALUE_SCHEMA,
+ `CREATE INDEX IF NOT EXISTS cache_ref ON podjs_sql_cache_refs(id)`,
  `CREATE TABLE IF NOT EXISTS syncv2_apply_tree_v2(scope TEXT NOT NULL,plan_id TEXT NOT NULL,step INTEGER NOT NULL,prefix TEXT NOT NULL,hash TEXT NOT NULL,body TEXT NOT NULL,count INTEGER NOT NULL,PRIMARY KEY(scope,plan_id,prefix,step))`,
  ...sqlProgramRelationGuards('syncv2_apply_tree_v2','scope','plan_id','wrss_apply_tree_ready'),
  `CREATE TABLE IF NOT EXISTS syncv2_apply_work(scope TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(scope,id))`,
