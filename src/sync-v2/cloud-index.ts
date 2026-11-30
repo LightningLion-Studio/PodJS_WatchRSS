@@ -125,8 +125,9 @@ export class WatchCloudIndex {
    }
   }
   if(!uploadId)this.options.progress?.()?.stage('download');
-  // Observe queued explicit actions through the current network window.
-  const cache=readOnly||signingChanged&&saved.current?.commitOid===a.commitOid||before.cloud?.pendingPublish?.explicit||before.cloud?.pendingCloudChoice?undefined:this.options.indexObjects;
+  // A roster change invalidates decoded rows. Content-addressed bytes can
+  // still be used when the row and its current state-reference signer are verified.
+  const cache=readOnly||before.cloud?.pendingPublish?.explicit||before.cloud?.pendingCloudChoice?undefined:this.options.indexObjects;
   const objects=new Map<string,Uint8Array>(),fetch=(id:string)=>this.http.object(id,undefined,window.windowId);
   const fetchBatch=(ids:string[],save?:(values:Map<string,Uint8Array>)=>Promise<void>)=>this.http.objects(window.windowId,ids,save,this.options.readConcurrency);
   let priorTree:Promise<Map<string,Uint8Array>|undefined>|undefined;

@@ -38,6 +38,31 @@ test('legacy authenticated head without signing fingerprint revalidates without 
  }finally{f.close();}
 },30_000);
 
+test('same signed head reuses wire objects while checking fresh state references',async()=>{
+ const f=await p5Fixture();
+ try{
+  await f.publish();
+  const newReader=()=>new WatchCloudIndex(f.projection,f.http,crypto,keys,approved,async()=>{},()=>100,undefined,
+   {indexObjects:new IndexObjectCache(f.projection.indexObjects()),readConcurrency:6});
+  await newReader().pull(f.server.window(),false,fingerprint);
+  const wire=new Map([...f.server.objects].filter(([id])=>/^(tree|meta|state|state-refs):/.test(id)));
+  const cache=new IndexObjectCache(f.projection.indexObjects());
+  await cache.batch([...wire.keys()],async(_ids,save)=>save(wire));
+  const fetchRefs=f.http.stateRefs.bind(f.http);
+  const nextFingerprint='e'.repeat(64);
+  f.server.calls={};
+  f.http.stateRefs=async(...args)=>({...await fetchRefs(...args),keyId:'c'.repeat(32)});
+  await expect(newReader().pull(f.server.window(),false,nextFingerprint)).rejects.toThrow('signature_invalid');
+  expect(routes(f.server.calls,'/state-refs/')).toBe(1);
+  expect(routes(f.server.calls,'/objects/')).toBe(0);
+  f.server.calls={};
+  f.http.stateRefs=fetchRefs;
+  expect((await newReader().pull(f.server.window(),false,nextFingerprint)).rows).toBe(1);
+  expect(routes(f.server.calls,'/state-refs/')).toBe(1);
+  expect(routes(f.server.calls,'/objects/')).toBe(0);
+ }finally{f.close();}
+},30_000);
+
 test('a failed batch keeps verified siblings on disk and caps fallback GET concurrency',async()=>{
  const f=await p5Fixture();
  try{
