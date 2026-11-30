@@ -40,6 +40,32 @@ test('reopened follow plan reads indexed pages without regenerating its business
  }finally{f.close();}
 },30000);
 
+test('Keep Cloud yields between projection pages and resumes the same plan',async()=>{
+ const f=await p5Fixture();
+ try{
+  await f.scan();
+  await f.db.transaction([{sql:'CREATE TABLE deadline_counter(n INTEGER)'},{sql:'INSERT INTO deadline_counter VALUES(0)'}]);
+  const before=await f.projection.readStableState();
+  const records={keys:[],facts:[],inputHash:f.projection.inputHasher().finish(),read:async()=>[]};
+  const operations=Array.from({length:129},()=>({sql:'UPDATE deadline_counter SET n=n+1'}));
+  const build=async()=>({records,business:{async *run(){yield operations;}}});
+  const transaction=f.db.transaction.bind(f.db);
+  let shouldYield=false;
+  f.db.transaction=async statements=>{
+   await transaction(statements);
+   if(statements.some(op=>op.sql.startsWith('INSERT INTO syncv2_apply_work')))shouldYield=true;
+  };
+  await expect(f.projection.preparePagedProjection(before,build,async()=>[],{shouldYield:()=>shouldYield}))
+   .rejects.toMatchObject({message:'projection_preparing',preparation:{phase:'business',offset:0}});
+  expect(await f.db.query('SELECT n FROM deadline_counter')).toEqual([{n:0}]);
+
+  const reopened=f.db.store();
+  const prepared=await reopened.preparePagedProjection(before,build,async()=>[]);
+  await reopened.controlUpdate(before,JSON.parse(JSON.stringify(before)),prepared);
+  expect(await f.db.query('SELECT n FROM deadline_counter')).toEqual([{n:operations.length}]);
+ }finally{f.close();}
+});
+
 test('interrupted native write spool keeps authenticated pages when reopened',async()=>{
  const f=await p5Fixture();
  try{

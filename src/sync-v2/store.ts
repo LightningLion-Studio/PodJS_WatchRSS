@@ -324,7 +324,7 @@ export class WatchProjectionStore {
   const records:RecordFeed={keys:[],facts:[],inputHash:pages.inputHash,read:async(at,n)=>read(await pages.keys(at,n))};
   return this.prepareAccountProjection(before,records,[],budget,pages);
  }
- async prepareAccountProjection(before:SyncState,input:SourceRecord[]|RecordFeed,businessInput:Statement[]|StatementFeed,budget:{maxSteps?:number;maxMillis?:number;onCheckpoint?:(progress:any)=>void}={},pages?:FollowPages){
+ async prepareAccountProjection(before:SyncState,input:SourceRecord[]|RecordFeed,businessInput:Statement[]|StatementFeed,budget:{maxSteps?:number;maxMillis?:number;shouldYield?:()=>boolean;onCheckpoint?:(progress:any)=>void}={},pages?:FollowPages){
   const records=Array.isArray(input)?arrayRecordFeed(input,r=>entityKey(this.key,this.scope.repoId,r.kind,r.logicalId)):input,business=Array.isArray(businessInput)?arrayStatementFeed(businessInput):businessInput;
   await this.collectPreparations(before);let inputHash=records.inputHash;if(inputHash===undefined){const ih=this.inputHasher();for await(const page of feedPages(records))for(const r of page)ih.add(r);inputHash=ih.finish();}
   const stateHash=digest(before);let businessHash=pages?.businessHash;
@@ -342,7 +342,7 @@ export class WatchProjectionStore {
   const nextOps=async()=>{if(!ops){ops=business.run()[Symbol.asyncIterator]();for(let skip=work.offset;skip>0;){await fill();if(!held.length)throw Error('sql_program_incomplete');const n=Math.min(skip,held.length);held.splice(0,n);skip-=n;}}const out:Statement[]=[];let size=0;for(;;){await fill();if(!held.length)break;const n=JSON.stringify(held[0]).length;if(out.length&&(out.length>=64||size+n>BUSINESS_STEP_BYTES))break;out.push(held.shift()!);size+=n;}await fill();return {page:out,done:!held.length};};
   const start=Date.now();let steps=0;const maxSteps=budget.maxSteps??64,maxMillis=budget.maxMillis??150000;
   while(work.phase!=='ready'){
-   if(steps>=maxSteps||Date.now()-start>=maxMillis){await checkpoint();throw Object.assign(Error('projection_preparing'),{preparation:{id,phase:work.phase,offset:work.offset,after:work.after,bytes:work.ref.bytes}});}steps++;
+   if(steps>=maxSteps||Date.now()-start>=maxMillis||budget.shouldYield?.()){await checkpoint();throw Object.assign(Error('projection_preparing'),{preparation:{id,phase:work.phase,offset:work.offset,after:work.after,bytes:work.ref.bytes}});}steps++;
    if(work.phase==='membership'){const page=pages?await pages.membership(work.offset):membership.slice(work.offset,work.offset+64);await program.append(page);work.offset+=page.length;if(work.offset>=(pages?.guards??membership.length)){work.phase='business';work.offset=0;}await checkpoint();continue;}
    if(work.phase==='business'){
     const batch=pages?{page:await pages.statements(work.offset),done:false}:await nextOps();
