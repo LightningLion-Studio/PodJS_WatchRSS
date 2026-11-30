@@ -192,7 +192,13 @@ export class WatchSyncV2UiState {
   const gates={historyRestore:settings.history_restore===true,choiceApply:settings.choice_apply===true,noteSegments:projection.segmentOptions().noteSegments===true};
   const unopenableNotes=await this.unopenable(state);
   const choice=state.pendingChoice?await this.choiceState(state,await this.collectSides(state)):null;
-  const recoveryCopies=(await control.recoveryCopies()).map(c=>({copyId:c.copyId,createdAtMillis:c.createdAtMillis,expiresAtMillis:c.expiresAtMillis}));
+  const recorded=state.recoveryCopies??[],at=this.trusted();
+  // Listing live copies needs only their authenticated headers. Open archived
+  // data under the write lease when expiry or an edit pin needs maintenance.
+  const copies=state.recoveryEditPins?.length||at!==null&&recorded.some(c=>c.header.expiresAtMillis<=at)
+   ?await control.recoveryCopies()
+   :recorded.map(({copyId,header:{createdAtMillis,expiresAtMillis}})=>({copyId,createdAtMillis,expiresAtMillis}));
+  const recoveryCopies=copies.map(({copyId,createdAtMillis,expiresAtMillis})=>({copyId,createdAtMillis,expiresAtMillis}));
   const publication=this.publication(state),signingUnavailable=await this.o.runtime?.signingStatus?.()==='signing_state_unavailable';
   const errorCode=this.lastErrorCode??this.o.bodyError?.()??null;
   const phase:SyncV2UiStatePhase=this.inflightSyncs>0?'syncing':state.pendingChoice?'awaiting_choice':signingUnavailable||unopenableNotes.length||state.cloud?.blockedCommitOid||errorCode==='storage_pressure'?'blocked':errorCode?'error':'idle';

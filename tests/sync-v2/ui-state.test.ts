@@ -2,7 +2,7 @@
  * canMerge=false reason, unopenable notes, recovery copies, all write gates
  * closed, and the "no body text in the snapshot" guarantee. Synthetic
  * backends only; the real control/store are exercised via the P5 fixture. */
-import {test,expect} from 'bun:test';
+import {test,expect,spyOn} from 'bun:test';
 import {p5Fixture,dirtyRollback} from './p5-fixture';
 import {watchSyncV2UiState,type SyncV2StateReader,type ChoicePreview} from '../../src/sync-v2/ui-state';
 import {initialState,type SyncState} from '../../src/sync-v2/state';
@@ -195,9 +195,10 @@ test('blocked: unopenableNotes come from state.cloud with the kept local title o
 });
 
 test('recovery copies, keepDiscarded and gates surface through settings/recoveryCopies',async()=>{
- const {projection}=fakeProjection({state:baseState({keepDiscardedLocalChanges7Days:false}),candidates:[],cloud:[{entityKey:'e1',title:'t',markdown:'m'}],bases:[{entityKey:'e1',title:'t',markdown:'m'}],noteSegments:true});
+ const copy={copyId:'c1',header:{createdAtMillis:11,expiresAtMillis:22},nonce:'',ciphertext:''};
+ const {projection}=fakeProjection({state:baseState({keepDiscardedLocalChanges7Days:false,recoveryCopies:[copy]}),candidates:[],cloud:[{entityKey:'e1',title:'t',markdown:'m'}],bases:[{entityKey:'e1',title:'t',markdown:'m'}],noteSegments:true});
  const {control,calls}=fakeControl({recoveryCopies:()=>[{copyId:'c1',createdAtMillis:11,expiresAtMillis:22,extra:'never shown'} as any]});
- const ui=adapter({...fakeRuntime(),control,projection});
+ const ui=adapter({...fakeRuntime(),control,projection,trustedNow:()=>23});
  const s=await ui.snapshot();
  expect(s.recoveryCopies).toEqual([{copyId:'c1',createdAtMillis:11,expiresAtMillis:22}]);
  expect(s.keepDiscardedLocalChanges7Days).toBe(false);
@@ -361,7 +362,9 @@ test('P5 recovery: chooseCloud through the adapter leaves a findable copy; resto
   const preview=await ui.openChoice();
   await ui.chooseCloud(preview);
   expect((await f.projection.readState()).pendingChoice).toBeNull();
+  const purge=spyOn(f.recovery,'purgeRecovery');
   let s=await ui.snapshot();
+  expect(purge).not.toHaveBeenCalled();
   expect(s.recoveryCopies).toHaveLength(1);
   expect(Object.keys(s.recoveryCopies[0]!).sort()).toEqual(['copyId','createdAtMillis','expiresAtMillis']);
   expect(s.keepDiscardedLocalChanges7Days).toBe(true);
