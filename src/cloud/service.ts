@@ -297,7 +297,7 @@ export class WatchCloudSyncService {
   if(this.ports.primaryV2){
    this.failureStage='sync_v2';
    await this.ports.keysReady?.(event);
-   const route=member.readable?await s.syncV3?.route():undefined;
+   const route=member.readable?await s.syncV3?.route(member.writable):undefined;
    await current();
    if(route&&route.track!=='v2')this.usageRefresh=undefined;
    if(route?.track==='fenced'){

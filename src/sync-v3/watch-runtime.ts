@@ -50,7 +50,7 @@ export function createWatchSyncV3<Api extends SyncV3Http = SyncV3Http>(options: 
   };
   return {
     context: ctx, api:api as Api, store,
-    route: () => routeWatchSync(ctx, api, store).catch(invalidate),
+    route: (allowProvision = true) => routeWatchSync(ctx, api, store, false, allowProvision).catch(invalidate),
     async sync(status: Status) {
       if (!await ctx.readKey(status.activeKeyVersion)) throw Error('key_unavailable');
       await syncWatchV3Business(ctx,api,store,status,async()=>{

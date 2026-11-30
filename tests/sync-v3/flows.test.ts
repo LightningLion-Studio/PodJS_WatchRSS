@@ -69,7 +69,7 @@ test('dual track queries status each round, provisions empty libraries, waits th
     let result: unknown;
     if (path === '/status') {
       if (phase === 'v2_retired') return {status: 426, headers: {}, body: new Uint8Array()};
-      result = {...status, migrationState: phase, libraryId: phase === 'v3_ready' ? id : null};
+      result = {...status, migrationState: phase, libraryId: phase === 'v3_ready' ? id : null, writable: phase === 'v3_ready'};
     } else if (path === '/provision') {
       phase = 'v3_ready';
       result = {status: 'active', libraryId: id};
@@ -583,7 +583,7 @@ test('read-only account without a library makes no provisioning or v2 requests',
       status: async () => ({...status, writable: false, libraryId: null, migrationState: 'no_library' as const}),
       provision: async () => { throw Error('unexpected provisioning'); },
     };
-    expect(await routeWatchSync(ctx, api, store)).toMatchObject({track: 'read_only'});
+    expect(await routeWatchSync(ctx, api, store, false, false)).toMatchObject({track: 'read_only'});
   } finally { sql.close(); }
 });
 
@@ -752,9 +752,16 @@ test('read-only adoption preserves local edits, then writable adoption projects 
     await syncWatchV3Business(ctx,api,store,{...v3status,writable:false},async()=>{throw Error('read-only adoption opened business');});
     expect(await store.adoption()).toBeUndefined();
     expect((await db.query('SELECT markdown FROM memo_notes WHERE note_id=?',[noteId]))[0]?.markdown).toBe('local edit');
+    const localOnlyBookId = 'e'.repeat(64);
+    const localOnlyBookPayload = {...bookPayload, bookId: localOnlyBookId, title: 'Local only book', fingerprint: 'f'.repeat(64)};
+    await db.transaction([
+      {sql:'INSERT INTO sync_books(book_id,fingerprint,chapter_count,state_json,registration_complete) VALUES(?,?,2,?,1)',
+        params:[localOnlyBookId,localOnlyBookPayload.fingerprint,canonical(localOnlyBookPayload)]},
+    ]);
     await syncWatchV3Business(ctx,api,store,v3status,open);
 
     expect(await store.adoption()).toMatchObject({libraryId:id});
+    expect(writes.some(w => w.entityId === localOnlyBookId)).toBe(false);
     expect(writes).toContainEqual(expect.objectContaining({entityType:'note',payload:expect.objectContaining({
       conflictOfNoteId:noteId,contentSha256:localHash,
     })}));

@@ -272,6 +272,8 @@ export class WatchV3Business {
         }
         break;
       case 'book':
+        // Watch never repacks book bodies: keep local-only books without a cloud body pointer off the cloud.
+        if (!prior && !p.deleted && !p.legacyBody && !p.bodyManifestCid) return;
         if (prior && p.title === prior.title && !!p.deleted === !!prior.deleted) return;
         if (prior && !changed && hlc <= (remote?.envelope.hlc ?? '')) return;
         next.payload = prior ? {...prior,title:p.title ?? prior.title,deleted:!!p.deleted,updatedAtMs:millis(hlc)} : p;
@@ -281,6 +283,9 @@ export class WatchV3Business {
         if (prior && !prior.deleted) {
           next.payload = {...mergeBookProgress(p as unknown as BookProgress,prior as unknown as BookProgress)};
           if (canonical(next.payload) === canonical(prior)) return;
+        } else {
+          const owner = await this.store.project('book', id);
+          if (!owner || owner.envelope.deleted) return;
         }
         break;
     }
