@@ -84,8 +84,23 @@ test('foreground activation discovers a waiting persisted grant even without in-
  c.foregroundChanged(false);c.foregroundChanged(true);await settle();expect(runs).toBe(1);expect(f.random).toBe(0);expect(readManualIntent(f.store.get(MANUAL_INTENT_KEY))?.token).toBe('waiting_os_backoff');c.dispose();
 });
 
-test('foreground durable progress resets the same authorized OS backup and cannot schedule a newer grant from an old completion',async()=>{
- const f=storeHost(),intent={version:2 as const,token:'progress_grant',scope,mode:'recent128' as const,createdAt:1,epoch};f.store.set(MANUAL_INTENT_KEY,JSON.stringify(intent));const c=new CloudManualHandoff(f.host,async()=>scope,async()=>false,Date.now,async()=>epoch);
- await c.restore(false);expect(await c.progress(intent)).toBe(true);expect(f.calls.filter(v=>v.method==='cloud.enqueue').at(-1)?.args).toEqual({token:intent.token,progress:true});expect(f.random).toBe(0);
- const count=f.calls.filter(v=>v.method==='cloud.enqueue').length;f.store.set(MANUAL_INTENT_KEY,JSON.stringify({...intent,token:'newer',mode:'all'}));expect(await c.progress(intent)).toBe(false);expect(f.calls.filter(v=>v.method==='cloud.enqueue')).toHaveLength(count);expect(readManualIntent(f.store.get(MANUAL_INTENT_KEY))).toMatchObject({token:'newer',mode:'all'});c.dispose();
+test('foreground checkpoint defers the OS progress retry until background handoff',async()=>{
+ const f=storeHost(),intent={version:2 as const,token:'progress_grant',scope,mode:'recent128' as const,createdAt:1,epoch};
+ f.store.set(MANUAL_INTENT_KEY,JSON.stringify(intent));
+ const c=new CloudManualHandoff(f.host,async()=>scope,async()=>false,Date.now,async()=>epoch);
+ const enqueues=()=>f.calls.filter(v=>v.method==='cloud.enqueue');
+ await c.restore(false);
+ expect(enqueues().at(-1)?.args).toEqual({token:intent.token,standby:true});
+ const initial=enqueues().length;
+ expect(await c.progress(intent)).toBe(true);
+ expect(enqueues()).toHaveLength(initial);
+ c.foregroundChanged(false);
+ await settle();
+ expect(enqueues().filter(v=>v.args.progress).map(v=>v.args)).toEqual([{token:intent.token,progress:true}]);
+ expect(f.random).toBe(0);
+ const count=enqueues().length;
+ f.store.set(MANUAL_INTENT_KEY,JSON.stringify({...intent,token:'newer',mode:'all'}));
+ expect(await c.progress(intent)).toBe(false);
+ expect(enqueues()).toHaveLength(count);
+ c.dispose();
 });

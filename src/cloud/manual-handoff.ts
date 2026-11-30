@@ -20,7 +20,7 @@ type ManualDispatch={dispatch(intent:ManualIntent,restored:boolean,observe:Cloud
 /** A persisted intent is the authorization, not a new button press. Migration
  * keeps its exact token/mode/time; no random generation or scope promotion. */
 export class CloudManualHandoff {
- private pending:ManualIntent|undefined;private foreground=true;private held=false;private serial=Promise.resolve();private revision=0;private disposed=false;
+ private pending:ManualIntent|undefined;private checkpoint:ManualIntent|undefined;private foreground=true;private held=false;private serial=Promise.resolve();private revision=0;private disposed=false;
  private armed=new Set<string>();private running:{intent:ManualIntent;task:Promise<boolean>;result?:CloudSyncResult}|undefined;
  private phase:'idle'|'foreground'|'queued'|'held'|'waiting'='idle';private listeners=new Set<()=>void>();
  constructor(private readonly host:CloudHostRequest,private readonly scope:()=>Promise<string|undefined>,private readonly run:ManualDispatch|((mode:ManualMode,restored?:boolean,intent?:ManualIntent)=>Promise<boolean>),private readonly now=Date.now,private readonly epoch:()=>Promise<string|undefined>=async()=>undefined){}
@@ -105,17 +105,33 @@ export class CloudManualHandoff {
   if(!saved||!await this.arm(intent))return false;
   return this.continue(intent,false,options.observe);
  }
- async progress(intent:ManualIntent){const current=await this.authorized(intent.scope);if(!current||current.token!==intent.token||current.scope!==intent.scope||current.mode!==intent.mode||current.epoch!==intent.epoch)return false;try{await this.host('cloud.enqueue',{token:intent.token,progress:true});return true;}catch{this.publish('waiting');return false;}}
+ async progress(intent:ManualIntent){
+  const current=await this.authorized(intent.scope);
+  if(!sameManualIntent(current,intent)||current?.epoch!==intent.epoch)return false;
+  // Keep the OS backup on standby while the foreground scheduler resumes.
+  if(this.foreground){this.checkpoint=intent;return true;}
+  try{await this.host('cloud.enqueue',{token:intent.token,progress:true});return true;}
+  catch{this.publish('waiting');return false;}
+ }
  captureCompletion(){const intent=this.pending;return(success:boolean)=>success&&intent?this.completeExecuted(intent):Promise.resolve();}
  async completeExecuted(intent:ManualIntent){
   await this.write(async()=>{
    if(!sameManualIntent(this.pending,intent))return;
    try{await completeManualIntent(this.host,intent);}
-   finally{if(sameManualIntent(this.pending,intent)){this.pending=undefined;this.armed.clear();this.publish('idle');}}
+   finally{if(sameManualIntent(this.pending,intent)){this.pending=undefined;this.checkpoint=undefined;this.armed.clear();this.publish('idle');}}
   });
  }
- foregroundChanged(active:boolean){const changed=this.foreground!==active;this.foreground=active;if(this.disposed)return;if(active&&changed)void this.restore().catch(()=>this.publish('waiting'));else if(!active&&this.pending){this.publish(this.held?'held':'waiting');void this.arm(this.pending);}}
+ foregroundChanged(active:boolean){
+  const changed=this.foreground!==active;this.foreground=active;if(this.disposed)return;
+  if(active&&changed)void this.restore().catch(()=>this.publish('waiting'));
+  else if(!active&&this.pending){
+   this.publish(this.held?'held':'waiting');
+   const checkpoint=this.checkpoint;this.checkpoint=undefined;
+   if(checkpoint)void this.progress(checkpoint).catch(()=>this.publish('waiting'));
+   void this.arm(this.pending);
+  }
+ }
  localTransferChanged(active:boolean){this.held=active;void this.host('cloud.localTransfer',{active,generation:++localTransferRevision}).catch(()=>{});if(this.pending){this.publish(active?'held':'waiting');if(!active){if(this.foreground)void this.restore().catch(()=>this.publish('waiting'));else void this.arm(this.pending);}}}
- accountChanged(){this.revision++;this.running=undefined;this.pending=undefined;this.armed.clear();this.publish('idle');}
+ accountChanged(){this.revision++;this.running=undefined;this.pending=undefined;this.checkpoint=undefined;this.armed.clear();this.publish('idle');}
  dispose(){this.disposed=true;this.accountChanged();this.listeners.clear();}
 }
