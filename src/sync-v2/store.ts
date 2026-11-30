@@ -932,7 +932,7 @@ export class WatchProjectionStore {
     this.validateEntityIdentity(key,identity.kind,identity.logicalId);
     return {sql:'INSERT OR IGNORE INTO syncv2_identity_map VALUES(?,?,?,?,?,2)',params:[this.libraryId,this.scope.repoId,identity.kind,identity.logicalId,key]};
    });
-   await this.commit(state,next,[...(ref?this.legacyBodies.activation(ref):[]),...sealed.statements,...mapping,{sql:'INSERT INTO syncv2_legacy_inbox VALUES(?,?,?,?)',params:[this.scopeKey,inboxKey,hash,sealed.body]}],check);
+   await this.commit(state,next,[...(ref?this.legacyBodies.activation([ref]):[]),...sealed.statements,...mapping,{sql:'INSERT INTO syncv2_legacy_inbox VALUES(?,?,?,?)',params:[this.scopeKey,inboxKey,hash,sealed.body]}],check);
   }catch(error){
    if(ref&&!((await this.db.query('SELECT 1 FROM syncv2_legacy_inbox WHERE scope=? AND inbox_key=?',[this.scopeKey,inboxKey]))[0]))await this.db.transaction([this.legacyBodies.drop(ref)]);
    throw error;

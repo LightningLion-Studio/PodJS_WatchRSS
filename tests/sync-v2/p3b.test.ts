@@ -6,8 +6,9 @@ import {WatchSpaceStore} from '../../src/sync-v2/space-store';
 import {recoveryDelta} from '../../src/sync-v2/recovery';
 import {nativeArticleSource,readNativeArticle} from '../../src/sync-v2/native-article-archive';
 import {watchSpaceV2} from '../../src/sync-v2/space-runtime';
+import {LEGACY_BODY_SCHEMA,WatchLegacyBody} from '../../src/sync-v2/legacy-body';
 import {canonical,digest} from '../../src/sync-v2/protocol';
-import {vector,cipher} from './fixture';
+import {vector,cipher,PRODUCT_LIMITS} from './fixture';
 import {fixture,body,item,id,now,binding,note,sha} from './p3b-fixture';
 
 test('N07 a replaced native article remains recoverable without a transport recipe',async()=>{
@@ -55,6 +56,43 @@ test('N07 preserves and restores native book bytes with the discarded book state
   });
   expect((await f.recovery.purgeRecovery(now+SEVEN_DAYS)).purged).toBe(1);
   expect(await f.db.query('SELECT owner FROM syncv2_legacy_body WHERE scope=?',[binding+'#native-recovery'])).toEqual([]);
+ }finally{f.close();}
+});
+
+test('N07 activates 1691 native originals inside the Android transaction bounds',async()=>{
+ const f=await fixture();
+ try{
+  const original={contentHtml:null,contentText:'synthetic original'};
+  const source=nativeArticleSource(original,async()=>original);
+  const keys=Array.from({length:1691},(_,i)=>i.toString(16).padStart(64,'0'));
+  const local=Object.fromEntries(keys.map((key,i)=>[key,{kind:'article',value:{articleId:'rss-'+i,url:'https://synthetic.invalid/'+i,title:'Local'},bodyRefs:[]}]));
+  const transaction=f.db.transaction.bind(f.db);
+  f.db.limits=PRODUCT_LIMITS;
+  f.recovery.ports.cipher={...f.recovery.ports.cipher,blocks:cipher.blocks};
+  f.db.transaction=async statements=>{
+   if(statements.length>2048)throw Error('Transaction too large');
+   return transaction(statements);
+  };
+  const copy=await f.choice(local,{},{nativeBodies:new Map(keys.map(key=>[key,source]))});
+  expect(await f.db.query('SELECT COUNT(DISTINCT owner) AS n FROM syncv2_legacy_body WHERE scope=? AND live=1',[binding+'#native-recovery']))
+   .toEqual([{n:keys.length}]);
+  expect(Object.keys((await f.recovery.read(copy!)).articleBodies??{})).toHaveLength(keys.length);
+  expect((await f.projection.readStableState()).pendingChoice).toBeNull();
+ }finally{f.close();}
+},60_000);
+
+test('N07 cannot substitute another owner or an extra block during activation',async()=>{
+ const f=await fixture();
+ try{
+  const scope=binding+'#native-recovery',owner='1'.repeat(64),missing='2'.repeat(64),bytes=new Uint8Array();
+  const archive=new WatchLegacyBody(f.db,cipher,scope);
+  const ref={owner,size:bytes.length,sha256:sha(bytes)};
+  await f.db.transaction([{sql:LEGACY_BODY_SCHEMA}]);
+  await archive.stage(ref,{...ref,read:async()=>bytes},()=>{});
+  await f.db.execute('INSERT INTO syncv2_legacy_body SELECT scope,owner,1,body,live FROM syncv2_legacy_body WHERE scope=?',[scope]);
+
+  await expect(f.db.transaction(archive.activation([ref,{...ref,owner:missing}]))).rejects.toThrow('CHECK constraint failed');
+  expect(await f.db.query('SELECT COUNT(*) AS n FROM syncv2_legacy_body WHERE scope=? AND live=1',[scope])).toEqual([{n:0}]);
  }finally{f.close();}
 });
 

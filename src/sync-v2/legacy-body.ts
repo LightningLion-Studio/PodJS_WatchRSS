@@ -47,12 +47,15 @@ export class WatchLegacyBody {
   }
   if(hash.finish()!==ref.sha256)throw Error('hash_mismatch');
  }
- guard(ref:LegacyBodyRef):Statement[]{
-  const count=this.count(ref);
-  return [{sql:'INSERT INTO podjs_sql_cas_guard SELECT CASE WHEN (SELECT COUNT(*) FROM syncv2_legacy_body WHERE scope=? AND owner=? AND block>=0 AND block<?)=? THEN 1 ELSE 0 END',params:[this.scope,ref.owner,count,count]},{sql:'DELETE FROM podjs_sql_cas_guard'}];
- }
- activation(ref:LegacyBodyRef):Statement[]{
-  return [...this.guard(ref),{sql:'UPDATE syncv2_legacy_body SET live=1 WHERE scope=? AND owner=?',params:[this.scope,ref.owner]}];
+ activation(refs:LegacyBodyRef[]):Statement[]{
+  const statements:Statement[]=[];
+  for(let start=0;start<refs.length;start+=64){
+   const group=refs.slice(start,start+64).map(ref=>[ref.owner,this.count(ref)] as const);
+   // Only the expected block range can contribute to each owner's row count.
+   statements.push({sql:`WITH expected(o,n) AS (VALUES ${group.map(()=>'(?,?)')}) UPDATE syncv2_legacy_body SET live=1 WHERE scope=? AND owner IN (SELECT o FROM expected) AND block>=0 AND block<(SELECT n FROM expected WHERE o=owner)`,params:[...group.flat(),this.scope]},
+    {sql:'INSERT INTO podjs_sql_cas_guard SELECT changes()=?',params:[group.reduce((total,[,blocks])=>total+blocks,0)]},{sql:'DELETE FROM podjs_sql_cas_guard'});
+  }
+  return statements;
  }
  discardIncomplete():Statement{
   return {sql:'DELETE FROM syncv2_legacy_body WHERE scope=? AND live=0',params:[this.scope]};

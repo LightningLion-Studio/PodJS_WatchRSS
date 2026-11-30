@@ -176,7 +176,7 @@ export class WatchRecovery {
    if(canonical(await this.read(copy))!==canonical(delta))throw Error('storage_error');
    // Body files are durable before state CAS. Uncommitted files carry no pin.
    next.recoveryCopies.push(copy);next.recoveryPins.push({copyId,bodyRefs:delta.bodyRefs,expiresAtMillis:header.expiresAtMillis});next.recoveryClock=now;
-   const bodyRecord=await this.cache.cipher.seal(this.cache.aad('recovery-files:'+copyId),files),statements=[...chunkGuards,...(incomingBody?this.projection.legacyBodies.guard(incomingBody):[]),...native.flatMap(body=>nativeStore.activation(body.ref)),this.cache.journal.insert('recovery:'+copyId,'z:'+copyId,bodyRecord),...this.cache.journal.attach('recovery:'+copyId,resources.map(r=>r.id)),...input.statements];
+   const bodyRecord=await this.cache.cipher.seal(this.cache.aad('recovery-files:'+copyId),files),statements=[...chunkGuards,...(incomingBody?this.projection.legacyBodies.activation([incomingBody]):[]),...nativeStore.activation(native.map(body=>body.ref)),this.cache.journal.insert('recovery:'+copyId,'z:'+copyId,bodyRecord),...this.cache.journal.attach('recovery:'+copyId,resources.map(r=>r.id)),...input.statements];
    await this.projection.choiceUpdate(before,next,[...statements,...quotaCleanup],'choice_apply',input.next.stateVersion);committed=true;return copy;
   }finally{
    if(native.length&&!committed)try{await this.cache.journal.db.transaction([nativeStore.discardIncomplete()]);}catch{}
