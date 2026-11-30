@@ -1,14 +1,14 @@
 import {SyncV2Http} from './http';
 import {exact,hexId,oid,uint,jsonBytes,canonical,type Scope} from './protocol';
 import type {SigningPort} from './signing';
-import {signedAvailability} from './service-key';
+import {WatchContentReadHttp} from './content-read-http';
 import {custodyBody} from './peer-custody';
 import {verifySigned} from './signing';
 import type {ApprovedKey} from './head-pins';
 /** Content-only methods on a separate HTTP instance/transport. */
-export class WatchContentHttp {
+export class WatchContentHttp extends WatchContentReadHttp {
  /** Cache-only assembly does not open the content write gate. HTTP methods still enforce it. */
- constructor(readonly http:SyncV2Http,readonly crypto:SigningPort,readonly now:()=>number,cacheOnly=false){if(!cacheOnly&&!http.contentWrite)throw Error('feature_disabled');}
+ constructor(http:SyncV2Http,crypto:SigningPort,now:()=>number,cacheOnly=false){super(http,crypto,now);if(!cacheOnly&&!http.contentWrite)throw Error('feature_disabled');}
  private async custodySignature(value:any,approved:(id:string)=>Promise<ApprovedKey>){exact(value,['body','signature']);const b=custodyBody(value.body,this.http.scope),key=await approved(b.holderDeviceId);if(key.deviceId!==b.holderDeviceId)throw Error('member_unknown');await verifySigned(this.crypto,key.publicKey,'wrss.sync.v2/custody-pin-sign',b,value.signature);return b;}
  async custody(value:any,approved:(id:string)=>Promise<ApprovedKey>){
   const b=await this.custodySignature(value,approved),v=await this.http.json('POST','/availability/custody',value);exact(v,['version','scope','pinId','state','result']);if(v.pinId!==b.pinId||v.state!=='active')throw Error('invalid_schema');await this.custodySignature(v.result,approved);if(canonical(v.result.body)!==canonical(b))throw Error('idempotency_conflict');return v;
@@ -24,12 +24,6 @@ export class WatchContentHttp {
  }
  async reserve(id:string,totalBytes:number,requestId:string){const v=await this.http.json('POST','/objects/reserve',{scope:this.http.scope,requestId,channel:'content',objects:[{oid:id,totalBytes}],leaseMillis:300000});exact(v,['version','scope','reservationId','expiresAtMillis','objects','reservedBytes']);hexId(v.reservationId,32);uint(v.expiresAtMillis);uint(v.reservedBytes);if(v.expiresAtMillis<=this.now()||v.expiresAtMillis-this.now()>600000||v.objects?.length!==1)throw Error('invalid_schema');const o=v.objects[0];exact(o,['oid','totalBytes','durableOffset']);if(o.oid!==id||o.totalBytes!==totalBytes||uint(o.durableOffset)>totalBytes)throw Error('invalid_schema');return v;}
  async complete(id:string,total:number,reservationId:string,requestId:string){const v=await this.http.json('POST','/objects/'+encodeURIComponent(id)+'/complete',{scope:this.http.scope,reservationId,requestId,totalBytes:total});exact(v,['version','scope','oid','receipt']);if(v.oid!==id)throw Error('invalid_schema');await this.http.servicePin!.receipt(this.crypto,v.receipt,this.http.scope,id,total,this.now(),true);return v.receipt;}
- async availability(expected:{entityKey:string;bodyRevision:string;recipeOid:string;blobOids:string[]},readOnly=false,check?:()=>Promise<void>){
-  const http=readOnly?this.http.readOnly(check):this.http,v=await http.json('POST','/availability/check',{scope:http.scope,entityKey:expected.entityKey,bodyRevision:expected.bodyRevision,recipeOid:expected.recipeOid});exact(v,['version','scope','availability','leaseId','expiresAtMillis']);
-  const a=v.availability;exact(a,['scope','entityKey','bodyRevision','recipeOid','status','receipt']);
-  if(canonical(a.scope)!==canonical(this.http.scope)||a.entityKey!==expected.entityKey||a.bodyRevision!==expected.bodyRevision||a.recipeOid!==expected.recipeOid)throw Error('invalid_schema');
-  await check?.();const receipt=await signedAvailability(http.servicePin!,this.crypto,a.receipt,http.scope,expected,this.now(),readOnly);if(receipt.status!==a.status)throw Error('invalid_schema');return a;
- }
  async demands(approved:(deviceId:string)=>Promise<{deviceId:string}>){
   const v=await this.http.json('GET','/demand');exact(v,['version','scope','serverNowMillis','demands']);uint(v.serverNowMillis);
   if(!Array.isArray(v.demands)||v.demands.length>32)throw Error('invalid_schema');

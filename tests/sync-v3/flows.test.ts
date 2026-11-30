@@ -1,3 +1,15 @@
+import {SyncV3ReaderHttp} from '../../src/sync-v3/reader-http';
+import {initializeSchema} from '../../src/core/schema';
+import {initializeMemoSchema} from '../../src/notes/schema';
+import {installBusinessRevision} from '../../src/sync-v2/business-revision';
+import {requestWatchFeature} from '../../src/cloud/head-poll';
+import {migrateV2Head} from '../../src/sync-v3/v2-migration';
+import {WatchV3Business} from '../../src/sync-v3/business-sync';
+import {watchHlc} from '../../src/sync-v3/business-model';
+import {syncWatchV3Business} from '../../src/sync-v3/watch-runtime';
+import {mergeBookShelf} from '../../src/sync-v3/book-shelf';
+import type {BookProgress} from '../../src/sync-v3/merge';
+import {SyncV3MigrationHttp} from '../../src/sync-v3/migration-http';
 import {bodyObjectName, carrierBodyRevision, prepareCarrier} from '../../src/sync-v2/body-channel-codec';
 import type {SigningPort} from '../../src/sync-v2/signing';
 import {WatchV3Books} from '../../src/sync-v3/book-reader';
@@ -13,12 +25,12 @@ import type {HttpResponse} from '../../src/cloud/types';
 import {Database} from 'bun:sqlite';
 import {expect, test} from 'bun:test';
 import {hex, unhex} from '@podjs/framework/crypto';
-import {bluetoothCapability, encodeFrame, FrameType, haveChunks, receiveWrb3, type BlockCache} from '../../src/sync-v3/bluetooth';
+import {bluetoothCapability, btProof, encodeFrame, FrameType, haveChunks, receiveWrb3, type BlockCache} from '../../src/sync-v3/bluetooth';
 import {WatchBlockCache} from '../../src/sync-v3/block-cache';
-import {b64url, canonical, concat, context, openOp, sealOp, text, u32, unb64url, utf8, view} from '../../src/sync-v3/crypto';
+import {b64url, canonical, concat, context, naturalId, randomOp, openOp, sealOp, text, u32, unb64url, utf8, view} from '../../src/sync-v3/crypto';
 import {DemandReader} from '../../src/sync-v3/demand';
 import {flushOps, SyncV3Pull, type Intent} from '../../src/sync-v3/engine';
-import {splitOps, SyncV3Error, SyncV3Http, type Entity, type Status} from '../../src/sync-v3/http';
+import {splitOps, SyncV3Error, SyncV3Http, type Entity, type Op, type Status} from '../../src/sync-v3/http';
 import {migrateWatchMetadata} from '../../src/sync-v3/migration';
 import {WatchSyncRound} from '../../src/sync-v3/round';
 import {WatchSyncV3Store} from '../../src/sync-v3/store';
@@ -192,7 +204,7 @@ test('WRB3 receives original ciphertext into durable cache, reconnects with a bi
     const replayCrypto = {...crypto, random: async () => unhex(auth.watchNonce),
       encrypt: async () => { throw Error('unexpected_encrypt'); },
       decrypt: async () => { throw Error('unexpected_decrypt'); }};
-    const bt = context(replayCrypto, ctx.accountId, ctx.readKey);
+    const bt = context(replayCrypto, ctx.accountId, async version=>version===2 ? new Uint8Array(32).fill(42) : ctx.readKey(version));
     const control = (payload: unknown) => encodeFrame({type: FrameType.Control, flags: 0, streamId: 1, payload: utf8(canonical(payload))});
     const hello = control({action: 'AUTH_HELLO', accountId: ctx.accountId, deviceId: auth.phoneDeviceId, keyVersion: 1,
       sessionId: auth.sessionId, nonce: auth.phoneNonce});
@@ -224,6 +236,12 @@ test('WRB3 receives original ciphertext into durable cache, reconnects with a bi
     expect(await haveChunks(makeCache(), blobId, 2, [0,1])).toBe('Ag');
     const resumed = await transfer([hello, proof, have], makeCache());
     expect(JSON.parse(text(resumed[2].subarray(16))).presentBitmap).toBe('Ag');
+    const rotated = control({action:'AUTH_HELLO',accountId:ctx.accountId,deviceId:auth.phoneDeviceId,keyVersion:2,
+      sessionId:auth.sessionId,nonce:auth.phoneNonce});
+    const rotatedProof=control({action:'AUTH_PROOF',proof:b64url(await btProof(bt,{keyVersion:2,sessionId:auth.sessionId,
+      selfDeviceId:auth.phoneDeviceId,peerDeviceId:auth.watchDeviceId,selfNonce:auth.phoneNonce,peerNonce:auth.watchNonce}))});
+    const rotationFrames=await transfer([rotated,rotatedProof,have,chunk],makeCache());
+    expect(rotationFrames[3][24]).toBe(0);
     await expect(transfer([hello, control({action: 'AUTH_PROOF', proof: 'AA'}), have, chunk], makeCache()))
       .rejects.toThrow('client_bt_auth_failed');
   } finally { sql.close(); }
@@ -353,7 +371,7 @@ test('the foreground service uses v2, active v3, and authenticated rollback with
     const service = new WatchCloudSyncService({
       primaryV2:true, open:async()=>({...f.session,syncV3:{
         route:()=>routeWatchSync(ctx,api,store),store,
-        sync: async meta => { await store.markAdopted(); await new SyncV3Pull(ctx,api,store).pull(meta); },
+        sync: async meta => { await new SyncV3Pull(ctx,api,store).pull(meta); },
       }}),
       syncV2:async()=>{v2++;return {completionError:null};},
       exclusive:work=>work(), network:async()=>f.network,hash:snapshotCrypto.sha256,uuid:async()=>id,
@@ -392,7 +410,7 @@ test('server-elected metadata driver imports a legacy pointer and compressed rea
         legacy:{carrierId:carrier,sourceHash,packageBytes:2000}};
     })()),
   };
-  const api = new SyncV3Http({request: async req => {
+  const api = new SyncV3MigrationHttp({request: async req => {
     const path=req.url.split('/v3')[1];
     calls.push(path);
     let value: unknown;
@@ -466,7 +484,7 @@ test('the shelf pages the catalog and the reader consumes the exact WRC3 record 
       ctx.accountId,ctx.readKey),auth.watchDeviceId,makeCache());
 
     const ranges:string[]=[];
-    const api=new SyncV3Http({request:async (req):Promise<HttpResponse>=>{
+    const api=new SyncV3ReaderHttp({request:async (req):Promise<HttpResponse>=>{
       const digest=req.url.split('/').at(-1);
       if(digest===catalog.manifestCid)return {status:200,headers:{},body:catalog.manifest};
       if(digest===body.manifestCid)return {status:200,headers:{},body:body.manifest};
@@ -513,7 +531,7 @@ test('shelf and reader consume an independent v2 carrier and discard it on libra
     const {carrierId}=ready.descriptor.body;
     let reset=false;
     const requests:string[]=[];
-    const api=new SyncV3Http({request:async (req):Promise<HttpResponse>=>{
+    const api=new SyncV3ReaderHttp({request:async (req):Promise<HttpResponse>=>{
       const path=req.url.split('/v3')[1];
       requests.push(path);
       if(reset)return {status:409,headers:{},body:utf8('{"error":{"code":"library_changed"}}')};
@@ -555,4 +573,229 @@ test('shelf and reader consume an independent v2 carrier and discard it on libra
     expect(await store.project('book', book)).toBeUndefined();
     expect(file).toBeUndefined();
   } finally {sql.close();}
+});
+
+test('read-only account without a library makes no provisioning or v2 requests', async () => {
+  const sql = new Database();
+  try {
+    const store = new WatchSyncV3Store(database(sql), 'read-only', cipher, async () => new Uint8Array());
+    const api = {
+      status: async () => ({...status, writable: false, libraryId: null, migrationState: 'no_library' as const}),
+      provision: async () => { throw Error('unexpected provisioning'); },
+    };
+    expect(await routeWatchSync(ctx, api, store)).toMatchObject({track: 'read_only'});
+  } finally { sql.close(); }
+});
+
+test('migration uses a sparse channel cursor and the B18 bookmark natural key', async () => {
+  const url = 'https://feed.example/rss';
+  const channelId = await naturalId(ctx,1,'channel',url);
+  const sourceId = hex(await crypto.sha256(utf8(url)));
+  const itemId = 'a'.repeat(64);
+  const itemHash = hex(await crypto.sha256(utf8(itemId)));
+  const detached = 'b'.repeat(64);
+  async function* rows(): AsyncGenerator<V2MetadataRow> {
+    yield {kind:'rss-state',id:'detached',deleted:false,value:{sourceId,articleIdHash:detached,isRead:true,readingPositionChangedAt:8}};
+    yield {kind:'rss-state',id:'saved',deleted:false,value:{sourceId,articleIdHash:itemHash,isRead:true,readingPositionChangedAt:9,favoriteSaved:true,favoriteChangedAt:10}};
+    yield {kind:'source',id:url,deleted:false,value:{url}};
+    yield {kind:'article',id:itemId,deleted:false,value:{articleId:itemId,rssSourceUrl:url,url:'https://feed.example/a',updatedAt:4}};
+    yield {kind:'article',id:'plain',deleted:false,value:{url:'https://feed.example/plain',rssSourceUrl:url}};
+  }
+  const converted: Intent[] = [];
+  for await (const row of v2MetadataIntents(ctx,1,auth.watchDeviceId,rows())) converted.push(row);
+  expect(converted.map(row=>row.entityType).sort()).toEqual(['bookmark','channel','channel_cursor']);
+  expect(converted.find(row=>row.entityType==='bookmark')).toMatchObject({
+    entityId:await naturalId(ctx,1,'bookmark',channelId+'\n'+itemId),
+    payload:{channelId,itemId,starred:true,url:'https://feed.example/a'},
+  });
+  expect(converted.find(row=>row.entityType==='channel_cursor')).toMatchObject({entityId:channelId,
+    payload:{channelId,extraReadItemIds:[itemId,detached]}});
+});
+
+test.each([null,0,100])('client config %s controls whether the Watch migration driver calls begin',async percent=>{
+  const calls:string[] = [];
+  const transport = {request:async ({url}: {url:string})=>{
+    calls.push(url);
+    if (url.endsWith('/v3/migration/begin') && percent===100)
+      return {status:200,headers:{},body:utf8(canonical({status:'deferred',driverPlatform:'phone'}))};
+    if (!url.includes('/client-config?')) throw Error('migration request reached backend');
+    const features = percent === null ? {} : {
+      sync3_v1:{percent,salt:'test',minAppVersionCode:0,maxAppVersionCode:null,forced:null},
+    };
+    return {status:200,headers:{},body:utf8(canonical({ttlSeconds:60,features}))};
+  }};
+  const origin='https://sync.example';
+  const options = {transport,sync3Enabled:async()=>(await requestWatchFeature(transport,origin,3,'watch','sync3_v1'))?.enabled===true,
+    host:async()=>{throw Error('unexpected host');},account:{userId:ctx.accountId,backendBaseUrl:origin,watchDeviceToken:'test'},
+    legacyDeviceId:auth.watchDeviceId,keys:{accountKey:async()=>accountKey,currentKeyVersion:async()=>1}};
+  const input={store:{readState:async()=>({})},assertCurrent:async()=>options.account};
+  expect(await migrateV2Head(options,input as Parameters<typeof migrateV2Head>[1],
+    {...status,migrationState:'not_started'},{charging:true,batteryPercent:100})).toBe(percent===100?'deferred':'ineligible');
+  expect(calls).toEqual([origin+'/functions/v1/client-config?platform=watch&appVersionCode=3&installId=watch',
+    ...(percent===100?[origin+'/functions/v1/sync/v3/migration/begin']:[])]);
+});
+
+test('read-only adoption preserves local edits, then writable adoption projects and captures all Watch business entities', async () => {
+  const sql = new Database();
+  try {
+    const baseDb = database(sql);
+    const db = {...baseDb, execute:async (sql:string,params?:readonly unknown[])=>baseDb.transaction([{sql,params}])};
+    await initializeSchema(db,{seedBuiltinChannels:false});
+    await initializeMemoSchema(db);
+    const device = auth.watchDeviceId;
+    const remoteDevice = auth.phoneDeviceId;
+    const stamp = (at:number)=>watchHlc(at,remoteDevice);
+    const feed = 'https://feed.example/rss', bookId='d'.repeat(64), bookUrl='https://watchrss.local/import-txt-novel/test';
+    const itemId='b'.repeat(64), channelId = await naturalId(ctx,1,'channel',feed);
+    const bookmarkId=await naturalId(ctx,1,'bookmark',channelId+'\n'+itemId);
+    const noteId='memo-conflict';
+    const localHash = hex(await crypto.sha256(utf8('local edit')));
+    const remoteHash = hex(await crypto.sha256(utf8('phone edit')));
+    const bookPayload = {bookId,fingerprint:'e'.repeat(64),title:'Local title',chapterCount:2,deletedChapters:[],
+      deletionClock:0,deleted:false,deletedAt:0,updatedAt:1,sourceDeviceId:device,sourceUrl:bookUrl};
+    await db.transaction([
+      {sql:'INSERT INTO sync_local_identity VALUES(1,?,?)',params:[device,device]},
+      {sql:'INSERT INTO channels(id,url,title,created_at) VALUES(1,?,?,1),(2,?,?,1)',params:[feed,'Old feed',bookUrl,'Local title']},
+      {sql:'INSERT INTO articles(id,channel_id,title,link,pub_date,dedup_key,fetched_at) VALUES(1,1,?,?,?,?,1),(2,2,?,?,?,?,1)',
+        params:['Saved item','https://feed.example/item', '2025-01-01',itemId,'Chapter 1',bookUrl+'/1',null,'c'.repeat(64)]},
+      {sql:'INSERT INTO sync_books(book_id,fingerprint,chapter_count,state_json,registration_complete) VALUES(?,?,2,?,1)',
+        params:[bookId,bookPayload.fingerprint,canonical(bookPayload)]},
+      {sql:'INSERT INTO sync_book_aliases(book_id,chapter_index,article_id,item_id,url,channel_url) VALUES(?,1,?,2,?,?)',
+        params:[bookId,'chapter',bookUrl+'/1',bookUrl]},
+      {sql:'INSERT INTO memo_notes VALUES(?,?,?,?,?,?,?,?,?,1,100,?,0,0)',
+        params:[noteId,null,'Local','local edit','local edit',localHash,'ancestor-hash','ancestor',0,device]},
+    ]);
+    await installBusinessRevision(db);
+    await db.execute('UPDATE memo_notes SET updated_at=110 WHERE note_id=?',[noteId]);
+    expect(await db.query("SELECT 1 FROM syncv2_dirty WHERE table_name='memo_notes'")).toHaveLength(1);
+
+    const rows = new Map<string,Entity>();
+    const updates: Entity[] = [];
+    const writes: Intent[] = [];
+    const objects = new Map<string,Uint8Array>();
+    let seq = 0;
+    async function seedRow(kind: Intent['entityType'],id:string,payload:Intent['payload'],at=300) {
+      const key=kind+'/'+id, revision=String(Number(rows.get(key)?.revision ?? '0')+1);
+      const op=await sealOp(ctx,await randomOp(ctx,{entityType:kind,entityId:id,hlc:stamp(at),keyVersion:1}),payload);
+      const row={...op,revision,lastSeq:String(++seq),deleted:!!payload.deleted};
+      rows.set(key,row);
+      updates.push(row);
+    }
+    const progress: BookProgress={bookId,readMaxOrdinal:1,readMaxHlc:stamp(300),extraRead:[],unreadExceptions:[],starredOrdinals:[1],
+      deletedOrdinals:[],ordinalStamps:{1:{starred:{hlc:stamp(300),v:1}}},cursorHlc:stamp(300),currentOrdinal:1,
+      currentOffsetBytes:7,currentProgressMicros:540000};
+    await seedRow('folder','remote-folder',{folderId:'remote-folder',name:'Phone folder',sortOrder:2});
+    await seedRow('note',noteId,{noteId,folderId:'remote-folder',title:'Phone',markdown:'phone edit',contentSha256:remoteHash});
+    await seedRow('channel',channelId,{channelId,url:feed,title:'Remote feed',pinned:true});
+    await seedRow('channel_cursor',channelId,{channelId,readCursorTimeMs:0,readCursorHlc:stamp(0),
+      extraReadItemIds:[itemId],unreadExceptionItemIds:[],itemStamps:{[itemId]:{read:{hlc:stamp(300),v:1}}}});
+    await seedRow('bookmark',bookmarkId,{bookmarkId,channelId,itemId,url:'https://feed.example/item',starred:true,readLater:true,
+      updatedHlc:stamp(300),highlights:[],deletedHighlightIds:[]});
+    await seedRow('book',bookId,{bookId,title:'Remote title',chapterCount:2});
+    await seedRow('book_progress',bookId,{...progress});
+    const v3status={...status,headSeq:String(seq)};
+    const api=new SyncV3Http({request:async req=>{
+      const route=req.url.split('/v3')[1], [path,query]=route.split('?');
+      const json=(value:unknown)=>({status:200,headers:{},body:utf8(canonical(value))});
+      if (path==='/bootstrap') return json({libraryId:id,snapshotSeq:String(seq),hasMore:false,entities:[...rows.values()]});
+      if (path==='/updates') {
+        const after=Number(new URLSearchParams(query).get('after'));
+        return json({libraryId:id,headSeq:String(seq),nextAfter:String(seq),hasMore:false,ops:updates.filter(row=>Number(row.lastSeq)>after)});
+      }
+      if (path==='/blobs/check') return json({missing:JSON.parse(text(req.body!)).cids.filter((cid:string)=>!objects.has(cid)),present:[]});
+      if (path.startsWith('/blobs/')) {
+        const key=path.split('/').at(-1)!;
+        if (req.method==='PUT') {
+          objects.set(key,req.body!.slice());
+          return json({});
+        }
+        const body=objects.get(key)!;
+        if (!req.headers.Range) return {status:200,headers:{},body};
+        const [start,end]=req.headers.Range.slice(6).split('-').map(Number);
+        return {status:206,headers:{'Content-Range':`bytes ${start}-${end}/${body.length}`},body:body.slice(start,end+1)};
+      }
+      if (path==='/ops') {
+        const results = [];
+        for (const op of JSON.parse(text(req.body!)).ops as Op[]) {
+          const key=op.entityType+'/'+op.entityId, current=rows.get(key);
+          if ((current?.revision ?? '0')!==op.expectedVersion) {
+            results.push({opId:op.opId,status:'conflict',currentVersion:current?.revision ?? '0',currentSeq:current?.lastSeq ?? '0',
+              latestEntity:current ?? null});
+            continue;
+          }
+          const payload=await openOp<Intent['payload']>(ctx,op);
+          writes.push({entityType:op.entityType,entityId:op.entityId,payload,hlc:op.hlc,expectedVersion:op.expectedVersion});
+          const row={...op,revision:String(Number(op.expectedVersion)+1),lastSeq:String(++seq)};
+          rows.set(key,row);
+          updates.push(row);
+          results.push({opId:op.opId,status:'applied',newVersion:row.revision,seq:row.lastSeq});
+        }
+        return json({headSeq:String(seq),results});
+      }
+      throw Error(route);
+    }},'https://sync.example',async()=>({token:'test',deviceId:device}));
+    const store=new WatchSyncV3Store(db,'business',cipher,async()=>{throw Error('expected pre-staged note blobs');});
+    const metadata={cloudRestoreMetadata:async ({itemIds}: {itemIds?:readonly number[]} = {})=>{
+      const [a]=await db.query(`SELECT a.*,r.changed_at,f.saved,f.changed_at AS saved_at,w.saved AS later,w.changed_at AS later_at FROM articles a
+        LEFT JOIN article_reading_state r ON r.article_id=a.id
+        LEFT JOIN article_saved_states f ON f.article_id=a.id AND f.save_type='favorite'
+        LEFT JOIN article_saved_states w ON w.article_id=a.id AND w.save_type='watchLater' WHERE a.id=?`,[itemIds?.[0] ?? 0]);
+      return {articles:a?[{articleId:itemId,cloudReadingItemId:1,title:'Saved item',url:'https://feed.example/item',
+        rssSourceUrl:feed,isRead:!!a.is_read,readingPositionChangedAt:Number(a.changed_at ?? 0),
+        favoriteSaved:!!a.saved,favoriteChangedAt:Number(a.saved_at ?? 0),watchLaterSaved:!!a.later,
+        watchLaterChangedAt:Number(a.later_at ?? 0),updatedAt:1735689600000}]:[],next:undefined};
+    }} as ConstructorParameters<typeof WatchV3Business>[4];
+    const pending = async function*():AsyncGenerator<V2MetadataRow>{
+      yield {kind:'folder',id:'journal-only',deleted:false,value:{name:'Unsynced v2 folder',sortOrder:0,updatedAt:99}};
+    };
+    const open=async()=>new WatchV3Business(db,store,ctx,api,metadata,v3status,device,1,pending);
+    await syncWatchV3Business(ctx,api,store,{...v3status,writable:false},async()=>{throw Error('read-only adoption opened business');});
+    expect(await store.adoption()).toBeUndefined();
+    expect((await db.query('SELECT markdown FROM memo_notes WHERE note_id=?',[noteId]))[0]?.markdown).toBe('local edit');
+    await syncWatchV3Business(ctx,api,store,v3status,open);
+
+    expect(await store.adoption()).toMatchObject({libraryId:id});
+    expect(writes).toContainEqual(expect.objectContaining({entityType:'note',payload:expect.objectContaining({
+      conflictOfNoteId:noteId,contentSha256:localHash,
+    })}));
+    expect((await db.query('SELECT markdown FROM memo_notes ORDER BY markdown')).map(v=>v.markdown)).toEqual(['local edit','phone edit']);
+    expect((await db.query('SELECT name FROM memo_folders ORDER BY name')).map(v=>v.name)).toEqual(['Phone folder','Unsynced v2 folder']);
+    expect((await db.query('SELECT title,is_pinned FROM channels WHERE id=1'))[0]).toEqual({title:'Remote feed',is_pinned:1});
+    expect((await db.query('SELECT is_read,is_saved FROM articles WHERE id=1'))[0]).toEqual({is_read:1,is_saved:1});
+    expect((await db.query('SELECT save_type FROM article_saved_states WHERE article_id=1 ORDER BY save_type')).map(v=>v.save_type)).toEqual(['favorite','watchLater']);
+    expect((await db.query('SELECT is_read,progress,position FROM sync_book_reading WHERE book_id=?',[bookId]))[0])
+      .toEqual({is_read:1,progress:.54,position:7});
+    expect(await mergeBookShelf(db,[{id:'2',url:bookUrl,title:'Remote title'}],[{id:'sync3:'+bookId,url:'cloud',title:'Remote title'}]))
+      .toEqual([{id:'2',url:bookUrl,title:'Remote title'}]);
+    const partialShelf={query:async(sql:string,params?:readonly unknown[])=>(
+      await db.query(sql,params)).map(row=>Object.hasOwn(row,'registration_complete')?{...row,registration_complete:0}:row)};
+    expect(await mergeBookShelf(partialShelf,[{id:'2',url:bookUrl,title:'Old'}],[{id:'sync3:'+bookId,url:'cloud',title:'Remote title'}]))
+      .toEqual([{id:'sync3:'+bookId,url:'cloud',title:'Remote title'}]);
+
+    writes.length=0;
+    // A note edit during remote materialization must fail the SQL compare-and-swap.
+    const concurrent = await open();
+    const basis = await concurrent.capture();
+    await seedRow('note','remote-new',{noteId:'remote-new',title:'new',markdown:'new'});
+    const remoteNew=rows.get('note/remote-new')!;
+    await store.apply(id,String(seq),[{envelope:remoteNew,payload:await openOp(ctx,remoteNew)}]);
+    await db.execute("UPDATE memo_notes SET markdown='new local edit',updated_at=900 WHERE note_id=?",[noteId]);
+    await expect(concurrent.project(basis)).rejects.toThrow('choice_stale');
+    expect((await db.query('SELECT markdown FROM memo_notes WHERE note_id=?',[noteId]))[0].markdown).toBe('new local edit');
+
+    await db.transaction([
+      {sql:"UPDATE memo_folders SET name='Watch folder',updated_at=900 WHERE folder_id='remote-folder'"},
+      {sql:"UPDATE channels SET title='Watch feed' WHERE id=1"},
+      {sql:"UPDATE articles SET is_read=0,is_saved=0 WHERE id=1"},
+      {sql:'UPDATE article_reading_state SET changed_at=900 WHERE article_id=1'},
+      {sql:"UPDATE article_saved_states SET saved=0,changed_at=900 WHERE article_id=1 AND save_type='favorite'"},
+      {sql:"UPDATE sync_books SET state_json=json_set(state_json,'$.title','Watch title','$.updatedAt',900) WHERE book_id=?",params:[bookId]},
+      {sql:'UPDATE article_reading_state SET progress=.7,changed_at=900,position_bytes=8 WHERE article_id=2'},
+    ]);
+    await syncWatchV3Business(ctx,api,store,v3status,open);
+    expect(writes.map(v=>v.entityType).sort()).toEqual(['book','book_progress','bookmark','channel','channel_cursor','folder','note']);
+    expect(writes.find(v=>v.entityType==='bookmark')?.payload).toMatchObject({starred:false,readLater:true});
+    expect(writes.find(v=>v.entityType==='book_progress')?.payload).toMatchObject({currentProgressMicros:700000,currentOffsetBytes:8});
+    expect(await store.pending()).toEqual([]);
+  } finally { sql.close(); }
 });

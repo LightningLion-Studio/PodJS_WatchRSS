@@ -7,7 +7,7 @@ import {appLogger} from '../logs/app-logger';
 export {receiveApplicationIdentity,productError} from './application-core';
 export type {ApplicationSyncV2Account} from './application-core';
 /** Foreground UI is assembled separately from the headless business runtime. */
-export async function openApplicationSyncV2(options:Omit<Parameters<typeof openApplicationSyncV2Core>[0],'createUi'>){
+export async function openApplicationSyncV2(options:Omit<Parameters<typeof openApplicationSyncV2Core>[0],'createUi'>&{sync3Enabled?:()=>Promise<boolean>}){
  const opened=await openApplicationSyncV2Core({...options,migration:true,createUi:ports=>new WatchSyncV2UiState({...ports,choiceDiagnostic:value=>appLogger.i('CloudChoice',value)})});
  const input=opened?.migrationInput;
  return opened&&{...opened,migrateV3:input?(status:Status,power:WatchMigrationPower)=>migrateV2Head(options,input,status,power):undefined};

@@ -91,6 +91,7 @@ export class SyncV3Pull {
 
 export interface ConflictOptions {
   copyId(): Promise<string>;
+  preserveDetachedCursorItems?: boolean;
   itemTimes(channelId: string): Promise<Readonly<Record<string, number>>>;
   /** Rebuild the complete reference list from the merged payload, including manifests and segments. */
   references(intent: Intent): Promise<Pick<Intent, 'referencedCids' | 'legacyCarrierIds'>>;
@@ -113,9 +114,13 @@ export async function resolveConflict(ctx: Context, local: Intent, remote: Confl
       break;
     case 'channel_cursor':
       payload = mergeChannelCursor(local.payload as unknown as Parameters<typeof mergeChannelCursor>[0],
-        current as unknown as Parameters<typeof mergeChannelCursor>[0], await options.itemTimes(local.entityId)) as unknown as Payload;
+        current as unknown as Parameters<typeof mergeChannelCursor>[0], await options.itemTimes(local.entityId),options.preserveDetachedCursorItems) as unknown as Payload;
       break;
     case 'note': {
+      if (local.payload.deleted || current.deleted) {
+        payload = mergeMetadata(local.payload,current,local.hlc,latest.hlc);
+        break;
+      }
       const {original, copy} = mergeNote(local.payload as typeof current & Parameters<typeof mergeNote>[0],
         current as typeof current & Parameters<typeof mergeNote>[0], local.hlc, latest.hlc,
         local.payload.contentSha256 === current.contentSha256 ? local.entityId : await options.copyId());
@@ -226,6 +231,7 @@ export async function selectTrack(api: Pick<SyncV3Http, 'status' | 'provision'>,
   let status = await api.status();
   if (status.accountId !== expectedAccount) throw Error('cloud_account_busy');
   if (status.migrationState === 'no_library') {
+    if (status.writable === false) return {track: 'read_only', status} as const;
     const provision = await api.provision();
     if (provision.status === 'has_v1' || provision.status === 'has_v2') return {track: 'v2', status} as const;
     if (provision.status !== 'active') throw Error('invalid_sync_provision');

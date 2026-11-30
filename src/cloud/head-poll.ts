@@ -38,7 +38,11 @@ export async function requestAccountHead(transport:HttpTransport,origin:string,t
   headers:{Authorization:'Bearer '+token,'x-watchrss-cloud-device-id':deviceId,[capabilityHeader]:capability}});
 }
 
-export async function requestHeadPollConfig(transport:HttpTransport,origin:string,versionCode:number,installId:string){
+export function requestHeadPollConfig(transport:HttpTransport,origin:string,versionCode:number,installId:string){
+ return requestWatchFeature(transport,origin,versionCode,installId,CONFIG_KEY,DEFAULT_ENABLED);
+}
+
+export async function requestWatchFeature(transport:HttpTransport,origin:string,versionCode:number,installId:string,key:string,defaultEnabled=false){
  const url=origin+'/functions/v1/client-config?platform=watch&appVersionCode='+versionCode+
   (installId?'&installId='+encodeURIComponent(installId):'');
  const response=await transport.request({method:'GET',url,headers:{}});
@@ -47,8 +51,8 @@ export async function requestHeadPollConfig(transport:HttpTransport,origin:strin
  if(!features||typeof features!=='object'||Array.isArray(features))return;
  const ttl=positiveMillis(ttlSeconds);
  const ttlMs=ttl?Math.min(ttl,600)*1000:DEFAULT_CONFIG_TTL;
- const rule=features[CONFIG_KEY];
- if(rule===undefined)return {enabled:DEFAULT_ENABLED,ttlMs};
+ const rule=features[key];
+ if(rule===undefined)return {enabled:defaultEnabled,ttlMs};
  const {percent,salt,minAppVersionCode,maxAppVersionCode,forced}=rule??{};
  if(!Number.isInteger(percent)||percent<0||percent>100||typeof salt!=='string'||!salt||
     !Number.isInteger(minAppVersionCode)||minAppVersionCode<0||

@@ -3,7 +3,8 @@ import {validateManifest, type CloudManifest, type WatchCloudCodec} from '../clo
 import {BODY_PURPOSE, carrierUuid} from '../sync-v2/body-channel-codec';
 import {cloudCompatibility, cloudHasUnknownData} from '../cloud/compatibility';
 import {accountKey, cidPattern, hexId, parseCanonical, text, utf8, type Context} from './crypto';
-import type {LegacyDescriptor, SyncV3Http} from './http';
+import type {LegacyDescriptor} from './http';
+import type {SyncV3ReaderHttp} from './reader-http';
 import {cid, maxBlobSize} from './wrc3';
 
 export interface LegacyTarget {
@@ -40,7 +41,7 @@ export async function openLegacyManifest(ctx: Context, codec: Pick<WatchCloudCod
 }
 
 export async function restoreLegacy(ctx: Context, codec: Pick<WatchCloudCodec, 'decryptManifest' | 'restore'>,
-  http: Pick<SyncV3Http, 'legacyDescriptor' | 'legacyObject'>, book: {
+  http: Pick<SyncV3ReaderHttp, 'legacyDescriptor' | 'legacyObject'>, book: {
     legacyBody: {carrierId: string; packageBytes: number}; sourceHash: string; bookId?: string;
   }, target: LegacyTarget) {
   const {carrierId, packageBytes} = book.legacyBody;
@@ -53,7 +54,7 @@ export async function restoreLegacy(ctx: Context, codec: Pick<WatchCloudCodec, '
     if (desc.carrierId !== carrierId || !Array.isArray(desc.chunks) || desc.chunks.length > 8192) throw corrupt();
     root = (await accountKey(ctx, desc.keyVersion)).slice();
     const fetch = async (digest: string, size: number) => {
-      if (!cidPattern.test(digest) || !Number.isInteger(size) || size < 51 || size > 8 * 1024 * 1024) throw corrupt();
+      if (!cidPattern.test(digest) || !Number.isInteger(size) || size < 51 || size > 16 * 1024 * 1024) throw corrupt();
       const wire = await http.legacyObject(carrierId, digest);
       if (wire.length !== size || await cid(ctx, wire) !== digest) throw corrupt();
       return wire;

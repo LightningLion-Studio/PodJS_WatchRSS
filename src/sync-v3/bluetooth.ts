@@ -131,7 +131,7 @@ export async function receiveWrb3(io: FrameIO, ctx: Context, watchDeviceId: stri
         try {
           const header = readHeader(wire);
           if ((transfer.transferId !== undefined && transferId !== transfer.transferId) ||
-              header.keyVersion !== auth.keyVersion || header.index === manifestIndex || hex(header.id) !== transfer.blobId ||
+              header.index === manifestIndex || hex(header.id) !== transfer.blobId ||
               header.index < transfer.range[0] || header.index > transfer.range[1] ||
               Math.max(1, Math.ceil(header.total / 65536)) !== transfer.count) throw Error('invalid_wrb3');
           transfer.transferId = transferId;

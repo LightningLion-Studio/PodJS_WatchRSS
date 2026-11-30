@@ -305,6 +305,10 @@ export class WatchCloudSyncService {
     this.set('waiting','云端正在迁移资料，稍后自动继续',member);
     return false;
    }
+   if(route?.track==='read_only'){
+    this.set('complete','云同步完成',member);
+    return true;
+   }
    if(route?.track==='v3'){
     this.value={...this.value,syncProtocol:3};
     this.set('downloading','正在同步云端资料',member);

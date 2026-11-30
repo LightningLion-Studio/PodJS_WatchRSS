@@ -2,7 +2,7 @@ import {flushOps, selectTrack, SyncV3Pull, type ConflictOptions, type Outbox, ty
 import type {Context} from './crypto';
 import {SyncV3Error, type Status, type SyncV3Http} from './http';
 
-export type RoundResult<T> = {track: 'v2'; result: T} | {track: 'v3'} | {track: 'fenced'; retryAfterMillis: number};
+export type RoundResult<T> = {track: 'v2'; result: T} | {track: 'v3' | 'read_only'} | {track: 'fenced'; retryAfterMillis: number};
 export async function routeWatchSync(ctx: Context, api: Pick<SyncV3Http, 'status' | 'provision'>,
   store: Pick<SyncStore, 'cursor'> & {adopted?(): Promise<boolean>}, seenV3 = false) {
   const adopted = async () => seenV3 || !!await store.cursor() || !!await store.adopted?.();
@@ -64,6 +64,7 @@ export class WatchSyncRound<T> {
         this.wait = 0;
         return {track, result};
       }
+      if (track === 'read_only') return {track};
       this.seenV3 = true;
       await this.activeRound(status);
       this.wait = 0;

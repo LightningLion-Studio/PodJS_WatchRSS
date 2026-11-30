@@ -1,5 +1,5 @@
 import {WatchCloudCodec} from '../cloud/codec';
-import {createCloudHostPorts} from '../cloud/host-ports';
+import {createCloudHostPrimitives} from '../cloud/host-primitives';
 import type {openApplicationSyncV2Core} from '../sync-v2/application-core';
 import {bodyObjectName, carrierBodyRevision, verifyCarrier} from '../sync-v2/body-channel-codec';
 import type {Status} from './http';
@@ -7,21 +7,28 @@ import {SyncV3Error} from './http';
 import {openLegacyManifest} from './legacy';
 import {canMigrateOnWatch, migrateWatchMetadata, type WatchMigrationPower} from './migration';
 import {v2MetadataIntents, type V2MetadataRow} from './v2-migration-source';
-import {createWatchSyncV3} from './watch-runtime';
+import {stageNoteBody} from './note-body';
+import {SyncV3MigrationHttp} from './migration-http';
+import config from '../../pod.config.json';
+import {context,watchCrypto} from './crypto';
 
-export async function migrateV2Head(options: Parameters<typeof openApplicationSyncV2Core>[0],
+export async function migrateV2Head(options: Pick<Parameters<typeof openApplicationSyncV2Core>[0],'account'|'host'|'transport'|'keys'|'legacyDeviceId'> & {sync3Enabled?:()=>Promise<boolean>},
   input: NonNullable<NonNullable<Awaited<ReturnType<typeof openApplicationSyncV2Core>>>['migrationInput']>,
   status:Status,power:WatchMigrationPower){
   const {account, host, transport, keys}=options;
   const {store, bodyHttp, scope, crypto, approved:readApproved, content, assertCurrent}=input;
-  if(!canMigrateOnWatch(power))return 'ineligible';
+  const enabled=canMigrateOnWatch(power)&&(await options.sync3Enabled?.().catch(()=>false))===true;
+  if(!enabled)return 'ineligible';
   const state=await store.readState();
   if(state.pendingChoice||state.hasUnsentEdits||state.cloud?.pendingPublish||state.cloud?.blockedCommitOid||
     Object.keys(state.cloud?.unopenableNotes??{}).length)return 'ineligible';
-  const v3=createWatchSyncV3({host,guard:{require(){}},transport,account,
-   deviceId:options.legacyDeviceId,session:assertCurrent,key:version=>keys.accountKey(account.userId,version)});
   const guard={require(){}};
-  const codec=new WatchCloudCodec(createCloudHostPorts(host,guard).crypto,guard);
+  const ports=createCloudHostPrimitives(host,guard);
+  const ctx=context(watchCrypto(host,ports.crypto.sha256),account.userId.toLowerCase(),version=>keys.accountKey(account.userId,version));
+  const api=new SyncV3MigrationHttp(transport,account.backendBaseUrl,async()=>({
+    token:(await assertCurrent()).watchDeviceToken,deviceId:options.legacyDeviceId,appVersionCode:config.versionCode,
+  }));
+  const codec=new WatchCloudCodec(ports.crypto,guard);
   let libraryId:string|undefined,commitOid:string|null,root:string|undefined,rowCount=0;
   const rows=async function*():AsyncGenerator<V2MetadataRow>{
    if(!root)return;
@@ -46,8 +53,8 @@ export async function migrateV2Head(options: Parameters<typeof openApplicationSy
        const key=(await content.at(descriptor.body.keyVersion)).key.slice();
        try{
         const desc=descriptor.body;
-        const wire=await v3.api.legacyObject(carrierId,desc.manifest.sha256,undefined,libraryId);
-        const {manifest,binding:decoded}=await openLegacyManifest(v3.context,codec,desc,key,wire);
+        const wire=await api.legacyObject(carrierId,desc.manifest.sha256,undefined,libraryId);
+        const {manifest,binding:decoded}=await openLegacyManifest(ctx,codec,desc,key,wire);
         const object=manifest.objects.find(o=>o.name===bodyObjectName('book',id));
         const sourceHash=decoded?.plaintextSha256??object?.contentSha256;
         if(!sourceHash||!object||object.entryRef||carrierBodyRevision('book',binding.entityKey,sourceHash)!==binding.bodyRevision||
@@ -66,7 +73,7 @@ export async function migrateV2Head(options: Parameters<typeof openApplicationSy
    if(seen!==rowCount)throw Error('client_migration_metadata_unavailable');
   };
   try{
-   return await migrateWatchMetadata(v3.context,v3.api,status,{
+   return await migrateWatchMetadata(ctx,api,status,{
     async followHead(fence){
      await input.followHead(fence);
      libraryId=fence.libraryId;
@@ -84,9 +91,13 @@ export async function migrateV2Head(options: Parameters<typeof openApplicationSy
      if((latest.account?.oid??null)!==commitOid||latest.pendingChoice||latest.hasUnsentEdits||latest.cloud?.pendingPublish)
       throw Error('client_migration_head_unavailable');
     },
-    intents:()=>v2MetadataIntents(v3.context,1,options.legacyDeviceId,rows()),
+    async *intents(){
+     for await(const intent of v2MetadataIntents(ctx,1,options.legacyDeviceId,rows())){
+      yield intent.entityType==='note'&&!intent.payload.deleted?await stageNoteBody(ctx,api,libraryId!,status.activeKeyVersion,intent):intent;
+     }
+    },
     async *metadataBlobs(){},
-   },{enabled:true,...power,v2Busy:false});
+   },{enabled,...power,v2Busy:false});
   }catch(error){
    if(error instanceof SyncV3Error&&error.status===426)throw error;
    // Migration is opportunistic. A failed import leaves the verified v2

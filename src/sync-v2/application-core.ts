@@ -1,7 +1,7 @@
 import {carrierBodyRevision} from './body-channel-codec';
 import {NoteAssetFileIndex} from '../notes/asset-files';
 import {LocalBodyClaims} from './local-body-claims';
-import {createCloudHostPorts} from '../cloud/host-ports';
+import {createCloudHostPrimitives} from '../cloud/host-primitives';
 import {BodyChannelHttp} from './body-channel-http';
 import {WatchBodyChannel,independentBodyResolver} from './body-channel';
 import {bodyChannelRepository,type BodyRepository} from './body-channel-repository';
@@ -13,7 +13,7 @@ import {CLOUD_SYNC_BUDGET_MILLIS} from '../cloud/execution';
  * the bootstrap announces syncV2 and the v1 account keys are ready. */
 import {createSyncV2Crypto} from '@podjs/framework/crypto';
 import {readCloudSecure} from '../cloud/secure-read';
-import type {CloudHostRequest} from '../cloud/host-ports';
+import type {CloudHostRequest} from '../cloud/host-primitives';
 import type {HttpTransport} from '../cloud/types';
 import {accountIdFromUserId} from './signing';
 import {syncV2Origin} from './http';
@@ -36,7 +36,7 @@ export async function receiveApplicationIdentity(options:{host:CloudHostRequest;
 
 import type {SqlLibrarySessionRepository} from '../sync/library-repository';
 import {watchLocalProjection} from './index';
-import {watchSyncV2,watchIndexAuthentication} from './runtime';
+import {watchSyncV2Core as watchSyncV2,watchIndexAuthentication} from './runtime-core';
 import {readUnchangedRound,rememberSettledRound,type MissingOriginal} from './round-probe';
 import type {SyncV2RoundResult} from './product-start';
 import {PublicationLookupUnavailable} from './publisher';
@@ -50,12 +50,12 @@ import type {SyncV2UiStateOptions} from './ui-state';
 import {WatchAccountBusinessSql} from './account-business';
 import {accountBodyVerifier} from './account-body';
 import {WatchContentStore} from './content-store';
-import {WatchContentEngine} from './content-engine';
-import {WatchContentHttp} from './content-http';
+import {WatchContentCache} from './content-cache';
+import {WatchContentReadHttp} from './content-read-http';
 import {AuthenticatedContentSessions} from '@podjs/framework/content-worker';
 import {contentHostPorts} from '@podjs/framework/content-host';
 import {localProjectionCipher,projectionSql} from './host';
-import {watchSpaceV2} from './space-runtime';
+import {openWatchRecovery} from './space-recovery';
 import {nativeArticleSource} from './native-article-archive';
 import {CloudChoiceYielded} from './account-control';
 import type {NativeBodySource} from './recovery';
@@ -169,8 +169,8 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
   // Read/cache and recovery ports share the existing bounded P3 implementation.
   // No content worker is started and contentWrite remains false on this HTTP port.
   const ports=contentHostPorts(guardedHost,new AuthenticatedContentSessions()),db=projectionSql(guardedHost),binding={scope:fetched.scope,accountScope,libraryId},store=new WatchContentStore(db,localProjectionCipher(guardedHost,'content:'+digest(binding)),ports.files,binding);await store.init();
-  const engine=new WatchContentEngine(store,new WatchContentHttp(runtime.http,crypto,options.now??Date.now,true),crypto,keys,{source:async()=>{throw Error('feature_disabled');},approved:runtime.approved,alias:'',assertCurrent:async()=>{await assertCurrent();},signals:async()=>ports.signals(false),yieldControl:()=>guardedHost('runtime.delay',{milliseconds:1})});
-  const space=await watchSpaceV2({enabled:true,host:guardedHost,projection:local.store,content:engine,accountScope,trustedNow:()=>clock.now(),nativeArticleRecovery:async(id,entity,selected)=>{
+  const engine=new WatchContentCache(store,new WatchContentReadHttp(runtime.http,crypto,options.now??Date.now),crypto,keys,{source:async()=>{throw Error('feature_disabled');},approved:runtime.approved,alias:'',assertCurrent:async()=>{await assertCurrent();},yieldControl:()=>guardedHost('runtime.delay',{milliseconds:1})});
+  const space=await openWatchRecovery({host:guardedHost,projection:local.store,content:engine,accountScope,trustedNow:()=>clock.now(),nativeArticleRecovery:async(id,entity,selected)=>{
    if(!repository.cloudArticlePlain)throw Error('closure_incomplete');
    const read=()=>repository.cloudArticlePlain!(id,true),body=await read(),plain=body&&articleBodyBytes(body);
    // An absent original needs no byte archive. A byte-identical account body
@@ -180,7 +180,7 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
    if(!repository.cloudBookRecovery)return false;
    const source=await repository.cloudBookRecovery(book);
    return !source||selected===carrierBodyRevision('book',entity,source.sha256)||source;
-  }});if(!space)throw Error('feature_disabled');
+  }});
   const business=new WatchAccountBusinessSql(db,local.store,fetched.scope,keys.id,space.closures,accountBodyVerifier(runtime.http,crypto,keys,runtime.approved),space.recovery.ports.reserve,async(id,entity)=>{
    const plain=await readArticlePlain(id);
    return plain?articleBodyRevision(entity,plain):undefined;
@@ -304,7 +304,7 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
     return {...followed,refreshBodies:true,...(pubResult?.chunked?{chunked:true}:{})};
    }
   };
-  const bodyPorts=createCloudHostPorts(guardedHost,{require(){lifetime.require();}});
+  const bodyPorts=createCloudHostPrimitives(guardedHost,{require(){lifetime.require();}});
   const bluetoothBodies=new LocalBodyClaims(projectionSql(guardedHost));
   const bodyHttp=new BodyChannelHttp({enabled:true,origin,policy:{accountBaseUrl:origin,allowLoopback:options.allowLoopback===true},scope:fetched.scope,transport,progress:options.progress,check:async()=>{await assertCurrent();await runtime.bodyCheck();},session:async()=>{const a=await assertCurrent(),b=await options.bootstrap();if(!b.libraryEpoch||!b.contentGeneration)throw Error('scope_mismatch');return {accessToken:a.watchDeviceToken,legacyDeviceId:options.legacyDeviceId,legacyEpoch:b.libraryEpoch,legacyGeneration:b.contentGeneration};}});
   const channel=bodyRepository?new WatchBodyChannel({http:bodyHttp,scope:fetched.scope,projection:local.store,crypto:bodyPorts.crypto,signer:crypto,author:runtime.bodyAuthor,approved:runtime.approved,key:async v=>(await content.at(v)).key,currentKey:content.current,files:bodyPorts.files,root:'watch-cloud-cache/'+digest([origin,account.userId]).slice(0,32)+'/body-v1',repository:bodyRepository,localReceiving:binding=>bluetoothBodies.has(canonical(fetched.scope),binding),receivedFromPeer:(binding,sha256)=>bluetoothBodies.received(canonical(fetched.scope),binding,sha256),now:options.now,check:async()=>{await assertCurrent();},yieldControl:async()=>{await guardedHost('runtime.delay',{milliseconds:1});}}):undefined;
@@ -374,7 +374,7 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
   };
   const migrationInput=options.migration?{
    store:local.store,bodyHttp,scope:fetched.scope,crypto,approved:runtime.approved,content,assertCurrent,
-   async followHead(fence:Awaited<ReturnType<import('../sync-v3/http').SyncV3Http['migrationFence']>>){
+   async followHead(fence:Awaited<ReturnType<import('../sync-v3/migration-http').SyncV3MigrationHttp['migrationFence']>>){
       const before=await runtime.authenticate();
       if(before.serverRevision!==fence.serverRevision||before.account.commitOid!==fence.commitOid)throw Error('v2_head_moved');
       if(fence.commitOid)await runtime.refreshAccount();

@@ -2,7 +2,7 @@ import {test,expect} from 'bun:test';
 import {completeManualIntent,MANUAL_INTENT_KEY,type ManualIntent} from '../../src/cloud/manual-handoff';
 import type {CloudHostRequest} from '../../src/cloud/host-ports';
 import {finishSyncV2Background} from '../../src/cloud/background-v2';
-import {readFileSync,mkdtempSync,writeFileSync,rmSync,realpathSync} from 'node:fs';
+import {readFileSync,mkdtempSync,rmSync,realpathSync} from 'node:fs';
 import {resolve,join,dirname} from 'node:path';
 import {tmpdir} from 'node:os';
 import {runInNewContext} from 'node:vm';
@@ -11,10 +11,11 @@ const framework=resolve(dirname(realpathSync(resolve(import.meta.dir,'../../node
 const {buildBackground}=await import(resolve(framework,'packages/cli/src/background-build.ts'));
 test('dual-track headless bundle stays bounded and consent/account/network gates issue no business traffic',async()=>{
  const dir=mkdtempSync(join(tmpdir(),'podnotes-v2-headless-'));try{
-  const entry=join(dir,'entry.ts');writeFileSync(entry,`export {runSyncV2Background as default} from ${JSON.stringify(resolve(import.meta.dir,'../../src/cloud/background-v2.ts'))};`);
-  const artifact=(await buildBackground({v2:entry},dir)).v2!;// Both protocols share the worker's fixed native script budget.
-  expect(artifact.bytes).toBeLessThanOrEqual(1048576);
+  const id='watchrss-cloud-sync';
+  const artifact=(await buildBackground({[id]:resolve(import.meta.dir,'../../src/cloud/background.ts')},dir))[id]!;
+  expect(artifact.bytes).toBeLessThanOrEqual(1024*1024-30*1024);
   const source=readFileSync(join(dir,artifact.file),'utf8');
+  expect(source.includes('/migration/begin')).toBe(false);
   for(const phase of ['consent','account','offline']){
    const realm:any={};runInNewContext(source,realm);expect(realm.pod).toBeUndefined();expect(realm.frame).toBeUndefined();const calls:string[]=[];
    const result=await realm.backgroundHandler({deadlineMs:Date.now()+300000,isCancelled:()=>false,request:async(method:string,args:any)=>{

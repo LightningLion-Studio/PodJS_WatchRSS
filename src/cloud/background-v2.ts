@@ -1,3 +1,4 @@
+import {initializeMemoSchema} from '../notes/schema';
 import {createWatchSyncV3} from '../sync-v3/watch-runtime';
 import {SyncV3Error} from '../sync-v3/http';
 /** P6 headless control + v2 business + independent bodies. Never opens a
@@ -5,9 +6,9 @@ import {SyncV3Error} from '../sync-v3/http';
 import type {BackgroundContext,BackgroundOutcome} from '@podjs/framework/background-handler';
 import {WorkWindow,windowedHost} from '@podjs/framework/work-window';
 import {CloudGate} from './gate';
-import {createCloudHostPorts,type CloudHostRequest} from './host-ports';
+import {createCloudHostPrimitives,type CloudHostRequest} from './host-primitives';
 import {createCloudTransport} from './transport';
-import {WatchCloudClient} from './client';
+import {WatchCloudBootstrapClient} from './bootstrap-client';
 import {readCloudSecure} from './secure-read';
 import {secureCallsite} from './secure-callsite';
 import {CloudSyncDeadlineError} from './execution';
@@ -72,7 +73,7 @@ export async function runSyncV2Background(context:BackgroundContext):Promise<Bac
   const network=await host<{active:boolean;validated:boolean;wifi:boolean;metered:boolean}>('discovery.networkSnapshot',{});if(!network.active||!network.validated)return 'retry';
   const transport=createCloudTransport(host,guard,{progress:()=>progress,reuseInputName:true}),account=stored.watchRefreshToken?await new WatchTokenManager(accounts,{backendBaseUrl:stored.backendBaseUrl,transport,appVersion:watchAppVersion}).freshAccount():stored;
   progress.stage('keys');
-  const client=new WatchCloudClient(transport,{baseUrl:account.backendBaseUrl,accessToken:account.watchDeviceToken,appVersion:watchAppVersion},{sha256:async()=>{throw Error('unused');}},guard),bootstrap=await client.bootstrap();
+  const client=new WatchCloudBootstrapClient(transport,{baseUrl:account.backendBaseUrl,accessToken:account.watchDeviceToken,appVersion:watchAppVersion},guard),bootstrap=await client.bootstrap();
   if(!(await host<{acquired:boolean}>('cloud.acquire',{})).acquired)return 'busy';cloudLease=true;
   const {db,libraryPorts,initialize}=await createBackgroundLibraryPorts(host,async key=>{const v=await context.request!('kv.get',{key}) as {exists:boolean;value?:unknown};return v.exists?v.value:undefined;},guard,true);
   const library=new SqlLibraryBodyRepository(db,libraryPorts);
@@ -94,16 +95,18 @@ export async function runSyncV2Background(context:BackgroundContext):Promise<Bac
    if(tables.some(t=>t.name==='library_clear_journal')&&(await db.query('SELECT 1 FROM library_clear_journal WHERE id=1')).length)throw Error('cloud_sync_suspended');
    const installedDevice=tables.some(t=>t.name==='sync_local_identity')?(await db.query('SELECT device_id FROM sync_local_identity WHERE id=1'))[0]?.device_id:undefined;
    const deviceId=typeof installedDevice==='string'&&installedDevice?installedDevice:await initialize().then(()=>library.deviceId());
-   const ports=createCloudHostPorts(host,guard),foundation=ports.foundation(account.userId,deviceId,transport,{baseUrl:account.backendBaseUrl,accessToken:account.watchDeviceToken,appVersion:watchAppVersion,assertCurrent:async()=>{await session();}}),device=bootstrap.devices.find(d=>d.deviceId===deviceId);
+   const ports=createCloudHostPrimitives(host,guard),{keys}=ports.keyring(account.backendBaseUrl,session),device=bootstrap.devices.find(d=>d.deviceId===deviceId);
    if(!device||device.revokedAt){await complete();return 'failure';}
-   const ready=await foundation.keys.acceptBootstrap(account.userId,deviceId,bootstrap.keyEnvelopes,bootstrap,device.attestation&&device.attestationKeyVersion?{keyVersion:device.attestationKeyVersion,mac:device.attestation}:undefined);
+   const ready=await keys.acceptBootstrap(account.userId,deviceId,bootstrap.keyEnvelopes,bootstrap,device.attestation&&device.attestationKeyVersion?{keyVersion:device.attestationKeyVersion,mac:device.attestation}:undefined);
    if(ready!=='ready'){await complete();return 'failure';}
    const cleanup:CloudHostRequest=(method,args)=>window.cleanup(()=>raw(method,args));
    progress.stage('compare');
    const v3=bootstrap.member.readable?createWatchSyncV3({host,guard,transport,account,deviceId,session,
-    key:version=>foundation.keys.accountKey(account.userId,version)}):undefined;
+    key:version=>keys.accountKey(account.userId,version),
+    business:{metadata:library,initialize:async()=>{await initialize();await initializeMemoSchema(db);}}}):undefined;
    const route=await v3?.route();
    if(route?.track==='fenced')return 'retry';
+   if(route?.track==='read_only'){await complete();return 'success';}
    if(route?.track==='v3'){
     await v3!.sync(route.status);
     await host('sql.notify',{topic:'watchrss-library'});
@@ -113,7 +116,7 @@ export async function runSyncV2Background(context:BackgroundContext):Promise<Bac
    }
    if(route?.track==='v2')await v3!.store.resumeV2();
    if(!bootstrap.syncV2)return 'success';
-   const opened=await openApplicationSyncV2Core({singleRound:true,prepareLibrary:initialize,progress:()=>progress,remainingMillis:()=>window.remainingMillis(),host,cleanupHost:cleanup,transport,account,legacyDeviceId:deviceId,repository:library,session,keys:foundation.keys,bootstrap:async()=>{await session();return {accountId:accountIdFromUserId(account.userId),syncV2:bootstrap.syncV2,devices:bootstrap.devices,libraryEpoch:bootstrap.libraryEpoch,contentGeneration:bootstrap.contentGeneration};},allowBodies:async()=>!!intent||network.wifi&&network.metered===false});
+   const opened=await openApplicationSyncV2Core({singleRound:true,prepareLibrary:initialize,progress:()=>progress,remainingMillis:()=>window.remainingMillis(),host,cleanupHost:cleanup,transport,account,legacyDeviceId:deviceId,repository:library,session,keys:keys,bootstrap:async()=>{await session();return {accountId:accountIdFromUserId(account.userId),syncV2:bootstrap.syncV2,devices:bootstrap.devices,libraryEpoch:bootstrap.libraryEpoch,contentGeneration:bootstrap.contentGeneration};},allowBodies:async()=>!!intent||network.wifi&&network.metered===false});
    try{
     const result=opened?.initialResult??{completionError:'cloud_v2_repo_missing'};
     if(result.completionError&&!result.chunked)diagnostic.report(recordFailureDiagnostic(Error(result.completionError)));

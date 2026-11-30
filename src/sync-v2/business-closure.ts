@@ -9,7 +9,7 @@ import {conflictTexts,validateSet} from './note-conflict-set';
 import {fromWire} from './business';
 import {canonical,entityKey,hexId,type Kind} from './protocol';
 import type {WatchProjectionStore} from './store';
-import type {WatchContentEngine} from './content-engine';
+import type {WatchContentCache} from './content-cache';
 import {recoveryBusiness,type ChoiceRecoveryValue,type NativeBodySource,type RecoveryDelta} from './recovery';
 import type {CachedBody} from './space-store';
 import type {SyncState} from './state';
@@ -19,7 +19,7 @@ export type NativeArticleRecoveryProof=(logicalId:string,entityKey:string,expect
 export type NativeBookRecoveryProof=(book:BookState,entityKey:string,expectedRevision:string|null)=>Promise<boolean|NativeBodySource>;
 export type RecoveryRowWitness={state:SyncState;candidate:any;cloud:any};
 export class WatchBusinessClosure {
- constructor(readonly projection:WatchProjectionStore,readonly content:WatchContentEngine,private readonly nativeArticleRecovery?:NativeArticleRecoveryProof,private readonly nativeBookRecovery?:NativeBookRecoveryProof){}
+ constructor(readonly projection:WatchProjectionStore,readonly content:WatchContentCache,private readonly nativeArticleRecovery?:NativeArticleRecoveryProof,private readonly nativeBookRecovery?:NativeBookRecoveryProof){}
  private async record(id:string,cloudOnly=false,readOnly=false,captured?:SyncState,witness?:RecoveryRowWitness){
   hexId(id,64);const state=witness?.state??captured??await(readOnly?this.projection.readStableState():this.projection.readState()),current=state.cloud?.current;
   const cloud=state.account&&current?.commitOid===state.account.oid?(witness?witness.cloud:await this.projection.cloudRow(current.treeRoot,id)):null;
@@ -49,7 +49,7 @@ export class WatchBusinessClosure {
    if(!cloud||canonical(recoveryBusiness(cloud.meta.kind,fromWire(cloud.meta.kind,cloud.meta.payload,cloud.state.payload)))!==canonical(recoveryBusiness(kind,value))||!cloud.row.recipeOid)throw Object.assign(Error('closure_incomplete'),{recoverySource:nativeProof?'native-replacement':'missing-binding'});
    revision=cloud.row.bodyRevision;recipeOid=cloud.row.recipeOid;
   }
-  let closure:Awaited<ReturnType<WatchContentEngine['authenticatedClosure']>>;
+  let closure:Awaited<ReturnType<WatchContentCache['authenticatedClosure']>>;
   try{closure=await this.content.authenticatedClosure(id,revision,recipeOid,verifyBytes);}
   catch(error){if(error instanceof Error)Object.assign(error,{recoverySource:'cached-closure'});throw error;}
   if(binding&&closure.item.sourceBinding!==undefined&&closure.item.sourceBinding!==binding.sourceBinding)throw Error('body_revision_changed');

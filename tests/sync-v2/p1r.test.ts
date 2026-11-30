@@ -82,3 +82,68 @@ test('cloud cache prune indexes reverse references when reopening an existing st
   expect(plan.some(row=>String(row.detail).includes('cache_ref (id=?)'))).toBe(true);
  }finally{db.close();}
 });
+
+test('v3 adoption reads the installed v2 dirty journal after native edits and v2 shutdown',async()=>{
+ const {pendingV2Rows}=await import('../../src/sync-v3/v2-pending');
+ const {localProjectionCipher}=await import('../../src/sync-v2/host');
+ const {accountKeyPrefix}=await import('../../src/sync-v2/product');
+ const {idCommitment}=await import('../../src/sync-v2/identity');
+ const {accountIdFromUserId}=await import('../../src/sync-v2/signing');
+ const {digest}=await import('../../src/sync-v2/protocol');
+ const {ProjectionGate}=await import('../../src/sync-v2/gate');
+ const {WatchProjectionStore}=await import('../../src/sync-v2/store');
+ const {productCipherHost}=await import('./fixture');
+ const db=new SqlFixture();
+ try{
+  await initializeSchema(db);
+  await initializeMemoSchema(db);
+  await db.execute("INSERT INTO memo_notes VALUES('n',NULL,'original','m','p','h','b','ancestor',0,1,2,'watch',0,0)");
+  const origin='https://sync.example',userId='aaaaaaa1-aaaa-4aaa-8aaa-aaaaaaaaaaaa',device='bbbbbbb2-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const crypto=productCipherHost();
+  const host=async<T>(method:string,args:Record<string,unknown>):Promise<T>=>{
+   if(method==='sql.query')return await db.query(String(args.sql),args.params as unknown[]) as T;
+   if(method==='sql.transaction')return await db.transaction(args.statements as Parameters<typeof db.transaction>[0]) as T;
+   return crypto.host(method,args);
+  };
+  const slot=accountKeyPrefix(origin,userId)+'syncv2.watchrss.syncv2.identity.'+digest({accountId:accountIdFromUserId(userId),scope});
+  await crypto.host('secure.compareAndSet',{key:slot,expected:null,value:canonical({
+   status:'installed',scope,idKeyHex:'11'.repeat(32),idKeyCommitment:idCommitment(idKey),
+  })});
+  const store=new WatchProjectionStore(db,localProjectionCipher(host,canonical([origin,userId])),new ProjectionGate(true),
+   scope,accountIdFromUserId(device),idKey);
+  await store.initialize();
+  await db.execute("UPDATE memo_notes SET title='durable v2 edit',updated_at=3 WHERE note_id='n'");
+  await store.beginScan(binding);
+  await finish(db,store);
+  await store.gate.close();
+  const before=await db.query('SELECT * FROM syncv2_state');
+  await db.execute("UPDATE memo_notes SET title='newer native edit',updated_at=4 WHERE note_id='n'");
+  const rows=[];
+  for await(const row of pendingV2Rows(host,origin,userId,device))rows.push(row);
+  expect(rows).toContainEqual(expect.objectContaining({kind:'note',id:'n',value:expect.objectContaining({title:'durable v2 edit'})}));
+  expect(await db.query('SELECT * FROM syncv2_state')).toEqual(before);
+  expect(await db.query('SELECT enabled FROM syncv2_control')).toEqual([{enabled:0}]);
+ }finally{db.close();}
+});
+
+test('v3 projects a long note atomically within the native SQL bridge limits',async()=>{
+ const {WatchSyncV3Store}=await import('../../src/sync-v3/store');
+ const {businessRevision}=await import('../../src/sync-v2/business-revision');
+ const {noteUpsert}=await import('../../src/sync-v2/note-rows');
+ const {cipher,PRODUCT_LIMITS,noteValue}=await import('./fixture');
+ const {db}=await seed();
+ try{
+  db.limits=PRODUCT_LIMITS;
+  const basis=await businessRevision(db);
+  const store=new WatchSyncV3Store(db,'test',cipher,async()=>{throw Error('unexpected Blob');});
+  const value='正文'.repeat(110000);
+  const library='ccccccc3-cccc-4ccc-8ccc-cccccccccccc';
+  await store.markAdopted(library,basis);
+  await store.commitBusiness(library,basis,{envelope:{entityType:'note',entityId:'n',revision:'2',lastSeq:'9',hlc:'0000000000003-0000-watch',deleted:false},
+   payload:{}},noteUpsert({...noteValue(),markdown:value,baseMarkdown:value}),true);
+  expect(await db.query('SELECT length(CAST(markdown AS BLOB)) AS bytes FROM memo_notes')).toEqual([{bytes:660000}]);
+  expect(await db.query('SELECT length(CAST(base_markdown AS BLOB)) AS bytes FROM memo_notes')).toEqual([{bytes:660000}]);
+  expect(db.maxTxBytes).toBeLessThan(PRODUCT_LIMITS.requestBytes);
+  expect(await db.query('SELECT id FROM podjs_sql_programs WHERE binding=?',['sync3-watch-business:test'])).toEqual([]);
+ }finally{db.close();}
+});

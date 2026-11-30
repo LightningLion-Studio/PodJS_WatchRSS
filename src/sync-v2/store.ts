@@ -224,6 +224,9 @@ export class WatchProjectionStore {
   const basis=(await this.db.query('SELECT epoch,revision FROM syncv2_business_basis WHERE scope=? AND state_version=?',[this.scopeKey,state.stateVersion]))[0];if(basis)state.businessRevision={epoch:String(basis.epoch),revision:String(basis.revision)};
   return state;
  }
+ /** Read the durable v2 journal in read-only v3 adoption. Native edits after
+  * this checkpoint are enumerated independently by the v3 business scan. */
+ async adoptionState(){return this.persistedState();}
  /** Cleanup preparation must never reconcile or recreate a missing witness.
   * A business edit makes this snapshot unusable until a normal sync reconciles.
   * checkIdentity and cipher.open are read-only installed-identity/key checks. */

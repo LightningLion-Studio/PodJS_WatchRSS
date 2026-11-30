@@ -1,4 +1,7 @@
+import {SqlProgram, SQL_PROGRAM_SCHEMA} from '@podjs/framework/sql-program';
+import {encodeUtf8} from '@podjs/framework/bytes';
 import type {SqlDatabase} from '../core/types';
+import type {BusinessRevision} from '../sync-v2/business-revision';
 import type {LocalCipher} from '../sync-v2/store';
 import {canonical, type EntityType} from './crypto';
 import type {Intent, Outbox, Projection, SyncStore} from './engine';
@@ -11,6 +14,9 @@ type Database = Pick<SqlDatabase, 'query' | 'transaction'>;
 type Statement = Parameters<Database['transaction']>[0][number];
 const schema = [
   'CREATE TABLE IF NOT EXISTS sync3_watch_adopted (scope TEXT PRIMARY KEY)',
+  'CREATE TABLE IF NOT EXISTS sync3_watch_adoption (scope TEXT PRIMARY KEY, library_id TEXT NOT NULL, epoch TEXT NOT NULL, revision TEXT NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS sync3_watch_receipts (scope TEXT NOT NULL, library_id TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, seq TEXT NOT NULL, PRIMARY KEY(scope,kind,id))',
+  'CREATE TABLE IF NOT EXISTS sync3_watch_cas (valid INTEGER CHECK(valid=1))',
   'CREATE TABLE IF NOT EXISTS sync3_watch_cursor (scope TEXT PRIMARY KEY, library_id TEXT NOT NULL, seq TEXT NOT NULL)',
   `CREATE TABLE IF NOT EXISTS sync3_watch_entities (
     scope TEXT NOT NULL, stage INTEGER NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
@@ -41,9 +47,69 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
     await this.initialize();
     return !!(await this.db.query('SELECT 1 FROM sync3_watch_adopted WHERE scope=?', [this.scope])).length;
   }
-  async markAdopted() {
+  async adoption() {
     await this.initialize();
-    await this.db.transaction([{sql: 'INSERT OR IGNORE INTO sync3_watch_adopted(scope) VALUES (?)', params: [this.scope]}]);
+    const [row] = await this.db.query('SELECT library_id,epoch,revision FROM sync3_watch_adoption WHERE scope=?', [this.scope]);
+    return row ? {libraryId:String(row.library_id), epoch:String(row.epoch), revision:String(row.revision)} : undefined;
+  }
+  private guard(basis: BusinessRevision): Statement[] {
+    return [
+      {sql:'INSERT INTO sync3_watch_cas SELECT CASE WHEN EXISTS (SELECT 1 FROM business_sync_revision WHERE epoch=? AND revision=CAST(? AS INTEGER)) THEN 1 ELSE 0 END',
+        params:[basis.epoch,basis.revision]},
+      {sql:'DELETE FROM sync3_watch_cas'},
+    ];
+  }
+  private async writeBusiness(basis: BusinessRevision, statements: Statement[]) {
+    try { await this.db.transaction([...this.guard(basis),...statements]); }
+    catch (error) {
+      if (!(await this.db.query('SELECT 1 FROM business_sync_revision WHERE epoch=? AND revision=CAST(? AS INTEGER)',
+        [basis.epoch,basis.revision])).length) throw Error('choice_stale');
+      throw error;
+    }
+  }
+  private adoptionStatement(libraryId: string): Statement {
+    return {sql:'INSERT OR REPLACE INTO sync3_watch_adoption SELECT ?,?,epoch,CAST(revision AS TEXT) FROM business_sync_revision WHERE id=1',
+      params:[this.scope,libraryId]};
+  }
+  async markAdopted(libraryId: string, basis: BusinessRevision) {
+    await this.initialize();
+    await this.writeBusiness(basis,[this.adoptionStatement(libraryId),
+      {sql:'INSERT OR IGNORE INTO sync3_watch_adopted VALUES (?)',params:[this.scope]}]);
+  }
+  private async businessProgram(statements: Statement[]) {
+    if (encodeUtf8(JSON.stringify(statements),'strict').length <= 512*1024) return statements;
+    const binding = 'sync3-watch-business:' + this.scope, id = 'pending-projection';
+    const cleanup = ['podjs_sql_programs','podjs_sql_program_pages'].map(table=>({
+      sql:'DELETE FROM '+table+' WHERE binding=? AND id=?',params:[binding,id],
+    }));
+    await this.db.transaction([...SQL_PROGRAM_SCHEMA.map(sql=>({sql})),...cleanup]);
+    const program = new SqlProgram(this.db,this.cipher,binding,id,canonical([binding,id]));
+    await program.append(statements);
+    return [await program.statement(await program.finish()),...cleanup];
+  }
+  async commitBusiness(libraryId: string, basis: BusinessRevision, row: StoredProjection, statements: Statement[], complete: boolean) {
+    const {entityType:kind, entityId:id, lastSeq:seq} = row.envelope;
+    await this.writeBusiness(basis,[...await this.businessProgram(statements), this.adoptionStatement(libraryId), ...(complete ? [{
+      sql:'INSERT OR REPLACE INTO sync3_watch_receipts VALUES (?,?,?,?,?)',params:[this.scope,libraryId,kind,id,seq],
+    }] : [])]);
+  }
+  async *businessRows(kind: EntityType) {
+    await this.initialize();
+    let after = '';
+    for (;;) {
+      const rows = await this.db.query('SELECT id,value FROM sync3_watch_entities WHERE scope=? AND stage=0 AND kind=? AND id>? ORDER BY id LIMIT 4',
+        [this.scope,kind,after]);
+      if (!rows.length) return;
+      for (const row of rows) {
+        after = String(row.id);
+        yield await this.cipher.open(this.aad('entity',kind,after),String(row.value)) as StoredProjection;
+      }
+    }
+  }
+  async businessApplied(libraryId: string, row: StoredProjection) {
+    const {entityType:kind, entityId:id, lastSeq:seq} = row.envelope;
+    return !!(await this.db.query('SELECT 1 FROM sync3_watch_receipts WHERE scope=? AND library_id=? AND kind=? AND id=? AND seq=?',
+      [this.scope,libraryId,kind,id,seq])).length;
   }
   async resumeV2() {
     if (await this.cursor()) await this.invalidateLegacy();
@@ -105,18 +171,24 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
       [this.scope, kind, id]);
     return row ? await this.cipher.open(this.aad('entity', kind, id), String(row.value)) as StoredProjection : undefined;
   }
+  async hasIntent(kind: EntityType, id: string) {
+    await this.initialize();
+    return !!(await this.db.query('SELECT 1 FROM sync3_watch_outbox WHERE scope=? AND kind=? AND id=?',[this.scope,kind,id])).length;
+  }
   async intent(kind: EntityType, id: string) {
     await this.initialize();
     const [row] = await this.db.query('SELECT kind,id,value FROM sync3_watch_outbox WHERE scope=? AND kind=? AND id=? AND legacy_blocked=0',
       [this.scope, kind, id]);
     return row ? this.readIntent(row) : undefined;
   }
-  async queue(intent: Intent) {
+  async queue(intent: Intent, basis?: BusinessRevision) {
     await this.initialize();
     const {entityType: kind, entityId: id} = intent;
     const value = await this.cipher.seal(this.aad('intent', kind, id), intent);
-    await this.db.transaction([{sql: 'INSERT OR REPLACE INTO sync3_watch_outbox (scope,kind,id,value,op) VALUES (?,?,?,?,NULL)',
-      params: [this.scope, kind, id, value]}]);
+    const statements = [{sql:'INSERT OR REPLACE INTO sync3_watch_outbox (scope,kind,id,value,op) VALUES (?,?,?,?,NULL)',
+      params:[this.scope,kind,id,value]}];
+    if (basis) await this.writeBusiness(basis,statements);
+    else await this.db.transaction(statements);
   }
   async pending(): Promise<Intent[]> {
     await this.initialize();
@@ -200,6 +272,8 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
     await this.db.transaction([
       {sql: 'DELETE FROM sync3_watch_entities WHERE scope=?', params: [this.scope]},
       {sql: 'DELETE FROM sync3_watch_cursor WHERE scope=?', params: [this.scope]},
+      {sql: 'DELETE FROM sync3_watch_adoption WHERE scope=?', params: [this.scope]},
+      {sql: 'DELETE FROM sync3_watch_receipts WHERE scope=?', params: [this.scope]},
     ]);
   }
 }

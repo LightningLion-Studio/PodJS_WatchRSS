@@ -37,13 +37,9 @@ export class SyncV3Error extends Error {
 }
 export const isDecimal = (value: unknown): value is string => typeof value === 'string' && /^(0|[1-9][0-9]{0,18})$/.test(value);
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const pathCid = (value: string) => {
+export const pathCid = (value: string) => {
   if (!cidPattern.test(value)) throw Error('invalid_request');
   return value;
-};
-const legacyPath = (value: string) => {
-  if (!hexId.test(value)) throw Error('invalid_request');
-  return '/legacy/carriers/' + value;
 };
 export interface LegacyDescriptor {
   carrierId: string; keyVersion: number; sourceSnapshotId: string | null;
@@ -57,7 +53,7 @@ export class SyncV3Http {
     if (!/^https:\/\/[a-z0-9.-]+(?::[0-9]{1,5})?$/.test(origin)) throw Error('invalid_sync_origin');
     this.base = origin + '/functions/v1/sync/v3';
   }
-  private async send(method: string, path: string, body?: unknown, libraryId?: string, range?: Range) {
+  protected async send(method: string, path: string, body?: unknown, libraryId?: string, range?: Range) {
     const auth = await this.credentials();
     if (!auth.token || !auth.deviceId) throw Error('auth_required');
     const headers: Record<string, string> = {Authorization: 'Bearer ' + auth.token,
@@ -89,7 +85,7 @@ export class SyncV3Http {
     } else if (reply.status === 206) throw Error('invalid_range');
     return reply;
   }
-  private async json<T>(method: string, path: string, body?: unknown, libraryId?: string): Promise<T> {
+  protected async json<T>(method: string, path: string, body?: unknown, libraryId?: string): Promise<T> {
     return JSON.parse(text((await this.send(method, path, body, libraryId)).body)) as T;
   }
   async status() {
@@ -113,19 +109,11 @@ export class SyncV3Http {
     return this.json<{libraryId: string; headSeq: string; hasMore: boolean; nextAfter: string; ops: (Entity & {seq: string})[]}>(
       'GET', '/updates?limit=6&after=' + after, undefined, libraryId);
   }
-  private postOps(path: '/ops' | '/migration/import', ops: Op[], libraryId?: string) {
+  protected postOps(path: '/ops' | '/migration/import', ops: Op[], libraryId?: string) {
     if (splitOps(ops).length !== 1) throw Error('invalid_op_batch');
     return this.json<{headSeq: string; results: (Applied | Conflict)[]}>('POST', path, {ops}, libraryId);
   }
   ops(libraryId: string, ops: Op[]) { return this.postOps('/ops', ops, libraryId); }
-  publicRecent(sourceIds: string[]) {
-    if (sourceIds.length > 64) throw Error('invalid_request');
-    return this.json<unknown>('POST', '/public/recent', {sourceIds});
-  }
-  publicItems(sourceId: string, before?: string) {
-    return this.json<unknown>('GET', '/public/sources/' + encodeURIComponent(sourceId) + '/items?limit=20' +
-      (before ? '&before=' + encodeURIComponent(before) : ''));
-  }
   async blob(id: string, range?: Range, libraryId?: string) {
     return (await this.send('GET', '/blobs/' + pathCid(id), undefined, libraryId, range)).body;
   }
@@ -134,28 +122,5 @@ export class SyncV3Http {
   }
   putBlob(libraryId: string, id: string, wire: Uint8Array) {
     return this.send('PUT', '/blobs/' + pathCid(id), wire, libraryId);
-  }
-  legacyDescriptor(id: string, libraryId?: string) { return this.json<LegacyDescriptor>('GET', legacyPath(id), undefined, libraryId); }
-  async legacyObject(id: string, digest: string, range?: Range, libraryId?: string) {
-    return (await this.send('GET', legacyPath(id) + '/objects/' + pathCid(digest), undefined, libraryId, range)).body;
-  }
-  migrationHeartbeat(progress: Record<string, number>) {
-    return this.json<{status: string}>('POST', '/migration/heartbeat', {progress});
-  }
-  migrationFence() {
-    return this.json<{commitOid: string | null; serverRevision: string; importMode: 'head'; fenceDeadlineMs: number; libraryId: string}>(
-      'POST', '/migration/fence', {mode: 'head'});
-  }
-  migrationImport(ops: Op[]) {
-    return this.postOps('/migration/import', ops);
-  }
-  migrationActivate(expected: {entities: Partial<Record<Op['entityType'], number>>; refs: number; legacyRefs: number}) {
-    return this.json<{status: string; libraryId: string}>('POST', '/migration/activate', {expected});
-  }
-  migrationAbort(reason: string) {
-    return this.json<{status: string}>('POST', '/migration/abort', {reason});
-  }
-  migrationBegin() {
-    return this.json<{status: string; driverPlatform?: string; libraryId?: string}>('POST', '/migration/begin', {});
   }
 }

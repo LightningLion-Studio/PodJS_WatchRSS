@@ -16,14 +16,14 @@ import {ImportedTextWriter,javaUtf8Chunks} from '../reader/imported-text-writer'
 import {importedTextFileName} from '../reader/imported-text';
 import {encodeBodyJson,type SyncBodyCodec} from '../sync/article-body';
 import type {SyncTextPort} from '../sync/local-manifest';
-import {createCloudHostPorts,type CloudHostRequest} from './host-ports';
+import {createCloudHostPrimitives,type CloudHostRequest} from './host-primitives';
 import {utf8Decode} from './types';
 import type {CloudGuard} from './guard';
 export async function createBackgroundLibraryPorts(host:CloudHostRequest,readKv:(key:string)=>Promise<unknown>,guard:CloudGuard,deferInitialization=false){
  const metadata=restoreRequestMetadata('projection'),rawHost=host;host=<T>(method:string,args:Record<string,unknown>)=>rawHost<T>(method,typeof args.callsiteId==='number'?args:metadata.args(method,args));
  const publicationHost=(op:number):CloudHostRequest=><T>(method:string,args:Record<string,unknown>)=>rawHost<T>(method,metadata.args(method,args,['file.write','file.commit','file.compose','file.publishUtf8','file.syncDirectory'].includes(method)?op:undefined));
  const bookHost=publicationHost(13),articleHost=publicationHost(15);
- guard.require();const ports=createCloudHostPorts(host,guard);
+ guard.require();const ports=createCloudHostPrimitives(host,guard);
  const db:SqlDatabase={query:(sql,params=[])=>host('sql.query',{sql,params}),execute:async(sql,params=[])=>{await host('sql.execute',{sql,params});},transaction:async statements=>{await host('sql.transaction',{statements});},transactionChanges:statements=>host('sql.transaction',{statements,reportChanges:true})};
  let initialization:Promise<void>|undefined;
  const initialize=()=>initialization??=(async()=>{

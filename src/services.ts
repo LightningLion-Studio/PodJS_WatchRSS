@@ -1,3 +1,4 @@
+import {mergeBookShelf} from './sync-v3/book-shelf';
 import {openWatchV3Books} from "./sync-v3/book-reader.ts";
 import {bookIdPrefix,isSyncV3Book,syncV3BookSource} from "./sync-v3/book-id.ts";
 import {NoteAssetFileIndex} from './notes/asset-files';
@@ -290,7 +291,7 @@ export const services: AppServices = {
     LEFT JOIN sync_source_states s ON s.url=c.url AND s.deleted=0
     ORDER BY c.is_pinned DESC,logical_sort_order DESC,c.created_at DESC`,[],"home.channels")).map(r => ({ id:String(r.id),title:String(r.title),url:String(r.url),description:r.description == null ? null : String(r.description),imageUrl:r.image_url == null ? null : String(r.image_url),isPinned:Boolean(Number(r.is_pinned)),sortOrder:Number(r.logical_sort_order),createdAt:Number(r.created_at),useOriginalContent:Boolean(Number(r.use_original_content)),lastFetchedAt:r.last_fetched_at == null ? null : Number(r.last_fetched_at),unreadCount:Number(r.unread_count) }));
     const cloud=await openWatchV3Books().then(books=>books?.shelf()).catch(()=>undefined);
-    return cloud?[...local,...cloud]:local;
+    return cloud?mergeBookShelf(db,local,cloud):local;
   },
   async listNovelChapters(source:string,around?:string) {
     const book=syncV3BookSource(source);

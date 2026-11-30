@@ -119,17 +119,17 @@ export interface ChannelCursor {
   extraReadItemIds: string[];
   itemStamps: Record<string, {read: Stamp}>;
 }
-export function mergeChannelCursor(local: ChannelCursor, remote: ChannelCursor, times: Readonly<Record<string, number>>): ChannelCursor {
+export function mergeChannelCursor(local: ChannelCursor, remote: ChannelCursor, times: Readonly<Record<string, number>>, preserveDetached = false): ChannelCursor {
   const winner = lww(local, remote, local.readCursorHlc, remote.readCursorHlc);
   let readCursorTimeMs = winner.readCursorTimeMs;
   const current = (side: ChannelCursor, id: string, time: number): Stamp =>
     (Object.hasOwn(side.itemStamps, id) ? side.itemStamps[id].read : undefined) ??
     {hlc: side.readCursorHlc, v: time <= side.readCursorTimeMs ? 1 : 0};
-  for (const side of [local, remote]) {
-    if ([...side.extraReadItemIds, ...side.unreadExceptionItemIds, ...Object.keys(side.itemStamps)]
-      .some(id => !Object.hasOwn(times, id))) throw Error('client_cursor_item_time_unavailable');
-  }
-  const votes = Object.entries(times).map(([id, time]) => ({id, time, read: vote(current(local, id, time), current(remote, id, time))!}))
+  const detached = new Set([local,remote].flatMap(side => [
+    ...side.extraReadItemIds,...side.unreadExceptionItemIds,...Object.keys(side.itemStamps),
+  ]).filter(id => !Object.hasOwn(times,id) || times[id] === 0));
+  if (!preserveDetached && [...detached].some(id => !Object.hasOwn(times,id))) throw Error('client_cursor_item_time_unavailable');
+  const votes = Object.entries(times).filter(([id]) => !preserveDetached || !detached.has(id)).map(([id, time]) => ({id, time, read: vote(current(local, id, time), current(remote, id, time))!}))
     .sort((a, b) => a.time - b.time || order(a.id, b.id));
   const beyond = votes.filter(item => item.time > readCursorTimeMs && item.read.v === 1);
   if (beyond.length > 256) readCursorTimeMs = beyond[beyond.length - 257].time;
@@ -140,7 +140,15 @@ export function mergeChannelCursor(local: ChannelCursor, remote: ChannelCursor, 
     (time <= readCursorTimeMs ? unreadExceptionItemIds : extraReadItemIds).push(id);
     itemStamps[id] = {read};
   }
-  if (unreadExceptionItemIds.length > 256) throw Error('client_cursor_exception_limit');
+  if (preserveDetached) for (const id of detached) {
+    const read = vote(local.itemStamps[id]?.read, remote.itemStamps[id]?.read);
+    const set = read?.v === 1 ? extraReadItemIds : unreadExceptionItemIds;
+    if (read) {
+      set.push(id);
+      itemStamps[id] = {read};
+    }
+  }
+  if (unreadExceptionItemIds.length > 256 || extraReadItemIds.length > 256) throw Error('client_cursor_exception_limit');
   return {...winner, readCursorTimeMs, unreadExceptionItemIds: unreadExceptionItemIds.sort(),
     extraReadItemIds: extraReadItemIds.sort(), itemStamps};
 }

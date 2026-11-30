@@ -1,0 +1,226 @@
+import {hex} from '@podjs/framework/crypto';
+import type {Kind} from '../sync-v2/protocol';
+import {isImportedContentUrl} from '../core/imported-content';
+import {canonicalRssUrl} from '../cloud/rss-identity';
+import {cidPattern, idPattern, naturalId, type Context, type EntityType, utf8, uuidAccount} from './crypto';
+import type {Intent, Payload} from './engine';
+import {compressReadState, type BookProgress, type ChannelCursor} from './merge';
+
+export type V2MetadataRow = {kind: Kind; id: string; value: Payload; deleted: boolean;
+  legacy?: {carrierId: string; sourceHash: string; packageBytes: number}};
+type Reading = {chapterIndex: number; isRead: boolean; readingProgressMicros: number;
+  readingPositionBytes: number; readingPositionChangedAt: number; favoriteSaved?: boolean; favoriteChangedAt?: number};
+
+export function watchHlc(at: number, device: string) {
+  return String(Math.max(0, Math.min(9_999_999_999_999, Math.trunc(at)))).padStart(13, '0') + '-0000-' + device;
+}
+
+export function bookProgress(bookId: string, chapterCount: number, deletions: number[], deletedAt: number,
+  rows: Reading[], hlc: (at: number) => string): BookProgress {
+  const sparse = compressReadState(chapterCount, rows.filter(row => row.isRead).map(row => row.chapterIndex),
+    rows.filter(row => row.favoriteSaved).map(row => row.chapterIndex));
+  if (sparse.starredOrdinals.length > 2048 || deletions.length > 2048) throw Error('client_progress_exception_limit');
+  const byIndex = new Map(rows.map(row => [row.chapterIndex, row]));
+  const ordinalStamps: BookProgress['ordinalStamps'] = {};
+  const stamp = (id: number, field: 'read'|'starred'|'deleted', at: number, v: 0|1) =>
+    (ordinalStamps[id] ??= {})[field] = {hlc: hlc(at), v};
+  let cursor: Reading | undefined, floorTime = 0;
+  for (const row of byIndex.values()) {
+    if (row.readingPositionChangedAt > 0 && (!cursor || row.readingPositionChangedAt > cursor.readingPositionChangedAt ||
+        row.readingPositionChangedAt === cursor.readingPositionChangedAt && row.chapterIndex > cursor.chapterIndex)) cursor = row;
+    if (row.isRead && row.chapterIndex <= sparse.readMaxOrdinal) floorTime = Math.max(floorTime, row.readingPositionChangedAt);
+  }
+  for (const id of sparse.extraRead) stamp(id, 'read', byIndex.get(id)?.readingPositionChangedAt ?? 0, 1);
+  for (const id of sparse.unreadExceptions) stamp(id, 'read', byIndex.get(id)?.readingPositionChangedAt ?? 0, 0);
+  for (const row of byIndex.values()) if (!row.isRead && row.readingPositionChangedAt > 0)
+    stamp(row.chapterIndex,'read',row.readingPositionChangedAt,0);
+  for (const id of sparse.starredOrdinals) stamp(id, 'starred', byIndex.get(id)?.favoriteChangedAt ?? 0, 1);
+  for (const id of deletions) stamp(id, 'deleted', deletedAt, 1);
+  for (const row of rows.filter(row => row.favoriteSaved === false && row.favoriteChangedAt)
+    .sort((a,b) => b.favoriteChangedAt! - a.favoriteChangedAt! || b.chapterIndex - a.chapterIndex).slice(0, 256)) {
+    stamp(row.chapterIndex, 'starred', row.favoriteChangedAt!, 0);
+  }
+  return {bookId, ...sparse, cursorHlc: hlc(cursor?.readingPositionChangedAt ?? 0),
+    currentOrdinal: cursor?.chapterIndex ?? 0, currentOffsetBytes: cursor?.readingPositionBytes ?? 0,
+    currentProgressMicros: cursor?.readingProgressMicros ?? 0, readMaxHlc: hlc(floorTime),
+    deletedOrdinals: deletions, ordinalStamps};
+}
+
+export async function* businessIntents(ctx: Context, firstKeyVersion: number, device: string,
+  rows: AsyncIterable<V2MetadataRow>, migration: boolean): AsyncGenerator<Intent> {
+  const books = new Map<string, {count: number; deleted: number[]; deletionClock: number}>();
+  const sourceIds = new Map<string, string>();
+  const channels = new Map<string, Intent>();
+  const articles = new Map<string, V2MetadataRow>();
+  const rss: V2MetadataRow[] = [];
+  const reading = new Map<string, Reading[]>();
+  const hlc = (at: number) => watchHlc(at, device);
+  const hash = async (s: string) => hex(await ctx.crypto.sha256(utf8(s)));
+  const make = (entityType: EntityType, entityId: string, payload: Payload, at: number): Intent => {
+    if (!idPattern.test(entityId)) throw Error('client_migration_entity_id');
+    return {entityType, entityId, payload, expectedVersion: '0', hlc: hlc(at)};
+  };
+  for await (const row of rows) {
+    const {id, kind, value, deleted} = row;
+    const at = Math.max(...['updatedAt','deletedAt','deletionClock','readingPositionChangedAt','favoriteChangedAt','watchLaterChangedAt']
+      .map(clock => Number(value[clock]) || 0));
+    const metadata = {...value, deleted};
+    switch (kind) {
+      case 'book': {
+        const {deletedChapters, ...fields} = metadata as Payload;
+        if (deleted) {
+          yield make('book', id, {bookId:id, deleted:true}, at);
+          break;
+        }
+        const legacy = row.legacy;
+        if (migration && (!legacy || !cidPattern.test(legacy.sourceHash))) throw Error('client_migration_carrier_missing');
+        books.set(id, {count: Number(value.chapterCount), deleted: (deletedChapters ?? []) as number[],
+          deletionClock: Number(value.deletionClock) || 0});
+        const book = {...fields,bookId:id,author:'',sourceUrl:value.sourceUrl ?? 'watchrss://book/'+id,
+          addedAtMs:Number(value.createdAt ?? value.updatedAt) || 0,updatedAtMs:at,
+          catalogPageSize:100,coverCid:null,bodyFormat:'watchrss-book-jsonl.v1',deletedAtMs:0};
+        if (legacy) {
+          const {sourceHash, ...legacyBody} = legacy;
+          yield {...make('book', id, {...book, sourceHash, legacyBody, plainTotalBytes:legacy.packageBytes,
+            bodyManifestCid: null, catalogCid: null}, at), legacyCarrierIds: [legacy.carrierId]};
+        } else yield make('book', id, book, at);
+        break;
+      }
+      case 'book-reading': {
+        if (!deleted) {
+          const bookId = String(value.bookId), entries = reading.get(bookId) ?? [];
+          entries.push({...value, readingProgressMicros: value.readingProgressMicros ?? Math.round(Number(value.readingProgress || 0) * 1e6)} as unknown as Reading);
+          reading.set(bookId, entries);
+        }
+        break;
+      }
+      case 'source': {
+        let canonicalUrl: string;
+        try { canonicalUrl = canonicalRssUrl(String(value.url), false); } catch { break; }
+        if (isImportedContentUrl(canonicalUrl)) break;
+        const channelId = await naturalId(ctx, firstKeyVersion, 'channel', canonicalUrl);
+        sourceIds.set(await hash(canonicalUrl), String(value.url));
+        if (value.sourceId) sourceIds.set(String(value.sourceId), String(value.url));
+        const channel = make('channel', channelId, {...metadata, channelId, canonicalUrl,
+          publicSourceId: typeof value.sourceId === 'string' && uuidAccount.test(value.sourceId) ? value.sourceId : null,
+          kind: typeof value.sourceId === 'string' && uuidAccount.test(value.sourceId) ? 'public_rss' : 'encrypted_private',
+          pinned: !!value.isPinned, addedAtMs: Number(value.createdAt) || 0, updatedAtMs: at,
+          deletedAtMs: Number(value.deletedAt) || 0}, at);
+        const previous = channels.get(channelId);
+        if (!previous || previous.hlc < channel.hlc) channels.set(channelId,channel);
+        break;
+      }
+      case 'article':
+        if (value.bookIndexRetired !== true && value.rssIndexRetired !== true) {
+          articles.set(String(value.rssSourceUrl ?? '')+'\n'+id, row);
+        }
+        break;
+      case 'rss-state':
+        rss.push(row);
+        break;
+      case 'note':
+        yield make('note', id, {...metadata, noteId:id, contentSha256:await hash(String(value.markdown ?? ''))}, at);
+        break;
+      case 'folder':
+        yield make('folder', id, {...metadata, folderId:id}, at);
+        break;
+      case 'asset':
+        if (migration && !deleted) throw Error('client_migration_attachment_unsupported');
+        break;
+    }
+  }
+  yield* channels.values();
+  const aliases = new Map<string, string>();
+  const unique = new Map<string, string | null>();
+  for (const [key,item] of articles) {
+    for (const alias of [await hash(item.id),item.id]) {
+      aliases.set(String(item.value.rssSourceUrl ?? '')+'\n'+alias,key);
+      unique.set(alias,unique.has(alias) && unique.get(alias) !== key ? null : key);
+    }
+  }
+  for (const row of rss) {
+    const itemId = String(row.value.articleIdHash);
+    const sourceUrl = sourceIds.get(String(row.value.sourceId));
+    const key = (sourceUrl && aliases.get(sourceUrl+'\n'+itemId)) || unique.get(itemId);
+    const article = key ? articles.get(key) : undefined;
+    const url = sourceUrl ?? article?.value.rssSourceUrl;
+    if (typeof url !== 'string') continue;
+    const value: Payload = {...article?.value, rssSourceUrl: url};
+    for (const [clock, fields] of [
+      ['readingPositionChangedAt', ['isRead', 'readingPositionChangedAt']],
+      ['favoriteChangedAt', ['favoriteSaved', 'favoriteChangedAt']],
+      ['watchLaterChangedAt', ['watchLaterSaved', 'watchLaterChangedAt']],
+    ] as const) {
+      if ((Number(row.value[clock]) || 0) >= (Number(value[clock]) || 0))
+        for (const field of fields) if (Object.hasOwn(row.value, field)) value[field] = row.value[field];
+    }
+    const id = article?.id ?? itemId;
+    const merged = {kind: 'article' as const, id, deleted: article?.deleted ?? false, value};
+    if (!row.deleted) articles.set(url+'\n'+id, merged);
+  }
+  const cursors = new Map<string, {cursor: ChannelCursor; times: Record<string, number>; at: number}>();
+  for (const {id, value, deleted} of articles.values()) {
+    let channelId = '';
+    if (typeof value.rssSourceUrl === 'string' && value.rssSourceUrl && !isImportedContentUrl(value.rssSourceUrl)) {
+      try { channelId = await naturalId(ctx, firstKeyVersion, 'channel', canonicalRssUrl(value.rssSourceUrl, false)); }
+      catch { /* Private standalone item has no channel. */ }
+    }
+    const itemId = String(value.v3ItemId ?? value.articleId ?? id);
+    const publishedAtMs = Number(value.importedAt || value.updatedAt) || 0;
+    const readAt = Number(value.readingPositionChangedAt) || (value.isRead ? publishedAtMs : 0);
+    if (channelId && channels.get(channelId)?.payload.deleted !== true && !deleted && (value.isRead || readAt)) {
+      const row = cursors.get(channelId) ?? {cursor: {channelId, readCursorHlc: hlc(0), readCursorTimeMs: 0,
+        unreadExceptionItemIds: [], extraReadItemIds: [], itemStamps: Object.create(null)}, times: Object.create(null), at: 0};
+      row.cursor.itemStamps[itemId] = {read: {hlc: hlc(readAt), v: value.isRead ? 1 : 0}};
+      row.times[itemId] = publishedAtMs;
+      row.at = Math.max(row.at, readAt);
+      cursors.set(channelId, row);
+    }
+    const saved = !!(value.favoriteSaved || value.watchLaterSaved || value.independentSaved);
+    if (!saved && (migration || !(value.favoriteChangedAt || value.watchLaterChangedAt || value.independentChangedAt))) continue;
+    const bookmarkId = await naturalId(ctx, firstKeyVersion, 'bookmark', channelId + '\n' + itemId);
+    const at = Math.max(Number(value.favoriteChangedAt) || 0, Number(value.watchLaterChangedAt) || 0,
+      Number(value.independentChangedAt) || 0, Number(value.deletedAt) || 0);
+    yield make('bookmark', bookmarkId, {bookmarkId, channelId: channelId || null, itemId, articleId: id,
+      url: value.url ?? '', title: value.title ?? '', publishedAtMs, savedAtMs: at, updatedHlc: hlc(at),
+      starred: !!value.favoriteSaved, readLater: !!value.watchLaterSaved, independent: !!value.independentSaved, read: !!value.isRead,
+      deleted: !saved || deleted, deletedAtMs: !saved || deleted ? at : 0, bodyManifestCid: null, highlights: [], deletedHighlightIds: []}, at);
+  }
+  for (const [channelId, {cursor, times, at}] of cursors) {
+    const read = Object.keys(cursor.itemStamps).filter(id => cursor.itemStamps[id].read.v === 1);
+    const known = read.filter(id => times[id] > 0).sort((a,b) => times[a] - times[b]);
+    if (read.length > 256 && known.length >= read.length - 256) {
+      cursor.readCursorTimeMs = times[known[read.length - 257]];
+      cursor.readCursorHlc = hlc(at);
+    }
+    for (const [id, {read}] of Object.entries(cursor.itemStamps)) {
+      if (read.v && (times[id] === 0 || times[id] > cursor.readCursorTimeMs)) cursor.extraReadItemIds.push(id);
+      if (!read.v && times[id] > 0 && times[id] <= cursor.readCursorTimeMs) cursor.unreadExceptionItemIds.push(id);
+      if (migration && !cursor.extraReadItemIds.includes(id) && !cursor.unreadExceptionItemIds.includes(id)) delete cursor.itemStamps[id];
+    }
+    if (cursor.extraReadItemIds.length > 256 || cursor.unreadExceptionItemIds.length > 256) throw Error('client_cursor_exception_limit');
+    cursor.extraReadItemIds.sort();
+    cursor.unreadExceptionItemIds.sort();
+    yield make('channel_cursor', channelId, {...cursor, privateHistoryHeadCid:null}, at);
+  }
+  for (const [id, book] of books) {
+    const rows = reading.get(id) ?? [];
+    const progress = bookProgress(id, book.count, book.deleted, book.deletionClock, rows, hlc);
+    const at = rows.reduce((clock, row) => Math.max(clock, row.readingPositionChangedAt, row.favoriteChangedAt ?? 0), book.deletionClock);
+    yield make('book_progress', id, {...progress}, at);
+  }
+}
+
+// Tombstones have a smaller wire limit and carry only stable routing fields.
+export function compactTombstone(intent: Intent): Intent {
+  if (!intent.payload.deleted) return intent;
+  const keep: Partial<Record<EntityType,string[]>> = {
+    note:['noteId','folderId'],folder:['folderId'],channel:['channelId'],book:['bookId'],
+    bookmark:['bookmarkId','channelId','itemId','articleId','updatedHlc'],
+  };
+  const payload: Payload = {deleted:true,deletedAtMs:Number(intent.hlc.slice(0,13))};
+  for (const key of keep[intent.entityType] ?? []) if (Object.hasOwn(intent.payload,key)) payload[key] = intent.payload[key];
+  // Existing bookmark merge reads these registers even for a tombstone.
+  if (intent.entityType === 'bookmark') Object.assign(payload,{highlights:[],deletedHighlightIds:[]});
+  return {...intent,payload};
+}

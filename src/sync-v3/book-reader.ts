@@ -14,7 +14,8 @@ import {DemandReader, type BookLocation} from './demand';
 import {SyncV3Error} from './http';
 import {restoreLegacy} from './legacy';
 import type {BookProgress} from './merge';
-import {watchHlc} from './v2-migration-source';
+import {watchHlc} from './business-model';
+import type {SyncV3ReaderHttp} from './reader-http';
 import type {WatchV3Runtime} from './watch-runtime';
 
 import {bookIdPrefix as idPrefix, bookUrlPrefix as urlPrefix, syncV3ChapterId as chapterId} from './book-id';
@@ -33,7 +34,7 @@ export class WatchV3Books {
   private edits: Promise<unknown> = Promise.resolve();
   private loaded?: {id:string;bytes:number};
 
-  constructor(private readonly runtime: Pick<WatchV3Runtime,'api'|'context'|'store'>, private readonly host: CloudHostRequest,
+  constructor(private readonly runtime: Pick<WatchV3Runtime,'context'|'store'> & {api:SyncV3ReaderHttp}, private readonly host: CloudHostRequest,
     cache:BlockCache, private readonly codec:WatchCloudCodec, private readonly deviceId: string, private readonly check: () => Promise<unknown>, private readonly changed: () => void) {
     this.demand = new DemandReader(runtime.context, {
       blob: (id,range) => this.read(() => runtime.api.blob(id,range,this.library)),

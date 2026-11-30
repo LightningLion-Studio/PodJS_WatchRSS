@@ -1,9 +1,10 @@
+import type {SyncV3MigrationHttp} from './migration-http';
 import {canonical, openOp, randomOp, sealOp, type Context, type EntityType} from './crypto';
 import {type Intent} from './engine';
-import {splitOps, type Entity, type Op, type Status, type SyncV3Http} from './http';
+import {splitOps, type Entity, type Op, type Status} from './http';
 import {cid, maxRecordSize, readHeader} from './wrc3';
 
-type Api = Pick<SyncV3Http, 'migrationBegin' | 'migrationAbort' | 'migrationHeartbeat' | 'migrationFence' |
+type Api = Pick<SyncV3MigrationHttp, 'migrationBegin' | 'migrationAbort' | 'migrationHeartbeat' | 'migrationFence' |
   'migrationImport' | 'migrationActivate' | 'checkBlobs' | 'putBlob' | 'bootstrap'>;
 type Fence = Awaited<ReturnType<Api['migrationFence']>>;
 export interface WatchMigrationSource {
