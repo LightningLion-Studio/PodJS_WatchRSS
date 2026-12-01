@@ -587,6 +587,76 @@ test('read-only account without a library makes no provisioning or v2 requests',
   } finally { sql.close(); }
 });
 
+test('writable account without a library never provisions when sync3_v1 is disabled', async () => {
+  const f = await cloudFixture(), sql = new Database();
+  try {
+    const boot = f.client.bootstrap.bind(f.client);
+    const store = new WatchSyncV3Store(database(sql), 'flag-off-no-library', cipher, async () => { throw Error('unexpected body'); });
+    let percent = 0, provisioned = 0, v2 = 0;
+    const origin = 'https://sync.example';
+    f.client.bootstrap = async () => {
+      const base = await boot();
+      return {
+        ...base,
+        member: {...base.member, active: true, readable: true, writable: true},
+        syncV2: {algorithm: 'ES256', receiptKeyId: 'a'.repeat(32), receiptSigningPublicKey: 'fixture'},
+      };
+    };
+    const configTransport = {
+      request: async ({url}: {url: string}) => {
+        expect(url).toContain('/client-config?platform=watch');
+        return {
+          status: 200, headers: {},
+          body: utf8(canonical({ttlSeconds: 60, features: {
+            sync3_v1: {percent, salt: 'test', minAppVersionCode: 0, maxAppVersionCode: null, forced: null},
+          }})),
+        };
+      },
+    };
+    const api = new SyncV3Http({request: async req => {
+      const path = req.url.split('/v3')[1];
+      if (path === '/status') {
+        const active = provisioned > 0;
+        return {status: 200, headers: {}, body: utf8(canonical({
+          ...status, migrationState: active ? 'v3_ready' : 'no_library',
+          libraryId: active ? id : null, writable: active,
+        }))};
+      }
+      if (path === '/provision') {
+        if (percent === 0) throw Error('unexpected provisioning when sync3_v1 is disabled');
+        provisioned++;
+        return {status: 200, headers: {}, body: utf8(canonical({status: 'active', libraryId: id}))};
+      }
+      const page = path.startsWith('/bootstrap') ? {libraryId: id, snapshotSeq: '0', hasMore: false, entities: []} :
+        {libraryId: id, nextAfter: '0', hasMore: false, ops: []};
+      return {status: 200, headers: {}, body: utf8(canonical(page))};
+    }}, origin, async () => ({token: 'test', deviceId: 'watch'}));
+    const service = new WatchCloudSyncService({
+      primaryV2: true,
+      open: async () => ({...f.session, syncV3: {
+        sync3Enabled: async () => (await requestWatchFeature(configTransport, origin, 3, 'watch', 'sync3_v1'))?.enabled === true,
+        route: (allowProvision, accountWritable) => routeWatchSync(ctx, api, store, false, allowProvision, accountWritable),
+        store,
+        sync: async meta => { await new SyncV3Pull(ctx, api, store).pull(meta); },
+      }}),
+      syncV2: async () => { v2++; return {completionError: null}; },
+      exclusive: work => work(), network: async () => f.network, hash: snapshotCrypto.sha256, uuid: async () => id,
+    }, enabled);
+
+    // sync3_v1 = false (0%): must not call /provision; falls back cleanly to v2.
+    expect(await service.syncNow()).toBe(true);
+    expect(provisioned).toBe(0);
+    expect(v2).toBe(1);
+    expect(service.status.syncProtocol).toBe(2);
+
+    // sync3_v1 = true (100%): writable account provisions and switches to v3.
+    percent = 100;
+    expect(await service.syncNow()).toBe(true);
+    expect(provisioned).toBe(1);
+    expect(service.status.syncProtocol).toBe(3);
+  } finally { sql.close(); }
+});
+
 test('migration uses a sparse channel cursor and the B18 bookmark natural key', async () => {
   const url = 'https://feed.example/rss';
   const channelId = await naturalId(ctx,1,'channel',url);

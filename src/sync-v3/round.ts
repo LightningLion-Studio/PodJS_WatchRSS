@@ -1,10 +1,11 @@
-import {flushOps, selectTrack, SyncV3Pull, type ConflictOptions, type Outbox, type SyncStore} from './engine';
+import {flushOps, selectTrack, SyncV3Pull, type AllowProvision, type ConflictOptions, type Outbox, type SyncStore} from './engine';
 import type {Context} from './crypto';
 import {SyncV3Error, type Status, type SyncV3Http} from './http';
 
 export type RoundResult<T> = {track: 'v2'; result: T} | {track: 'v3' | 'read_only'} | {track: 'fenced'; retryAfterMillis: number};
 export async function routeWatchSync(ctx: Context, api: Pick<SyncV3Http, 'status' | 'provision'>,
-  store: Pick<SyncStore, 'cursor'> & {adopted?(): Promise<boolean>}, seenV3 = false, allowProvision = true) {
+  store: Pick<SyncStore, 'cursor'> & {adopted?(): Promise<boolean>}, seenV3 = false,
+  allowProvision: AllowProvision = true, accountWritable?: boolean) {
   const adopted = async () => seenV3 || !!await store.cursor() || !!await store.adopted?.();
   let unsupported = false;
   const result = await selectTrack({
@@ -23,7 +24,7 @@ export async function routeWatchSync(ctx: Context, api: Pick<SyncV3Http, 'status
         throw error;
       }
     },
-  }, ctx.accountId, allowProvision).catch(async error => {
+  }, ctx.accountId, allowProvision, accountWritable).catch(async error => {
     if (!unsupported || await adopted()) throw error;
     return null;
   });
@@ -40,7 +41,8 @@ export class WatchSyncRound<T> {
     private readonly store: SyncStore & Outbox, private readonly conflicts: ConflictOptions,
     private readonly v2: () => Promise<T>, private readonly now = Date.now,
     private readonly tryMetadataMigration?: (status: Status) => Promise<unknown>,
-    private readonly allowProvision = true) {}
+    private readonly allowProvision: AllowProvision = true,
+    private readonly accountWritable?: boolean) {}
 
   sync(): Promise<RoundResult<T>> {
     return this.round ??= this.run().finally(() => { this.round = undefined; });
@@ -54,7 +56,8 @@ export class WatchSyncRound<T> {
   private async run(): Promise<RoundResult<T>> {
     if (this.next > this.now()) return {track: 'fenced', retryAfterMillis: this.next - this.now()};
     try {
-      const routing = await routeWatchSync(this.context, this.api, this.store, this.seenV3, this.allowProvision);
+      const routing = await routeWatchSync(this.context, this.api, this.store, this.seenV3,
+        this.allowProvision, this.accountWritable);
       if (!routing) return {track: 'v2', result: await this.v2()};
       const {track, status} = routing;
       if (track === 'fenced') return this.backoff(status.migration?.retryAfterMillis ?? 0);

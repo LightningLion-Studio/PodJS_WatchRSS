@@ -9,17 +9,18 @@ import config from '../../pod.config.json';
 import {pendingV2Rows} from './v2-pending';
 import {WatchV3Business} from './business-sync';
 import {context, watchCrypto, type Context} from './crypto';
-import {flushOps, SyncV3Pull} from './engine';
+import {flushOps, SyncV3Pull, type AllowProvision} from './engine';
 import {SyncV3Error, SyncV3Http, type Status} from './http';
 import {routeWatchSync} from './round';
 import {WatchSyncV3Store} from './store';
 
-type Account = {userId: string; backendBaseUrl: string; watchDeviceToken: string};
+type Account = {userId: string; backendBaseUrl: string; watchDeviceToken: string; installId?: string};
 
 export function createWatchSyncV3<Api extends SyncV3Http = SyncV3Http>(options: {
   host: CloudHostRequest; guard: CloudGuard; transport: HttpTransport; account: Account;
   business?: {metadata: ConstructorParameters<typeof WatchV3Business>[4]; initialize: () => Promise<unknown>};
   deviceId: string; session: () => Promise<Account>; key: (version: number) => Promise<Uint8Array | undefined>;
+  sync3Enabled?: () => Promise<boolean>;
 }, client?: new (...args: ConstructorParameters<typeof SyncV3Http>)=>Api) {
   const {host, guard, account, deviceId, session, transport} = options;
   const scope = cloudAccountIdentity(account);
@@ -48,9 +49,12 @@ export function createWatchSyncV3<Api extends SyncV3Http = SyncV3Http>(options: 
     if (error instanceof SyncV3Error && error.code === 'library_changed') await store.invalidateLegacy();
     throw error;
   };
+  const sync3Enabled = () => (options.sync3Enabled ? options.sync3Enabled().catch(() => false) : Promise.resolve(false));
   return {
     context: ctx, api:api as Api, store,
-    route: (allowProvision = true) => routeWatchSync(ctx, api, store, false, allowProvision).catch(invalidate),
+    sync3Enabled,
+    route: (allowProvision: AllowProvision = true, accountWritable?: boolean) =>
+      routeWatchSync(ctx, api, store, false, allowProvision, accountWritable).catch(invalidate),
     async sync(status: Status) {
       if (!await ctx.readKey(status.activeKeyVersion)) throw Error('key_unavailable');
       await syncWatchV3Business(ctx,api,store,status,async()=>{

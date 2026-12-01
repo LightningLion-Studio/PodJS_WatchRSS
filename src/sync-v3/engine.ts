@@ -227,11 +227,15 @@ export async function flushOps(ctx: Context, http: WriteApi, outbox: Outbox, sta
 }
 
 export type Track = 'v2' | 'v3' | 'fenced';
-export async function selectTrack(api: Pick<SyncV3Http, 'status' | 'provision'>, expectedAccount: string, allowProvision = true) {
+export type AllowProvision = boolean | (() => Promise<boolean> | boolean);
+export async function selectTrack(api: Pick<SyncV3Http, 'status' | 'provision'>, expectedAccount: string,
+  allowProvision: AllowProvision = true, accountWritable?: boolean) {
   let status = await api.status();
   if (status.accountId !== expectedAccount) throw Error('cloud_account_busy');
   if (status.migrationState === 'no_library') {
-    if (!allowProvision) return {track: 'read_only', status} as const;
+    if (accountWritable === false) return {track: 'read_only', status} as const;
+    const allowed = typeof allowProvision === 'function' ? await allowProvision() : allowProvision;
+    if (!allowed) return {track: accountWritable ? 'v2' : 'read_only', status} as const;
     const provision = await api.provision();
     if (provision.status === 'has_v1' || provision.status === 'has_v2') return {track: 'v2', status} as const;
     if (provision.status !== 'active') throw Error('invalid_sync_provision');

@@ -104,7 +104,8 @@ export async function runSyncV2Background(context:BackgroundContext):Promise<Bac
    const v3=bootstrap.member.readable?createWatchSyncV3({host,guard,transport,account,deviceId,session,
     key:version=>keys.accountKey(account.userId,version),
     business:{metadata:library,initialize:async()=>{await initialize();await initializeMemoSchema(db);}}}):undefined;
-   const route=await v3?.route(bootstrap.member.writable);
+   // Background sync never provisions a new v3 library without the foreground sync3_v1 gate.
+   const route=await v3?.route(false);
    if(route?.track==='fenced')return 'retry';
    if(route?.track==='read_only'){await complete();return 'success';}
    if(route?.track==='v3'){
