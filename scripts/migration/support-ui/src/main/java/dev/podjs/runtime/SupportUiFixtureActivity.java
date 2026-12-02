@@ -21,7 +21,7 @@ public final class SupportUiFixtureActivity extends Activity {
             String generation="g-00000000-0000-0000-0000-000000000000";
             Properties journal=new Properties();journal.setProperty("generation",generation);journal.setProperty("phase","BLOCKED");journal.setProperty("reason","store_unsupported_or_failed");
             PodTakeoverCoordinator.atomic(new File(control,"journal"),journal);
-            PodStoreConverter.json(new File(control,"generations/"+generation+"/files-report.json"),new JSONObject().put("version","watchrss-files-7").put("unknownFiles",24)
+            PodStoreConverter.json(new File(control,"generations/"+generation+"/files-report.json"),new JSONObject().put("version","watchrss-files-8").put("unknownFiles",24)
                 .put("unknownPaths",new JSONArray().put("files/imports/123456789/book-title.txt").put("files/Firebase/deadbeef/session"))
                 .put("classes",new JSONObject().put("unknown-user-content",24).put("asset",3)));
             recovery=new PodTakeover.RecoveryView(this);

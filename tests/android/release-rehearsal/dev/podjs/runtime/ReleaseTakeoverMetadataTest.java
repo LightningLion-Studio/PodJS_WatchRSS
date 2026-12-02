@@ -117,7 +117,7 @@ public final class ReleaseTakeoverMetadataTest {
             assertArrayEquals(body,Files.readAllBytes(new File(PodTakeover.filesRoot(context),"article_content/fixture.txt").toPath()));
             JSONObject files=PodStoreConverter.json(new File(control,"generations/"+generation+"/files-snapshot.json")).getJSONObject("entries");
             JSONObject report=PodStoreConverter.json(new File(control,"generations/"+generation+"/files-report.json"));
-            assertEquals("watchrss-files-7",report.getString("version"));
+            assertEquals("watchrss-files-8",report.getString("version"));
             for(String path:knownNew)assertFalse(new File(PodTakeover.filesRoot(context),path.substring(6)).exists());
             assertEquals(1,report.getJSONObject("classes").getInt("native-transfer-checkpoint"));
             assertEquals(2,report.getJSONObject("classes").getInt("private-transfer-state"));
