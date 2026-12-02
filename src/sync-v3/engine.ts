@@ -149,7 +149,7 @@ export async function resolveConflict(ctx: Context, local: Intent, remote: Confl
   return {...withoutOldReferences, ...await options.references(merged)};
 }
 
-type WriteApi = Pick<SyncV3Http, 'ops' | 'checkBlobs' | 'putBlob'>;
+type WriteApi = Pick<SyncV3Http, 'ops' | 'checkBlobs' | 'putBlob'> & Partial<Pick<SyncV3Http, 'uploadBlobs' | 'setBlobTransport'>>;
 export interface Outbox {
   pending(): Promise<Intent[]>;
   /** Build and atomically persist an immutable Op for the intent, for idempotent network retries. */
@@ -164,6 +164,7 @@ export async function flushOps(ctx: Context, http: WriteApi, outbox: Outbox, sta
   const libraryId = status.libraryId;
   if (!libraryId || status.accountId !== ctx.accountId) throw Error('invalid_sync_status');
   if (!status.writable) return false;
+  if (status.blobTransport) http.setBlobTransport?.(status.blobTransport);
   let wrote = false;
   let pending = (await outbox.pending()).sort((a, b) => Number(owners.has(b.entityType)) - Number(owners.has(a.entityType))).slice(0, 8);
   try {
@@ -181,22 +182,29 @@ export async function flushOps(ctx: Context, http: WriteApi, outbox: Outbox, sta
       const results: (Applied | Conflict)[] = [];
       for (const batch of splitOps(ops)) {
         const refs = [...new Set(batch.flatMap(op => op.referencedCids ?? []))].sort();
-        const upload = async (missing: string) => {
-          if (!refs.includes(missing)) throw Error('invalid_blob_reference');
-          const wire = await outbox.localBlob(missing);
-          if (await cid(ctx, wire) !== missing) throw Error('client_chunk_corrupt');
-          await http.putBlob(libraryId, missing, wire);
+        const uploadAll = async (missing: Iterable<string>) => {
+          const blobs = new Map<string, Uint8Array>();
+          for (const id of missing) {
+            if (!refs.includes(id)) throw Error('invalid_blob_reference');
+            if (blobs.has(id)) continue;
+            const wire = await outbox.localBlob(id);
+            if (await cid(ctx, wire) !== id) throw Error('client_chunk_corrupt');
+            blobs.set(id, wire);
+          }
+          if (!blobs.size) return;
+          if (http.uploadBlobs) await http.uploadBlobs(libraryId, blobs, true);
+          else for (const [id, wire] of blobs) await http.putBlob(libraryId, id, wire);
         };
         for (let i = 0; i < refs.length; i += 64) {
           const slice = refs.slice(i, i + 64);
           const checked = await http.checkBlobs(libraryId, slice);
           if (!Array.isArray(checked.missing) || checked.missing.some(id => !slice.includes(id))) throw Error('invalid_blob_reference');
-          for (const missing of checked.missing) await upload(missing);
+          await uploadAll(checked.missing);
         }
         const reply = await http.ops(libraryId, batch).catch(async error => {
           if (!(error instanceof SyncV3Error) || error.code !== 'blob_missing' || !Array.isArray(error.details.missingCids) ||
               !error.details.missingCids.length) throw error;
-          for (const missing of new Set<string>(error.details.missingCids)) await upload(missing);
+          await uploadAll(error.details.missingCids as string[]);
           return http.ops(libraryId, batch);
         });
         if (!Array.isArray(reply.results) || reply.results.length !== batch.length ||

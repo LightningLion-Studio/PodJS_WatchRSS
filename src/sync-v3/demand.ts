@@ -10,13 +10,15 @@ export type BookLocation = {bodyManifestCid: string; catalogCid: string; chapter
 type Job = {priority: number; run(): Promise<void>; cancel(): void};
 const preempted = 'client_preload_cancelled';
 
+type DemandHttp = Pick<SyncV3Http, 'blob'> & Partial<Pick<SyncV3Http, 'prefetchDownloadUrls'>>;
+
 export class DemandReader {
   private readonly manifests = new Map<string, Promise<OpenManifest>>();
   private readonly jobs: Job[] = [];
   private active = 0;
   private activePrefetch = 0;
   private generation = 0;
-  constructor(private readonly ctx: Context, private readonly http: Pick<SyncV3Http, 'blob'>, private readonly cache: BlockCache) {}
+  constructor(private readonly ctx: Context, private readonly http: DemandHttp, private readonly cache: BlockCache) {}
 
   closeWindow() {
     this.generation++;
@@ -87,30 +89,51 @@ export class DemandReader {
     await this.cache.put(manifest.blobId, index, wire).catch(() => {});
     return plain;
   }
-  private async page(book: BookLocation, page: number) {
+  private async prefetchUrls(cids: Iterable<string>) {
+    if (!this.http.prefetchDownloadUrls) return;
+    const list = [...new Set(cids)];
+    if (list.length) await this.http.prefetchDownloadUrls(list);
+  }
+  private async uncachedSegments(source: OpenManifest, indices: Iterable<number>) {
+    const cids = new Set<string>();
+    for (const index of indices) {
+      if (index < 0 || index >= source.manifest.chunkCount) continue;
+      if (!(await this.cache.has(source.manifest.blobId, index))) cids.add(chunkRange(source.manifest, index).segment.cid);
+    }
+    return cids;
+  }
+  private async page(book: BookLocation, page: number, extraPages: number[] = []) {
     const catalog = await this.manifest(book.catalogCid, 'catalog');
+    if (this.http.prefetchDownloadUrls) {
+      await this.prefetchUrls(await this.uncachedSegments(catalog, [page, ...extraPages]));
+    }
     const last = page === catalog.manifest.chunkCount - 1;
     const entries = decodeCatalogPage(await this.block(catalog, page), page, last);
     if (last && page * entriesPerPage + entries.length !== book.chapterCount) throw Error('invalid_catalog');
     return entries;
   }
   directory(book: BookLocation, page: number) {
-    const visible = this.schedule(0, () => this.page(book, page));
+    const neighbors = [page - 1, page + 1].filter(i => i >= 0 && i * entriesPerPage < book.chapterCount);
+    const visible = this.schedule(0, () => this.page(book, page, neighbors));
     const generation = this.generation;
     void visible.then(() => {
       if (generation !== this.generation) return;
-      for (const i of [page - 1, page + 1]) {
-        if (i >= 0 && i * entriesPerPage < book.chapterCount)
-          void this.schedule(1, () => this.page(book, i)).catch(() => {});
-      }
+      for (const i of neighbors) void this.schedule(1, () => this.page(book, i)).catch(() => {});
     }, () => {});
     return visible;
   }
-  private async chapterBlocks(source: OpenManifest, entry: CatalogEntry, onBlock: (bytes: Uint8Array) => void | Promise<void>) {
+  private entryRange(source: OpenManifest, entry: CatalogEntry) {
     const end = entry.byteOffset + entry.byteLength;
     if (!Number.isSafeInteger(end) || end > source.manifest.plainTotalBytes) throw Error('invalid_catalog');
-    const first = Math.floor(entry.byteOffset / chunkSize);
-    const last = Math.floor((end - 1) / chunkSize);
+    return {end, first: Math.floor(entry.byteOffset / chunkSize), last: Math.floor((end - 1) / chunkSize)};
+  }
+  private async chapterBlocks(source: OpenManifest, entry: CatalogEntry, onBlock: (bytes: Uint8Array) => void | Promise<void>) {
+    const {end, first, last} = this.entryRange(source, entry);
+    if (this.http.prefetchDownloadUrls) {
+      const indices: number[] = [];
+      for (let i = first; i <= last; i++) indices.push(i);
+      await this.prefetchUrls(await this.uncachedSegments(source, indices));
+    }
     for (let index = first; index <= last; index++) {
       const bytes = await this.block(source, index);
       await onBlock(bytes.subarray(Math.max(0, entry.byteOffset - index * chunkSize), Math.min(bytes.length, end - index * chunkSize)));
@@ -121,8 +144,20 @@ export class DemandReader {
     const page = Math.floor((ordinal - 1) / entriesPerPage);
     const generation = ++this.generation;
     const reading = this.schedule(0, async () => {
-      const directory = await this.page(book, page);
+      const needManifests: string[] = [];
+      if (!this.manifests.has('catalog:' + book.catalogCid)) needManifests.push(book.catalogCid);
+      if (!this.manifests.has('book_body:' + book.bodyManifestCid)) needManifests.push(book.bodyManifestCid);
+      if (needManifests.length) await this.prefetchUrls(needManifests);
+      const catalog = await this.manifest(book.catalogCid, 'catalog');
       const body = await this.manifest(book.bodyManifestCid, 'book_body');
+      if (this.http.prefetchDownloadUrls) {
+        const segs = await this.uncachedSegments(catalog, [page]);
+        if (body.manifest.segments.length === 1) {
+          for (const cid of await this.uncachedSegments(body, [0])) segs.add(cid);
+        }
+        await this.prefetchUrls(segs);
+      }
+      const directory = await this.page(book, page);
       const entry = directory[(ordinal - 1) % entriesPerPage];
       if (!entry) throw Error('invalid_catalog');
       await this.chapterBlocks(body, entry, onBlock);
@@ -135,7 +170,16 @@ export class DemandReader {
       for (let i = minPage; i <= maxPage; i++) {
         void this.schedule(1, async () => {
           const entries = i === page ? directory : await this.page(book, i);
-          for (const entry of entries) if (generation === this.generation && entry.ordinal > ordinal && entry.ordinal <= ordinal + 2)
+          const next = entries.filter(entry => entry.ordinal > ordinal && entry.ordinal <= ordinal + 2);
+          if (next.length && this.http.prefetchDownloadUrls) {
+            const indices: number[] = [];
+            for (const entry of next) {
+              const {first, last} = this.entryRange(body, entry);
+              for (let k = first; k <= last; k++) indices.push(k);
+            }
+            await this.prefetchUrls(await this.uncachedSegments(body, indices));
+          }
+          for (const entry of next) if (generation === this.generation)
             await this.chapterBlocks(body, entry, () => {});
         }).catch(() => {});
       }

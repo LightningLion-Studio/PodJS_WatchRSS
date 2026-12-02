@@ -4,7 +4,10 @@ import type {Intent} from './engine';
 import type {SyncV3Http} from './http';
 import {blobIdentity, chunkRange, chunkSize, cid, openManifest, openRecord, sealManifest, sealRecord, type Segment} from './wrc3';
 
-export async function stageNoteBlob(ctx: Context, api: Pick<SyncV3Http,'checkBlobs'|'putBlob'>,
+type StageApi = Pick<SyncV3Http,'checkBlobs'|'putBlob'> & Partial<Pick<SyncV3Http,'uploadBlobs'>>;
+type ReadApi = Pick<SyncV3Http,'blob'> & Partial<Pick<SyncV3Http,'prefetchDownloadUrls'>>;
+
+export async function stageNoteBlob(ctx: Context, api: StageApi,
   libraryId: string, version: number, kind: 'note_body'|'attachment', bytes: Uint8Array) {
   if (bytes.length > 5*1024*1024) throw Error('client_note_body_too_large');
   const contentHashBytes = await ctx.crypto.sha256(bytes);
@@ -31,18 +34,22 @@ export async function stageNoteBlob(ctx: Context, api: Pick<SyncV3Http,'checkBlo
     records.set(manifestCid, manifest);
   }
   const cids = [...records.keys()];
-  for (let i = 0; i < cids.length; i += 64) {
-    const batch = cids.slice(i, i+64);
-    const {missing} = await api.checkBlobs(libraryId, batch);
-    for (const id of missing) {
-      if (!batch.includes(id)) throw Error('invalid_blob_reference');
-      await api.putBlob(libraryId, id, records.get(id)!);
+  if (api.uploadBlobs) {
+    await api.uploadBlobs(libraryId, records);
+  } else {
+    for (let i = 0; i < cids.length; i += 64) {
+      const batch = cids.slice(i, i+64);
+      const {missing} = await api.checkBlobs(libraryId, batch);
+      for (const id of missing) {
+        if (!batch.includes(id)) throw Error('invalid_blob_reference');
+        await api.putBlob(libraryId, id, records.get(id)!);
+      }
     }
   }
   return {manifestCid,cids,sha256};
 }
 
-export async function stageNoteBody(ctx: Context, api: Pick<SyncV3Http,'checkBlobs'|'putBlob'>,
+export async function stageNoteBody(ctx: Context, api: StageApi,
   libraryId: string, version: number, intent: Intent) {
   const {markdown, plainText, baseMarkdown, baseContentHash, contentHash, ...payload} = intent.payload;
   const bytes = utf8(String(markdown ?? ''));
@@ -51,11 +58,14 @@ export async function stageNoteBody(ctx: Context, api: Pick<SyncV3Http,'checkBlo
     excerpt:String(plainText ?? '').slice(0,120)}, referencedCids:cids};
 }
 
-export async function readNoteBlob(ctx: Context, api: Pick<SyncV3Http,'blob'>, libraryId: string,
+export async function readNoteBlob(ctx: Context, api: ReadApi, libraryId: string,
   id: string, kind: 'note_body'|'attachment', size: unknown, sha256?: unknown) {
   const {manifest, keyVersion} = await openManifest(ctx, await api.blob(id, undefined, libraryId), id, kind);
   if (manifest.plainTotalBytes > 5 * 1024 * 1024 || manifest.plainTotalBytes !== size ||
       (sha256 !== undefined && manifest.plainSha256 !== sha256)) throw Error('client_note_body_unavailable');
+  if (api.prefetchDownloadUrls && manifest.segments.length) {
+    await api.prefetchDownloadUrls(manifest.segments.map(segment => segment.cid), libraryId);
+  }
   const chunks = [];
   for (let index = 0; index < manifest.chunkCount; index++) {
     const {segment, start, end} = chunkRange(manifest, index);
@@ -69,7 +79,7 @@ export async function readNoteBlob(ctx: Context, api: Pick<SyncV3Http,'blob'>, l
   return bytes;
 }
 
-export async function readNoteBody(ctx: Context, api: Pick<SyncV3Http,'blob'>, libraryId: string, payload: Intent['payload']) {
+export async function readNoteBody(ctx: Context, api: ReadApi, libraryId: string, payload: Intent['payload']) {
   if (payload.deleted) return '';
   // Previously migrated watch notes may carry authenticated inline markdown.
   if (typeof payload.markdown === 'string') return payload.markdown;

@@ -122,7 +122,8 @@ function start(){
   };
   const clearV2Keys=()=>{for(const key of heldKeys.values())key.fill(0);heldKeys.clear();};cleanups.push(clearV2Keys);
   let reader: {scope:string; books:WatchV3Books; runtime:WatchV3Runtime;deviceId:string;cache:WatchBlockCache}|undefined;
-  const clearReader=()=>{const previous=reader;reader=undefined;previous?.books.close();};
+  let readerTransport:{scope:string;caps:import('../sync-v3/http').BlobTransport}|undefined;
+  const clearReader=()=>{const previous=reader;reader=undefined;readerTransport=undefined;previous?.books.close();};
   cleanups.push(clearReader);
   const openReader=async()=>{
    const account=await summaryAccountStore.read(),scope=cloudAccountIdentity(account);
@@ -154,13 +155,23 @@ function start(){
    const transport=createCloudTransport(request,{require:requireCurrent},{callTimeoutMs:30_000});
    const tokens=new WatchTokenManager(summaryAccountStore,{backendBaseUrl:account.backendBaseUrl,transport,appVersion:watchAppVersion});
    const cloudKeys=ports.foundation(account.userId,deviceId,transport,{baseUrl:account.backendBaseUrl,accessToken:account.watchDeviceToken}).keys;
+   const backendOrigin=account.backendBaseUrl.replace(/\/+$/,'');
    const v3=createWatchSyncV3({account,deviceId,host:request,guard:{require:requireCurrent},session:current,
     transport:{request:async req=>{
+     if(!req.url.startsWith(backendOrigin+'/')||!Object.keys(req.headers).some(k=>k.toLowerCase()==='authorization'))
+      return transport.request(req);
      const latest=await current();
      const fresh=latest.watchRefreshToken?await tokens.freshAccount():latest;
      await current();
      return transport.request({...req,headers:{...req.headers,Authorization:'Bearer '+fresh.watchDeviceToken}});
     }},key:async version=>{await current();return cloudKeys.accountKey(account.userId,version);}},SyncV3ReaderHttp);
+   if(readerTransport?.scope===scope)v3.api.setBlobTransport(readerTransport.caps);
+   else void v3.api.status().then(meta=>{
+    if(meta.accountId===account.userId.toLowerCase()&&meta.blobTransport&&identity===scope){
+     readerTransport={scope,caps:meta.blobTransport};
+     v3.api.setBlobTransport(meta.blobTransport);
+    }
+   }).catch(()=>{});
    const cache=createWatchBlockCache(request,{require:requireCurrent},scope,current);
    const books=new WatchV3Books(v3,request,cache,new WatchCloudCodec(ports.crypto,{require:requireCurrent}),deviceId,current,()=>{scheduler?.trigger('library');});
    return reader={scope,books,runtime:v3,deviceId,cache};
@@ -286,6 +297,10 @@ function start(){
      try{
       const meta=await new SyncV3Http(transport,origin,async()=>({token,deviceId:ready!.deviceId,appVersionCode:config.versionCode})).status();
       if(meta.accountId!==account.userId.toLowerCase())throw Error('cloud_account_busy');
+      if(meta.blobTransport&&identity===scope){
+       readerTransport={scope,caps:meta.blobTransport};
+       if(reader?.scope===scope)reader.runtime.api.setBlobTransport(meta.blobTransport);
+      }
       return {status:200,headers:{},body:utf8Encode(JSON.stringify({etag:JSON.stringify([meta.libraryId,meta.migrationState,meta.headSeq])}))};
      }catch(error){
       const status=(error as {status?:number}).status;

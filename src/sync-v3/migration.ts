@@ -5,7 +5,8 @@ import {splitOps, type Entity, type Op, type Status} from './http';
 import {cid, maxRecordSize, readHeader} from './wrc3';
 
 type Api = Pick<SyncV3MigrationHttp, 'migrationBegin' | 'migrationAbort' | 'migrationHeartbeat' | 'migrationFence' |
-  'migrationImport' | 'migrationActivate' | 'checkBlobs' | 'putBlob' | 'bootstrap'>;
+  'migrationImport' | 'migrationActivate' | 'checkBlobs' | 'putBlob' | 'bootstrap'> &
+  Partial<Pick<SyncV3MigrationHttp, 'uploadBlobs' | 'setBlobTransport'>>;
 type Fence = Awaited<ReturnType<Api['migrationFence']>>;
 export interface WatchMigrationSource {
   /** Must expose the existing authenticated v2 head and preserve dirty local rows. */
@@ -35,13 +36,17 @@ export async function migrateWatchMetadata(ctx: Context, api: Api, status: Statu
   try {
     if (!lease.libraryId) throw Error('client_migration_library_missing');
     const libraryId = lease.libraryId;
+    if (status.blobTransport) api.setBlobTransport?.(status.blobTransport);
     for await (const {cid: id, record} of source.metadataBlobs()) {
       // A watch never re-encodes or rewrites v2 book bodies or catalogs.
       const kind = readHeader(record).kind;
       if (record.length > maxRecordSize || kind === 'book_body' || kind === 'catalog' ||
           await cid(ctx, record) !== id) throw Error('client_watch_repack_forbidden');
-      const result = await api.checkBlobs(libraryId, [id]);
-      if (result.missing.includes(id)) await api.putBlob(libraryId, id, record);
+      if (api.uploadBlobs) await api.uploadBlobs(libraryId, new Map([[id, record]]));
+      else {
+        const result = await api.checkBlobs(libraryId, [id]);
+        if (result.missing.includes(id)) await api.putBlob(libraryId, id, record);
+      }
       await api.migrationHeartbeat({});
     }
     const fence = await api.migrationFence();

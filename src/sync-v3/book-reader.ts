@@ -38,6 +38,7 @@ export class WatchV3Books {
     cache:BlockCache, private readonly codec:WatchCloudCodec, private readonly deviceId: string, private readonly check: () => Promise<unknown>, private readonly changed: () => void) {
     this.demand = new DemandReader(runtime.context, {
       blob: (id,range) => this.read(() => runtime.api.blob(id,range,this.library)),
+      prefetchDownloadUrls: cids => this.read(() => runtime.api.prefetchDownloadUrls(cids,this.library)),
     }, cache);
     this.files = createBookFiles(host);
   }
@@ -62,6 +63,7 @@ export class WatchV3Books {
 
   close() {
     this.demand.closeWindow();
+    this.runtime.api.clearDirectCache();
     this.loaded=undefined;
     void this.legacyWork(async () => {
       const saved = this.legacy;

@@ -5,7 +5,7 @@ import {cloudAccountIdentity} from '../cloud/identity';
 import type {CloudGuard} from '../cloud/guard';
 import type {HttpTransport} from '../cloud/types';
 import {localProjectionCipher, projectionSql} from '../sync-v2/host';
-import config from '../../pod.config.json';
+import {versionCode} from '../../pod.config.json';
 import {pendingV2Rows} from './v2-pending';
 import {WatchV3Business} from './business-sync';
 import {context, watchCrypto, type Context} from './crypto';
@@ -41,7 +41,7 @@ export function createWatchSyncV3<Api extends SyncV3Http = SyncV3Http>(options: 
   const ports = createCloudHostPrimitives(host, guard);
   const ctx = context(watchCrypto(host, ports.crypto.sha256), account.userId.toLowerCase(), options.key);
   const api = new (client ?? SyncV3Http)(transport, account.backendBaseUrl, async () => ({
-    token: (await check()).watchDeviceToken, deviceId, appVersionCode: config.versionCode,
+    token: (await check()).watchDeviceToken, deviceId, appVersionCode: versionCode,
   }));
   const store = new WatchSyncV3Store(projectionSql(currentHost), scope, localProjectionCipher(currentHost, 'v3:' + scope),
     async () => { throw Error('client_blob_unavailable'); });
@@ -70,6 +70,7 @@ export type WatchV3Runtime = ReturnType<typeof createWatchSyncV3>;
 
 export async function syncWatchV3Business(ctx: Context, api: SyncV3Http, store: WatchSyncV3Store, status: Status,
   openBusiness: () => Promise<WatchV3Business>) {
+  if (status.blobTransport) api.setBlobTransport(status.blobTransport);
   const pull = new SyncV3Pull(ctx,api,store);
   await pull.pull(status);
   // Keep the business library intact until write admission allows local
