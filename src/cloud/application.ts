@@ -295,7 +295,7 @@ function start(){
       return response.status===426?upgrade:response;
      }
      try{
-      const meta=await new SyncV3Http(transport,origin,async()=>({token,deviceId:ready!.deviceId,appVersionCode:config.versionCode})).status();
+      const meta=await new SyncV3Http(transport,origin,async()=>({token,deviceId:ready!.deviceId,appVersionCode:config.versionCode,appVersion:watchAppVersion})).status();
       if(meta.accountId!==account.userId.toLowerCase())throw Error('cloud_account_busy');
       if(meta.blobTransport&&identity===scope){
        readerTransport={scope,caps:meta.blobTransport};

@@ -317,3 +317,27 @@ export function bindWatchV3Books(open: typeof opener) {
   return () => { if (opener===open) opener=undefined; };
 }
 export const openWatchV3Books = async () => opener?.();
+
+/** Allow legacy v2 body_pending chapters to fall back to Sync v3 on-demand reads when v3 is active. */
+export async function readSyncV3PendingBookChapter(
+  db: {query(sql: string, params?: readonly unknown[]): Promise<Record<string, unknown>[]>},
+  itemId: number,
+  openBooks: () => Promise<Pick<WatchV3Books, 'chapter'> | undefined> = openWatchV3Books,
+): Promise<{rawContent: string; content?: string; contentBlocks?: Article['contentBlocks']} | null> {
+  const books = await openBooks();
+  if (!books) return null;
+  const rows = await db.query(
+    'SELECT book_id, chapter_index FROM sync_book_aliases WHERE item_id=? ORDER BY book_id, chapter_index LIMIT 1',
+    [itemId],
+  );
+  const alias = rows[0];
+  if (!alias?.book_id || !Number.isInteger(Number(alias.chapter_index))) return null;
+  try {
+    const chapter = await books.chapter(idPrefix + String(alias.book_id) + ':' + Number(alias.chapter_index));
+    if (!chapter) return null;
+    return {rawContent: chapter.rawContent ?? '', content: chapter.content, contentBlocks: chapter.contentBlocks};
+  } catch (error) {
+    if (error instanceof Error && error.message === 'book_body_unavailable') return null;
+    throw error;
+  }
+}

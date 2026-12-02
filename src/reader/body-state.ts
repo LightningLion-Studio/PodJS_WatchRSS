@@ -4,12 +4,22 @@ import type {Article} from '../ui/service.ts';
 import type {ImportedTextStore} from './imported-text.ts';
 import {importedReaderHandle} from './imported-speech.ts';
 
+export type PendingBodyFallback=(itemId:number)=>Promise<{rawContent:string;content?:string;contentBlocks?:Article['contentBlocks']}|null>;
+
 /** Metadata-only restores must not display an excerpt as the chapter body. */
 export async function readReaderBody(db:SqlDatabase,store:ImportedTextStore,id:string,link:string,
- getBody:()=>Promise<string|null>,description:unknown):Promise<{rawContent:string;importedText?:Article['importedText'];readerBodyState?:Article['readerBodyState']}>{
+ getBody:()=>Promise<string|null>,description:unknown,fallback?:PendingBodyFallback):Promise<{rawContent:string;content?:string;contentBlocks?:Article['contentBlocks'];importedText?:Article['importedText'];readerBodyState?:Article['readerBodyState']}>{
  const imported=isImportedContentUrl(link);
- if(imported&&(await db.query('SELECT 1 FROM article_register_state WHERE item_id=? AND body_pending=1 LIMIT 1',[Number(id)])).length)
+ if(imported&&(await db.query('SELECT 1 FROM article_register_state WHERE item_id=? AND body_pending=1 LIMIT 1',[Number(id)])).length){
+  if(fallback){
+   try{
+    const restored=await fallback(Number(id));
+    if(restored&&(restored.rawContent.trim()||restored.content?.trim()||restored.contentBlocks?.some(block=>block.type!=='text'||block.text.trim())))
+     return {rawContent:restored.rawContent,content:restored.content,contentBlocks:restored.contentBlocks};
+   }catch{return {rawContent:'',readerBodyState:'failed'};}
+  }
   return {rawContent:'',readerBodyState:'restoring'};
+ }
  const marker=await importedReaderHandle(db,store,id);
  if(marker.hasMarker)return marker.handle&&marker.handle.byteLength>0
   ?{rawContent:'',importedText:marker.handle}:{rawContent:'',readerBodyState:'failed'};

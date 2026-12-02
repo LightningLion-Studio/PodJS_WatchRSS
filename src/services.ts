@@ -1,5 +1,5 @@
 import {mergeBookShelf} from './sync-v3/book-shelf';
-import {openWatchV3Books} from "./sync-v3/book-reader.ts";
+import {openWatchV3Books,readSyncV3PendingBookChapter} from "./sync-v3/book-reader.ts";
 import {bookIdPrefix,isSyncV3Book,syncV3BookSource} from "./sync-v3/book-id.ts";
 import {NoteAssetFileIndex} from './notes/asset-files';
 import {registerNoteAssetPath} from './notes/presentation';
@@ -373,7 +373,7 @@ export const services: AppServices = {
     await repairEncodedRssBodies(db,{id:Number(id)});
     const rows=await db.query("SELECT a.id,a.channel_id,a.title,a.pub_date,a.is_read,a.is_saved,a.link,a.image_url,a.audio_url,a.video_url,p.summary,p.image_url preview_image_url,CASE WHEN p.article_id IS NULL THEN substr(a.content,1,4096) END preview_content,EXISTS(SELECT 1 FROM article_saved_states w WHERE w.article_id=a.id AND w.save_type='watchLater' AND w.saved=1) is_watch_later,substr(a.description,1,2048) description,c.title channel_title FROM articles a JOIN channels c ON c.id=a.channel_id LEFT JOIN article_previews p ON p.article_id=a.id WHERE a.id=?",[Number(id)],"reader.metadata");
     if(!rows[0]) return null;
-    const body=await readReaderBody(db,importedTextStore,id,String(rows[0].link??""),()=>repo.getArticleBody(Number(id)),rows[0].description);
+    const body=await readReaderBody(db,importedTextStore,id,String(rows[0].link??""),()=>repo.getArticleBody(Number(id)),rows[0].description,itemId=>readSyncV3PendingBookChapter(db,itemId));
     // Metadata mapping must not build a second whole-body plaintext string.
     rows[0].content="";
     const article=traceServiceWork("reader.mapArticle",()=>mapArticle(rows[0]));
@@ -381,8 +381,9 @@ export const services: AppServices = {
     article.readerBodyState=body.readerBodyState;
     article.rawContent=String(body.rawContent??"");
     const reused=reusableArticleContent(previous,article);
-    article.contentBlocks=reused?.contentBlocks??await buildArticleBlocksAsync(article.rawContent!,article);
-    article.content=reused?.content??traceServiceWork("reader.contentText",()=>contentText(article.contentBlocks!));
+    const useFallbackBlocks=!article.rawContent&&!!body.contentBlocks;
+    article.contentBlocks=reused?.contentBlocks??(useFallbackBlocks?body.contentBlocks!:await buildArticleBlocksAsync(article.rawContent!,article));
+    article.content=reused?.content??(useFallbackBlocks&&body.content!==undefined?body.content:traceServiceWork("reader.contentText",()=>contentText(article.contentBlocks!)));
     article.useOriginalContent=(await repo.getSourcePreferences(Number(article.channelId))).useOriginalContent;
     const offline=await readOfflineMedia(db,{stat:path=>fileChunks.stat(path)},Number(id));
     article.offlineMedia=offline.available;

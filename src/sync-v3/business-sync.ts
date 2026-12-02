@@ -1,10 +1,13 @@
 import {hex} from '@podjs/framework/crypto';
 import type {ProjectionSql, Statement} from '@podjs/framework/sql-projection';
+import {bookInteracted, mergeBookReading, type BookReading} from '../books/protocol';
+import {canonical as canonicalRecord} from '../cloud/records';
 import {rssArticleId, canonicalRssUrl} from '../cloud/rss-identity';
 import {isImportedContentUrl} from '../core/imported-content';
 import {noteAssetKeys} from '../notes/cloud-assets';
 import {phoneNotePlainText} from '../notes/phone-text';
 import type {SqlLibrarySessionRepository} from '../sync/library-repository';
+import {deviceOrder} from '../sync/saved-state';
 import {businessRevision, installBusinessRevision, sameBusinessRevision, type BusinessRevision} from '../sync-v2/business-revision';
 import {watchMaterializer} from '../sync-v2/materializer';
 import {noteUpsert, upsert} from '../sync-v2/note-rows';
@@ -24,6 +27,7 @@ type LocalRow = V2MetadataRow & {dirty?:boolean};
 type Row = NonNullable<Awaited<ReturnType<WatchSyncV3Store['project']>>>;
 const kinds: EntityType[] = ['folder','note','channel','channel_cursor','bookmark','book','book_progress'];
 const millis = (hlc: unknown) => Number(String(hlc ?? '').slice(0,13)) || 0;
+const hlcDevice = (hlc: unknown, fallback: string) => String(hlc ?? '').slice(19) || fallback;
 const num = (value: unknown) => Number(value) || 0;
 const str = (value: unknown) => String(value ?? '');
 const channelUrl = (p: Payload) => str(p.url || p.canonicalUrl);
@@ -379,7 +383,7 @@ export class WatchV3Business {
         {sql:"UPDATE channels SET title=? WHERE url IN (SELECT channel_url FROM sync_book_aliases WHERE book_id=? AND channel_url!='https://watchrss.local/import-content')",params:[title,id]},
       ];
     } else if (kind === 'book_progress' && !deleted) {
-      yield* this.bp(id,p as unknown as BookProgress);
+      yield* this.bp(id,p as unknown as BookProgress,hlc);
     }
   }
 
@@ -412,49 +416,82 @@ export class WatchV3Business {
     }
   }
 
-  private async *bp(id: string, progress: BookProgress): AsyncGenerator<Statement[]> {
+  private async *bp(id: string, progress: BookProgress, entityHlc: string): AsyncGenerator<Statement[]> {
     let after = 0;
+    const entityDevice = hlcDevice(entityHlc, this.dv);
     for (;;) {
       const aliases = await this.db.query('SELECT DISTINCT chapter_index FROM sync_book_aliases WHERE book_id=? AND chapter_index>? ORDER BY chapter_index LIMIT 24',[id,after]);
       if (!aliases.length) return;
       const statements: Statement[] = [];
+      let projecting = false;
       for (const alias of aliases) {
         const chapter = num(alias.chapter_index), stamps = progress.ordinalStamps[chapter];
         const read = progress.extraRead.includes(chapter) || chapter <= progress.readMaxOrdinal && !progress.unreadExceptions.includes(chapter);
         const starred = progress.starredOrdinals.includes(chapter), selected = progress.currentOrdinal === chapter;
-        const clock = millis(selected ? progress.cursorHlc : stamps?.read?.hlc ?? progress.readMaxHlc);
-        if (read || stamps?.read || selected) statements.push({sql:`${S_UPD_ART}is_read=?${S_BOOK_IN}`,params:[+read,id,chapter]});
-        if (selected) statements.push({sql:`${S_INS}${S_READ}(article_id,progress,changed_at,position_bytes,position_hash) ${S_BOOK_ITEM.replace('item_id','item_id,?,?,?,?')} AND item_id IS NOT NULL${S_OC}article_id${S_DO}progress=excluded.progress,changed_at=excluded.changed_at,position_bytes=excluded.position_bytes,state_json=NULL`,
-          params:[progress.currentProgressMicros/1e6,clock,progress.currentOffsetBytes,'',id,chapter]});
-        if (starred || stamps?.starred) {
-          const at = millis(stamps?.starred?.hlc);
-          statements.push({sql:`${S_INS}${S_SAVED}(article_id,save_type,saved,changed_at,sort_order) ${S_BOOK_ITEM.replace('item_id',"item_id,'favorite',?,?,?")} AND item_id IS NOT NULL${S_OC}article_id,save_type${S_DO}saved=excluded.saved,changed_at=excluded.changed_at,sort_order=excluded.sort_order`,
-            params:[+starred,at,-at,id,chapter]});
-        }
+        const readHlc = stamps?.read ? stamps.read.hlc : (chapter <= progress.readMaxOrdinal ? progress.readMaxHlc : '');
+        const readAt = millis(readHlc), cursorAt = selected ? millis(progress.cursorHlc) : 0;
+        const clock = Math.max(readAt, cursorAt);
+        const readSource = selected && cursorAt >= readAt
+          ? hlcDevice(progress.cursorHlc, entityDevice)
+          : readHlc ? hlcDevice(readHlc, entityDevice) : entityDevice;
+        const hasStar = starred || !!stamps?.starred;
+        const starAt = hasStar ? millis(stamps?.starred?.hlc) : 0;
+        const starSource = hasStar ? hlcDevice(stamps?.starred?.hlc, entityDevice) : entityDevice;
         if (read || starred || selected || stamps?.read || stamps?.starred) {
           const [old] = await this.db.query('SELECT state_json FROM sync_book_reading WHERE book_id=? AND chapter_index=?',[id,chapter]);
-          const state = old ? JSON.parse(str(old.state_json)) : {};
-          const value = selected ? progress.currentProgressMicros/1e6 : num(state.readingProgress);
-          const offset = selected ? progress.currentOffsetBytes : num(state.readingPositionBytes);
-          const hash = str(state.readingPositionContentHash);
-          const reading = {...state,bookId:id,chapterIndex:chapter,isRead:read,readingProgress:value,
-            readingPositionBytes:offset,readingPositionContentHash:hash,readingPositionChangedAt:clock,sourceDeviceId:this.dv};
-          const starAt = millis(stamps?.starred?.hlc);
-          if (starred || stamps?.starred) Object.assign(reading,{favoriteSaved:starred,favoriteChangedAt:starAt,
-            favoriteSortOrder:starAt,favoriteSourceDeviceId:this.dv});
-          const fields = ['book_id','chapter_index','state_json','is_read','progress','clock','position','hash','source'];
-          const values = [id,chapter,JSON.stringify(reading),+read,value,clock,offset,hash,this.dv];
-          if (starred || stamps?.starred) {
-            fields.push('favorite_saved','favorite_clock','favorite_order','favorite_source','favorite_source_order');
-            values.push(+starred,starAt,starAt,this.dv,this.dv);
+          const oldState = old ? JSON.parse(str(old.state_json)) as BookReading : undefined;
+          const candidate: BookReading = {
+            bookId: id,
+            chapterIndex: chapter,
+            isRead: read,
+            readingProgress: selected ? Math.max(0, Math.min(1, progress.currentProgressMicros / 1e6)) : (read ? 1 : 0),
+            readingPositionBytes: selected ? Math.max(0, Math.trunc(progress.currentOffsetBytes)) : 0,
+            readingPositionContentHash: '',
+            readingPositionChangedAt: clock,
+            sourceDeviceId: readSource,
+          };
+          if (hasStar) {
+            candidate.favoriteSaved = starred;
+            candidate.favoriteChangedAt = starAt;
+            candidate.favoriteSortOrder = starAt;
+            candidate.favoriteSourceDeviceId = starSource;
           }
-          statements.push(upsert('sync_book_reading',fields,values,['book_id','chapter_index']));
+          const merged = mergeBookReading(oldState, candidate);
+          if (oldState || bookInteracted(merged)) {
+            const mergedJson = canonicalRecord(merged);
+            if (!oldState || mergedJson !== canonicalRecord(oldState)) {
+              const fields = ['book_id','chapter_index','state_json','is_read','progress','clock','position','hash','source',
+                ...['favorite','watchLater'].flatMap(p => [p+'_saved',p+'_clock',p+'_order',p+'_source',p+'_source_order'])];
+              const values: unknown[] = [merged.bookId,merged.chapterIndex,mergedJson,+merged.isRead,merged.readingProgress,
+                merged.readingPositionChangedAt,merged.readingPositionBytes,merged.readingPositionContentHash,merged.sourceDeviceId];
+              for (const p of ['favorite','watchLater'] as const) {
+                const present = merged[`${p}Saved`] !== undefined;
+                const src = merged[`${p}SourceDeviceId`] ?? merged.sourceDeviceId;
+                values.push(present ? +!!merged[`${p}Saved`] : null, present ? merged[`${p}ChangedAt`]! : null,
+                  present ? merged[`${p}SortOrder`]! : null, present ? src : null, present ? deviceOrder(src) : null);
+              }
+              statements.push(upsert('sync_book_reading',fields,values,['book_id','chapter_index']));
+            }
+          }
+          if (!projecting) {
+            statements.push({sql:'UPDATE sync_book_reading_projection SET active=1 WHERE id=1'});
+            projecting = true;
+          }
+          if (read || stamps?.read || selected) statements.push({sql:`${S_UPD_ART}is_read=?${S_BOOK_IN}`,params:[+merged.isRead,id,chapter]});
+          if (selected) statements.push({sql:`${S_INS}${S_READ}(article_id,progress,changed_at,position_bytes,position_hash) ${S_BOOK_ITEM.replace('item_id','item_id,?,?,?,?')} AND item_id IS NOT NULL${S_OC}article_id${S_DO}progress=excluded.progress,changed_at=excluded.changed_at,position_bytes=excluded.position_bytes,position_hash=excluded.position_hash,state_json=NULL WHERE excluded.changed_at>=${S_READ}.changed_at`,
+            params:[merged.readingProgress,merged.readingPositionChangedAt,merged.readingPositionBytes,merged.readingPositionContentHash,id,chapter]});
+          if (hasStar && merged.favoriteSaved !== undefined) {
+            const favAt = merged.favoriteChangedAt!, favOrder = merged.favoriteSortOrder!;
+            statements.push({sql:`${S_INS}${S_SAVED}(article_id,save_type,saved,changed_at,sort_order) ${S_BOOK_ITEM.replace('item_id',"item_id,'favorite',?,?,?")} AND item_id IS NOT NULL${S_OC}article_id,save_type${S_DO}saved=excluded.saved,changed_at=excluded.changed_at,sort_order=excluded.sort_order WHERE excluded.changed_at>=${S_SAVED}.changed_at`,
+              params:[+merged.favoriteSaved,favAt,-favOrder,id,chapter]});
+            statements.push({sql:`${S_UPD_ART}is_saved=?${S_BOOK_IN}`,params:[+merged.favoriteSaved,id,chapter]});
+          }
         }
         if (progress.deletedOrdinals.includes(chapter)) statements.push(
           {sql:'INSERT OR IGNORE INTO sync_book_delete_members VALUES(?,?)',params:[id,chapter]},
           {sql:`DELETE FROM articles${S_BOOK_IN}`,params:[id,chapter]});
-        if (starred || stamps?.starred) statements.push({sql:`${S_UPD_ART}is_saved=?${S_BOOK_IN}`,params:[+starred,id,chapter]});
       }
+      if (projecting) statements.push({sql:'UPDATE sync_book_reading_projection SET active=0 WHERE id=1'});
       yield statements;
       after = num(aliases.at(-1)!.chapter_index);
     }

@@ -9,6 +9,7 @@ import {canMigrateOnWatch, migrateWatchMetadata, type WatchMigrationPower} from 
 import {v2MetadataIntents, type V2MetadataRow} from './v2-migration-source';
 import {stageNoteBody} from './note-body';
 import {SyncV3MigrationHttp} from './migration-http';
+import {watchAppVersion} from '../core/app-version';
 import config from '../../pod.config.json';
 import {context,watchCrypto} from './crypto';
 
@@ -26,7 +27,7 @@ export async function migrateV2Head(options: Pick<Parameters<typeof openApplicat
   const ports=createCloudHostPrimitives(host,guard);
   const ctx=context(watchCrypto(host,ports.crypto.sha256),account.userId.toLowerCase(),version=>keys.accountKey(account.userId,version));
   const api=new SyncV3MigrationHttp(transport,account.backendBaseUrl,async()=>({
-    token:(await assertCurrent()).watchDeviceToken,deviceId:options.legacyDeviceId,appVersionCode:config.versionCode,
+    token:(await assertCurrent()).watchDeviceToken,deviceId:options.legacyDeviceId,appVersionCode:config.versionCode,appVersion:watchAppVersion,
   }));
   const codec=new WatchCloudCodec(ports.crypto,guard);
   let libraryId:string|undefined,commitOid:string|null,root:string|undefined,rowCount=0;

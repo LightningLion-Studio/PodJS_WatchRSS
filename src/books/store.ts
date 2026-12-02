@@ -95,9 +95,28 @@ export class SqlBookStore {
   [id,id,id,id,sourceUrl??null,sourceUrl??null]);
   if(pending.length)throw Error('cloud_book_package_changed');
  }
- async manifests(){const rows=await this.states(),out=[];for(const s of rows)out.push({...s,contentAvailable:!!await this.package(s.bookId)});return out;}
+ async manifests(){
+  await this.capture();
+  const rows=await this.rows(`SELECT book_id,package_path,package_sha256,package_bytes,registration_complete,
+   CASE WHEN length(CAST(state_json AS BLOB))<=32768 THEN state_json END AS state_json FROM sync_books ORDER BY book_id`);
+  const out:(BookState&{contentAvailable:boolean})[]=[];
+  for(const row of rows){
+   if(row.state_json===null)row.state_json=await readSyncSqlText(this.db,'SELECT state_json AS value FROM sync_books WHERE book_id=?',[row.book_id]);
+   let contentAvailable=false;
+   if(row.package_path&&row.package_sha256&&num(row.registration_complete)===1){
+    const stat=await this.ports.files.stat(str(row.package_path));
+    contentAvailable=stat.exists&&stat.size===num(row.package_bytes);
+   }
+   out.push({...this.state(row),contentAvailable});
+  }
+  return out;
+ }
  private async guarded<T>(action:(revision:number)=>Promise<T>):Promise<T>{for(let attempt=0;attempt<3;attempt++){const revision=await libraryRevision(this.db);try{return await action(revision);}catch(error){if(await libraryRevision(this.db)===revision)throw error;}}throw Error('book_changed_repeatedly');}
  async merge(remote:BookState,check?:SqlCancellationCheck):Promise<number>{return this.work('book-state-merge',()=>this.mergeValue(remote,check));}
+ async mergeBatch(incoming:readonly BookState[],check?:SqlCancellationCheck,options?:{validated?:boolean}):Promise<number>{
+  if(!incoming.length)return 0;
+  return this.work('book-state-merge',()=>this.mergeBatchValue(incoming,check,options));
+ }
  /** Callers keep the legacy domain until every local original has an
   * immutable package. Legacy registration may hydrate an unbounded chapter. */
  async binaryReady():Promise<boolean>{
@@ -140,6 +159,70 @@ export class SqlBookStore {
   ];
  }
  private async mergeValue(remote:BookState,check?:SqlCancellationCheck):Promise<number>{await validateBook(remote,this.ports.sha256);return this.guarded(async revision=>{const previous=await this.record(remote.bookId),old=previous?this.state(previous):undefined,next=mergeBook(old,remote);let changed=0;if(!old||canonical(old)!==canonical(next)){await cancellableSql(this.db,check).transaction([revisionGuard(revision),this.statement(next),...(next.lifecycle?[this.lifecycleStatement(next)]:[]),...(old&&compareLifecycleTokens(next.lifecycle,old.lifecycle)>0?[{sql:'DELETE FROM sync_book_delete_members WHERE book_id=?',params:[next.bookId]},{sql:'UPDATE sync_books SET registration_complete=0 WHERE book_id=?',params:[next.bookId]}]:[]),{sql:"UPDATE channels SET title=? WHERE title IS NOT ? AND url!='https://watchrss.local/import-content' AND url IN(SELECT channel_url FROM sync_book_aliases WHERE book_id=?)",params:[next.title,next.title,next.bookId]},{sql:"UPDATE articles SET title=? WHERE title IS NOT ? AND id IN(SELECT item_id FROM sync_book_aliases WHERE book_id=? AND channel_url='https://watchrss.local/import-content')",params:[next.title,next.title,next.bookId]}]);changed++;await this.rememberDisplay(next.bookId,check);}return changed+await this.applyDeletions(next,check);});}
+ private async mergeBatchValue(incoming:readonly BookState[],check?:SqlCancellationCheck,options?:{validated?:boolean}):Promise<number>{
+  if(!options?.validated)for(const remote of incoming)await validateBook(remote,this.ports.sha256);
+  const db=cancellableSql(this.db,check);
+  const {changed,toDelete}=await this.guarded(async revision=>{
+   const existing=new Map<string,BookState>();
+   const ids=[...new Set(incoming.map(s=>s.bookId))];
+   for(let at=0;at<ids.length;at+=100){
+    const part=ids.slice(at,at+100);
+    const rows=await this.rows(`SELECT book_id,CASE WHEN length(CAST(state_json AS BLOB))<=32768 THEN state_json END AS state_json FROM sync_books WHERE book_id IN (${part.map(()=>'?').join(',')})`,part);
+    for(const row of rows){
+     if(row.state_json===null)row.state_json=await readSyncSqlText(this.db,'SELECT state_json AS value FROM sync_books WHERE book_id=?',[row.book_id]);
+     existing.set(str(row.book_id),this.state(row));
+    }
+   }
+   const writes:Statement[]=[];
+   const pendingDeletes:{state:BookState;changed:boolean}[]=[];
+   let changedCount=0;
+   for(const remote of incoming){
+    const old=existing.get(remote.bookId),next=mergeBook(old,remote);
+    const dirty=!old||canonical(old)!==canonical(next);
+    if(dirty){
+     existing.set(next.bookId,next);
+     writes.push(
+      this.statement(next),
+      ...(next.lifecycle?[this.lifecycleStatement(next)]:[]),
+      ...(old&&compareLifecycleTokens(next.lifecycle,old.lifecycle)>0?[
+       {sql:'DELETE FROM sync_book_delete_members WHERE book_id=?',params:[next.bookId]},
+       {sql:'UPDATE sync_books SET registration_complete=0 WHERE book_id=?',params:[next.bookId]},
+      ]:[]),
+      {sql:"UPDATE channels SET title=? WHERE title IS NOT ? AND url!='https://watchrss.local/import-content' AND url IN(SELECT channel_url FROM sync_book_aliases WHERE book_id=?)",params:[next.title,next.title,next.bookId]},
+      {sql:"UPDATE articles SET title=? WHERE title IS NOT ? AND id IN(SELECT item_id FROM sync_book_aliases WHERE book_id=? AND channel_url='https://watchrss.local/import-content')",params:[next.title,next.title,next.bookId]},
+      ...this.displayReceiptStatements(next.bookId),
+     );
+     changedCount++;
+    }
+    if(next.deleted||next.deletedChapters.length)pendingDeletes.push({state:next,changed:dirty});
+   }
+   for(let at=0;at<writes.length;at+=400){
+    check?.();
+    const part=writes.slice(at,at+400);
+    await db.transaction(at===0?[revisionGuard(revision),...part]:part);
+   }
+   return {changed:changedCount,toDelete:pendingDeletes};
+  });
+  let total=changed;
+  for(const item of toDelete){
+   check?.();
+   if(!item.changed&&!await this.needsDeletionEffects(item.state))continue;
+   total+=await this.applyDeletions(item.state,check);
+  }
+  return total;
+ }
+ private async needsDeletionEffects(s:BookState):Promise<boolean>{
+  if(s.deletedChapters.length){
+   const n=num((await this.db.query('SELECT count(*) AS n FROM sync_book_delete_members WHERE book_id=?',[s.bookId]))[0]?.n);
+   if(n<s.deletedChapters.length)return true;
+  }
+  const selected='m.book_id=? AND (?=1 OR EXISTS(SELECT 1 FROM sync_book_delete_members d WHERE d.book_id=m.book_id AND d.chapter_index=m.chapter_index))';
+  const params=[s.bookId,s.deleted?1:0];
+  if((await this.db.query('SELECT 1 FROM articles WHERE id IN(SELECT m.item_id FROM sync_book_aliases m WHERE '+selected+') LIMIT 1',params)).length)return true;
+  if(s.deleted&&(await this.db.query("SELECT 1 FROM channels WHERE url!='https://watchrss.local/import-content' AND url IN(SELECT channel_url FROM sync_book_aliases WHERE book_id=?) LIMIT 1",[s.bookId])).length)return true;
+  if(!s.lifecycle&&(await this.db.query('SELECT 1 FROM sync_book_reading r WHERE r.book_id=? AND (r.favorite_saved=1 OR r.watchLater_saved=1) AND (?=1 OR EXISTS(SELECT 1 FROM sync_book_delete_members d WHERE d.book_id=r.book_id AND d.chapter_index=r.chapter_index)) LIMIT 1',params)).length)return true;
+  return false;
+ }
  private displayProjectionSql(){return `SELECT DISTINCT CASE WHEN m.channel_url='https://watchrss.local/import-content' THEN 'a:'||a.id ELSE 'c:'||c.id END AS key,CASE WHEN m.channel_url='https://watchrss.local/import-content' THEN a.title ELSE c.title END AS title FROM sync_book_aliases m JOIN articles a ON a.id=m.item_id JOIN channels c ON c.id=a.channel_id WHERE m.book_id=?`;}
  private async rememberDisplay(id:string,check?:SqlCancellationCheck){
   await this.guarded(revision=>cancellableSql(this.db,check).transaction([revisionGuard(revision),...this.displayReceiptStatements(id)]));

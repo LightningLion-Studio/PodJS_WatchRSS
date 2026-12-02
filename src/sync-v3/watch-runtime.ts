@@ -5,6 +5,7 @@ import {cloudAccountIdentity} from '../cloud/identity';
 import type {CloudGuard} from '../cloud/guard';
 import type {HttpTransport} from '../cloud/types';
 import {localProjectionCipher, projectionSql} from '../sync-v2/host';
+import {watchAppVersion} from '../core/app-version';
 import {versionCode} from '../../pod.config.json';
 import {pendingV2Rows} from './v2-pending';
 import {WatchV3Business} from './business-sync';
@@ -41,7 +42,7 @@ export function createWatchSyncV3<Api extends SyncV3Http = SyncV3Http>(options: 
   const ports = createCloudHostPrimitives(host, guard);
   const ctx = context(watchCrypto(host, ports.crypto.sha256), account.userId.toLowerCase(), options.key);
   const api = new (client ?? SyncV3Http)(transport, account.backendBaseUrl, async () => ({
-    token: (await check()).watchDeviceToken, deviceId, appVersionCode: versionCode,
+    token: (await check()).watchDeviceToken, deviceId, appVersionCode: versionCode, appVersion: watchAppVersion,
   }));
   const store = new WatchSyncV3Store(projectionSql(currentHost), scope, localProjectionCipher(currentHost, 'v3:' + scope),
     async () => { throw Error('client_blob_unavailable'); });

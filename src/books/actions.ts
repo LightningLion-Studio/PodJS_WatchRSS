@@ -34,7 +34,7 @@ export class BookSyncActions {
   if(request.phase==='manifest'){
    requireThat(Array.isArray(request.books)&&request.books.length<=100000);const incoming:BookState[]=[];const ids=new Set<string>();for(const raw of request.books as unknown[]){const value=await validateBook(raw,this.store.ports.sha256);requireThat(!ids.has(value.bookId)&&typeof (raw as JsonObject).contentAvailable==='boolean');ids.add(value.bookId);incoming.push(value);}
    await protect(incoming.map(value=>({kind:'book',logicalId:value.bookId,value})));
-   this.pages.delete(session);await this.store.registerLocal(incoming,cancel);let applied=0;for(const s of incoming)applied+=await this.store.merge(s,cancel);const books=await this.store.manifests(),missingBookIds:string[]=[];for(let i=0;i<incoming.length;i++){const s=incoming[i]!;if(!s.deleted&&(request.books as JsonObject[])[i]!.contentAvailable===true&&!await this.store.package(s.bookId))missingBookIds.push(s.bookId);}
+   this.pages.delete(session);await this.store.registerLocal(incoming,cancel);const applied=await this.store.mergeBatch(incoming,cancel,{validated:true});const books=await this.store.manifests(),available=new Map(books.map(b=>[b.bookId,b.contentAvailable])),missingBookIds:string[]=[];for(let i=0;i<incoming.length;i++){const s=incoming[i]!;if(!s.deleted&&(request.books as JsonObject[])[i]!.contentAvailable===true&&!available.get(s.bookId))missingBookIds.push(s.bookId);}
    return {...base,deviceId:await this.store.ports.deviceId(),books,missingBookIds,applied};
   }
   if(request.phase==='reading'){

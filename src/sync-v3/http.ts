@@ -1,5 +1,6 @@
 import {bytesToBase64} from '@podjs/framework/bytes';
 import type {HttpTransport} from '../cloud/types';
+import {watchAppVersion} from '../core/app-version';
 import {canonical, cidPattern, text, utf8, view, type Envelope} from './crypto';
 
 import {capability, capabilityHeader} from './capability';
@@ -45,7 +46,7 @@ export function splitOps(ops: Op[]) {
   return batches;
 }
 export type Provision = {status: 'active' | 'has_v2' | 'has_v1'; libraryId: string | null};
-type Credential = {token: string; deviceId: string; appVersionCode?: number};
+type Credential = {token: string; deviceId: string; appVersionCode?: number; appVersion?: string};
 export type Range = {start: number; end: number; total: number};
 export class SyncV3Error extends Error {
   constructor(readonly status: number, readonly code: string, readonly retryAfterMillis: number | null = null, readonly details: Record<string, unknown> = {}) { super(code); }
@@ -190,7 +191,8 @@ export class SyncV3Http {
     if (!auth.token || !auth.deviceId) throw Error('auth_required');
     const headers: Record<string, string> = {Authorization: 'Bearer ' + auth.token,
       'X-WatchRSS-Device-Id': auth.deviceId, 'X-WatchRSS-Cloud-Device-Id': auth.deviceId,
-      'X-WatchRSS-Platform': 'watch', [capabilityHeader]: capability};
+      'X-WatchRSS-Platform': 'watch', [capabilityHeader]: capability,
+      'X-WatchRSS-App-Version': auth.appVersion || watchAppVersion};
     if (auth.appVersionCode !== undefined) headers['X-WatchRSS-App-Version-Code'] = String(auth.appVersionCode);
     if (libraryId !== undefined) {
       if (!uuid.test(libraryId)) throw badReq();
