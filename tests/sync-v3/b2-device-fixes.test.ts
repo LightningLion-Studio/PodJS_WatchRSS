@@ -6,6 +6,7 @@ import {bookFingerprint, bookId as makeBookId, chapterHash, mergeBookReading, ty
 import {BookReadingDelta} from '../../src/books/reading-delta';
 import {readingLeafHash} from '../../src/books/reading-hash';
 import {SqlBookStore} from '../../src/books/store';
+import {WatchCloudCodec} from '../../src/cloud/codec';
 import {canonical as canonicalRecord} from '../../src/cloud/records';
 import {watchAppVersion} from '../../src/core/app-version';
 import {initializeSchema} from '../../src/core/schema';
@@ -14,14 +15,19 @@ import {readReaderBody} from '../../src/reader/body-state';
 import {ImportedTextStore} from '../../src/reader/imported-text';
 import {deviceOrder} from '../../src/sync/saved-state';
 import {installBusinessRevision} from '../../src/sync-v2/business-revision';
+import {WatchBlockCache} from '../../src/sync-v3/block-cache';
 import {watchHlc} from '../../src/sync-v3/business-model';
 import {WatchV3Business} from '../../src/sync-v3/business-sync';
-import {readSyncV3PendingBookChapter} from '../../src/sync-v3/book-reader';
-import {canonical, context, randomOp, sealOp, utf8} from '../../src/sync-v3/crypto';
+import {createSyncV3ReaderKeyResolver, readSyncV3PendingBookChapter, WatchV3Books} from '../../src/sync-v3/book-reader';
+import {mergeBookShelf} from '../../src/sync-v3/book-shelf';
+import {encodeCatalogPage} from '../../src/sync-v3/catalog';
+import {canonical, concat, context, randomOp, sealOp, utf8} from '../../src/sync-v3/crypto';
 import {SyncV3Http, type Entity, type Status} from '../../src/sync-v3/http';
 import type {BookProgress} from '../../src/sync-v3/merge';
+import {SyncV3ReaderHttp} from '../../src/sync-v3/reader-http';
 import {WatchSyncV3Store} from '../../src/sync-v3/store';
 import {syncWatchV3Business} from '../../src/sync-v3/watch-runtime';
+import {blobIdentity, catalogGzip, cid, sealManifest, sealRecord, type BlobKind} from '../../src/sync-v3/wrc3';
 import {fixture as bleFixture} from '../sync/ble-v2-fixture';
 import {crypto} from './crypto-fixture';
 import goldenFixture from './golden-vectors-v3.json';
@@ -341,4 +347,211 @@ test('P2-B: SyncV3Http attaches X-WatchRSS-App-Version header on /sync/v3/* requ
   await defaultApi.directSend('GET', 'https://oss.example/blob', {'X-WatchRSS-App-Version': watchAppVersion, 'x-oss-meta': 'ok'});
   expect(seenHeaders[2]!['X-WatchRSS-App-Version']).toBeUndefined();
   expect(seenHeaders[2]!['x-oss-meta']).toBe('ok');
+});
+
+test('P0-shelf: mergeBookShelf works without SQLite JSON1 extension (no json_extract)', async () => {
+  const f = await bleFixture();
+  try {
+    const idRegistered = '1'.repeat(64);
+    const idDeleted = '2'.repeat(64);
+    const idIncomplete = '3'.repeat(64);
+    const idCloudOnly = '4'.repeat(64);
+    const idMalformed = '5'.repeat(64);
+
+    f.sql.run('INSERT INTO sync_books(book_id,fingerprint,chapter_count,state_json,registration_complete) VALUES(?,?,1,?,1)',
+      [idRegistered, 'a'.repeat(64), JSON.stringify({sourceUrl: 'https://watchrss.local/import-txt-novel/reg', deleted: false})]);
+    f.sql.run('INSERT INTO sync_books(book_id,fingerprint,chapter_count,state_json,registration_complete) VALUES(?,?,1,?,1)',
+      [idDeleted, 'b'.repeat(64), JSON.stringify({sourceUrl: 'https://watchrss.local/import-txt-novel/del', deleted: true})]);
+    f.sql.run('INSERT INTO sync_books(book_id,fingerprint,chapter_count,state_json,registration_complete) VALUES(?,?,1,?,0)',
+      [idIncomplete, 'c'.repeat(64), JSON.stringify({sourceUrl: 'https://watchrss.local/import-txt-novel/inc', deleted: false})]);
+    f.sql.run('INSERT INTO sync_books(book_id,fingerprint,chapter_count,state_json,registration_complete) VALUES(?,?,1,?,0)',
+      [idMalformed, 'd'.repeat(64), '{not-valid-json']);
+
+    const noJson1Db = {
+      query: async (statement: string, params: readonly unknown[] = []) => {
+        if (/\bjson_(?:extract|valid|type|object|array|each|tree|set|insert|replace|remove|patch|quote|group_array|group_object)\b/i.test(statement)) {
+          throw Error(`no such function: json_extract (code 1 SQLITE_ERROR) in "${statement}"`);
+        }
+        return f.db.query(statement, params);
+      },
+    };
+
+    const local = [
+      {id: '10', title: 'Local Registered', url: 'https://watchrss.local/import-txt-novel/reg'},
+      {id: '11', title: 'Local Deleted', url: 'https://watchrss.local/import-txt-novel/del'},
+      {id: '12', title: 'Local Incomplete', url: 'https://watchrss.local/import-txt-novel/inc'},
+      {id: '13', title: 'Regular RSS', url: 'https://example.com/feed.xml'},
+    ];
+    const cloud = [
+      {id: `sync3:${idRegistered}`, title: 'Cloud Registered', url: `https://watchrss.local/import-txt-novel/sync3-${idRegistered}`},
+      {id: `sync3:${idIncomplete}`, title: 'Cloud Incomplete', url: `https://watchrss.local/import-txt-novel/sync3-${idIncomplete}`},
+      {id: `sync3:${idCloudOnly}`, title: 'Cloud Only', url: `https://watchrss.local/import-txt-novel/sync3-${idCloudOnly}`},
+    ];
+
+    const merged = await mergeBookShelf(noJson1Db, local, cloud);
+    expect(merged.map(c => c.id)).toEqual([
+      '10',
+      '13',
+      `sync3:${idIncomplete}`,
+      `sync3:${idCloudOnly}`,
+    ]);
+  } finally { f.sql.close(); }
+});
+
+test('P2-B-e2e: legacy body_pending=1 book chapter reads end-to-end via Sync v3 WatchV3Books + createSyncV3ReaderKeyResolver', async () => {
+  const f = await bleFixture();
+  const textStore = new ImportedTextStore({stat: async () => ({file: false, size: 0}), read: async () => new Uint8Array()});
+  const bookId = 'f'.repeat(64);
+  const libId = '22222222-2222-4222-8222-222222222222';
+  const bookUrl = 'https://watchrss.local/import-txt-novel/t-real-bt-sync-r2-03';
+  const ch1Url = `${bookUrl}/chapter/1`;
+  try {
+    const headerLine = utf8(canonical({
+      format: 'watchrss-book', version: 1, title: 'T-REAL-BT-SYNC-R2-03',
+      chapterCount: 1, sourceUrl: bookUrl, kind: 'txt',
+    }) + '\n');
+    const ch1Line = utf8(canonical({
+      chapterIndex: 1, title: '第1章 测试章', contentText: '第1章真实正文内容', contentHtml: null, url: ch1Url,
+    }) + '\n');
+    const bodyPlain = concat(headerLine, ch1Line);
+    const catalogPlain = encodeCatalogPage([{
+      ordinal: 1, title: '第1章 测试章', byteOffset: headerLine.length, byteLength: ch1Line.length,
+    }], true);
+
+    async function packBlob(kind: BlobKind, plain: Uint8Array) {
+      const hash = await crypto.sha256(plain);
+      const identity = await blobIdentity(ctx, 1, kind, hash);
+      const compressed = kind === 'catalog';
+      const record = await sealRecord(ctx, 1, identity, 0, plain.length, plain, compressed ? catalogGzip(plain) : undefined);
+      const segmentCid = await cid(ctx, record);
+      const manifest = await sealManifest(ctx, 1, identity, {
+        version: 3, blobKind: kind, blobId: hex(identity.id), chunkCount: 1, chunkPlainSize: 65536,
+        chunksPerSegment: 8, compressed, plainSha256: hex(hash), plainTotalBytes: plain.length,
+        segments: [{cid: segmentCid, chunkStart: 0, chunkCount: 1, wireBytes: record.length,
+          ...(compressed ? {chunkWireLens: [record.length]} : {})}],
+      });
+      return {manifest, manifestCid: await cid(ctx, manifest), segment: record, segmentCid};
+    }
+
+    const bodyBlob = await packBlob('book_body', bodyPlain);
+    const catalogBlob = await packBlob('catalog', catalogPlain);
+    const blobs = new Map<string, Uint8Array>([
+      [bodyBlob.manifestCid, bodyBlob.manifest],
+      [bodyBlob.segmentCid, bodyBlob.segment],
+      [catalogBlob.manifestCid, catalogBlob.manifest],
+      [catalogBlob.segmentCid, catalogBlob.segment],
+    ]);
+
+    f.sql.run('INSERT INTO channels(id,url,title,created_at) VALUES(92,?,?,0)', [bookUrl, 'T-REAL-BT-SYNC-R2-03']);
+    f.sql.run('INSERT INTO articles(id,channel_id,title,content,description,link,dedup_key,fetched_at) VALUES(1902,92,?,?,?,?,?,0)',
+      ['第1章 测试章', null, 'preview', ch1Url, 'r2-03-ch-1']);
+    f.sql.run('INSERT INTO sync_books(book_id,fingerprint,chapter_count,state_json,registration_complete) VALUES(?,?,1,?,1)',
+      [bookId, 'e'.repeat(64), JSON.stringify({sourceUrl: bookUrl, deleted: false})]);
+    f.sql.run('INSERT INTO sync_book_aliases(book_id,chapter_index,article_id,item_id,url,channel_url) VALUES(?,1,?,1902,?,?)',
+      [bookId, 'r2-03-ch-1', ch1Url, bookUrl]);
+    f.sql.run("INSERT INTO article_register_state(article_id,item_id,body_pending,state_json,raw_json) VALUES('r2-03-ch-1',1902,1,'{}','{}')");
+
+    const v3Store = new WatchSyncV3Store(f.db, 'p2b-e2e', cipher, async () => { throw Error('unused'); });
+    const bookEnvelope = await sealOp(ctx, await randomOp(ctx, {
+      entityType: 'book', entityId: bookId, hlc: watchHlc(1000, auth.phoneDeviceId), keyVersion: 1,
+    }), {
+      bookId, title: 'T-REAL-BT-SYNC-R2-03', chapterCount: 1,
+      bodyManifestCid: bodyBlob.manifestCid, catalogCid: catalogBlob.manifestCid,
+      bodyFormat: 'watchrss-book-jsonl.v1', legacyBody: null,
+    });
+    await v3Store.stage(libId, '1', [{
+      envelope: {...bookEnvelope, revision: '1', lastSeq: '1', deleted: false},
+      payload: {
+        bookId, title: 'T-REAL-BT-SYNC-R2-03', chapterCount: 1,
+        bodyManifestCid: bodyBlob.manifestCid, catalogCid: catalogBlob.manifestCid,
+        bodyFormat: 'watchrss-book-jsonl.v1', legacyBody: null,
+      },
+    }], true);
+    await v3Store.replace(libId, '1');
+
+    const blobRequests: {cid: string; range?: string}[] = [];
+    const makeApi = () => new SyncV3ReaderHttp({
+      request: async req => {
+        const requestedCid = req.url.split('/blobs/')[1]!;
+        const rangeHeader = req.headers.Range;
+        blobRequests.push({cid: requestedCid, range: rangeHeader});
+        const wire = blobs.get(requestedCid);
+        if (!wire) return {status: 404, headers: {} as Record<string, string>, body: new Uint8Array()};
+        if (rangeHeader) {
+          const match = /^bytes=(\d+)-(\d+)$/.exec(rangeHeader)!;
+          const start = Number(match[1]), end = Number(match[2]);
+          return {
+            status: 206,
+            headers: {'content-range': `bytes ${start}-${end}/${wire.length}`} as Record<string, string>,
+            body: wire.subarray(start, end + 1),
+          };
+        }
+        return {status: 200, headers: {} as Record<string, string>, body: wire};
+      },
+    }, 'https://sync.example', async () => ({token: 'tok', deviceId: auth.watchDeviceId}));
+
+    const cacheFiles = new Map<string, Uint8Array>();
+    const makeBooks = (readKey: (version: number) => Promise<Uint8Array | undefined>) => new WatchV3Books(
+      {context: context(crypto, seed.accountId, readKey), api: makeApi(), store: v3Store},
+      async () => { throw Error('unexpected file host call'); },
+      new WatchBlockCache(f.db, {
+        read: async p => cacheFiles.get(p),
+        writeAtomic: async (p, b) => { cacheFiles.set(p, b.slice()); },
+        remove: async p => { cacheFiles.delete(p); },
+        size: async p => cacheFiles.get(p)?.length,
+      }, 'p2b-e2e'),
+      new WatchCloudCodec({} as never, {require() {}}),
+      auth.watchDeviceId,
+      async () => {},
+      () => {},
+    );
+
+    // 1) Regression check: un-bootstrapped key resolver (old bug) stops after 1st GET /blobs/{catalogCid} (200) -> failed
+    const brokenBooks = makeBooks(async () => undefined);
+    const broken = await readReaderBody(f.db, textStore, '1902', ch1Url, async () => null, 'preview',
+      itemId => readSyncV3PendingBookChapter(f.db, itemId, async () => brokenBooks));
+    expect(broken).toEqual({rawContent: '', readerBodyState: 'failed'});
+    expect(blobRequests).toEqual([{cid: catalogBlob.manifestCid, range: undefined}]);
+
+    // 2) Fixed path (warm heldKeys): returns defensive copy with 0 bootstrap calls and reads chapter end-to-end
+    blobRequests.length = 0;
+    const held = new Map<number, Uint8Array>([[1, new Uint8Array(accountKey)]]);
+    let bootstrapCount = 0;
+    const warmKey = createSyncV3ReaderKeyResolver({
+      userId: seed.accountId,
+      check: async () => {},
+      heldKey: v => held.get(v),
+      readVerifiedKey: async () => undefined,
+      bootstrapKeys: async () => { bootstrapCount++; },
+    });
+    const warmBooks = makeBooks(warmKey);
+    const restoredWarm = await readReaderBody(f.db, textStore, '1902', ch1Url, async () => null, 'preview',
+      itemId => readSyncV3PendingBookChapter(f.db, itemId, async () => warmBooks));
+    expect(bootstrapCount).toBe(0);
+    expect(restoredWarm.readerBodyState).toBeUndefined();
+    expect(restoredWarm.content).toBe('第1章真实正文内容');
+    expect(restoredWarm.contentBlocks).toEqual([{type: 'text', text: '第1章真实正文内容', style: 'body'}]);
+    expect(blobRequests.length).toBe(4);
+
+    // 3) Fixed path (cold start without heldKeys): bootstraps verified keys once and completes chapter read
+    cacheFiles.clear();
+    blobRequests.length = 0;
+    let verifiedKey: Uint8Array | undefined;
+    const coldKey = createSyncV3ReaderKeyResolver({
+      userId: seed.accountId,
+      check: async () => {},
+      heldKey: () => undefined,
+      readVerifiedKey: async (_u, v) => v === 1 ? verifiedKey : undefined,
+      bootstrapKeys: async () => {
+        bootstrapCount++;
+        verifiedKey = new Uint8Array(accountKey);
+      },
+    });
+    const coldBooks = makeBooks(coldKey);
+    const restoredCold = await readReaderBody(f.db, textStore, '1902', ch1Url, async () => null, 'preview',
+      itemId => readSyncV3PendingBookChapter(f.db, itemId, async () => coldBooks));
+    expect(bootstrapCount).toBe(1);
+    expect(restoredCold.readerBodyState).toBeUndefined();
+    expect(restoredCold.content).toBe('第1章真实正文内容');
+  } finally { f.sql.close(); }
 });

@@ -318,6 +318,26 @@ export function bindWatchV3Books(open: typeof opener) {
 }
 export const openWatchV3Books = async () => opener?.();
 
+export function createSyncV3ReaderKeyResolver(options: {
+  userId: string;
+  check: () => Promise<unknown>;
+  heldKey: (version: number) => Uint8Array | undefined;
+  readVerifiedKey: (userId: string, version: number) => Promise<Uint8Array | undefined>;
+  bootstrapKeys: () => Promise<void>;
+}) {
+  let pendingBootstrap: Promise<void> | undefined;
+  return async (version: number): Promise<Uint8Array | undefined> => {
+    await options.check();
+    const held = options.heldKey(version);
+    if (held) return new Uint8Array(held);
+    const verified = await options.readVerifiedKey(options.userId, version);
+    if (verified) return verified;
+    await (pendingBootstrap ??= options.bootstrapKeys().finally(() => { pendingBootstrap = undefined; }));
+    await options.check();
+    return options.readVerifiedKey(options.userId, version);
+  };
+}
+
 /** Allow legacy v2 body_pending chapters to fall back to Sync v3 on-demand reads when v3 is active. */
 export async function readSyncV3PendingBookChapter(
   db: {query(sql: string, params?: readonly unknown[]): Promise<Record<string, unknown>[]>},

@@ -1,7 +1,7 @@
 import {projectionSql} from '../sync-v2/host';
 import {isLibraryOwnerMismatch} from '../account/store';
 import {canMigrateOnWatch} from '../sync-v3/migration';
-import {bindWatchV3Books, WatchV3Books} from '../sync-v3/book-reader';
+import {bindWatchV3Books, createSyncV3ReaderKeyResolver, WatchV3Books} from '../sync-v3/book-reader';
 import type {WatchBlockCache} from '../sync-v3/block-cache';
 import {WatchCloudCodec} from './codec';
 import {uuidAccount} from '../sync-v3/crypto';
@@ -9,7 +9,7 @@ import {createWatchSyncV3,type WatchV3Runtime} from '../sync-v3/watch-runtime';
 import {SyncV3ReaderHttp} from '../sync-v3/reader-http';
 import {SyncV3Http} from '../sync-v3/http';
 import type {CloudHostRequest} from './host-ports';
-import {utf8Encode} from './types';
+import {utf8Encode,type HttpTransport} from './types';
 import {bindWrb3} from '../sync-v3/bluetooth-binding';
 import {createSignal} from 'solid-js';
 import {withAccountLease} from '../account/lease';
@@ -154,17 +154,32 @@ function start(){
    const ports=createCloudHostPorts(request,{require:requireCurrent});
    const transport=createCloudTransport(request,{require:requireCurrent},{callTimeoutMs:30_000});
    const tokens=new WatchTokenManager(summaryAccountStore,{backendBaseUrl:account.backendBaseUrl,transport,appVersion:watchAppVersion});
-   const cloudKeys=ports.foundation(account.userId,deviceId,transport,{baseUrl:account.backendBaseUrl,accessToken:account.watchDeviceToken}).keys;
    const backendOrigin=account.backendBaseUrl.replace(/\/+$/,'');
-   const v3=createWatchSyncV3({account,deviceId,host:request,guard:{require:requireCurrent},session:current,
-    transport:{request:async req=>{
-     if(!req.url.startsWith(backendOrigin+'/')||!Object.keys(req.headers).some(k=>k.toLowerCase()==='authorization'))
-      return transport.request(req);
-     const latest=await current();
-     const fresh=latest.watchRefreshToken?await tokens.freshAccount():latest;
+   const authedTransport:HttpTransport={request:async req=>{
+    if(!req.url.startsWith(backendOrigin+'/')||!Object.keys(req.headers).some(k=>k.toLowerCase()==='authorization'))
+     return transport.request(req);
+    const latest=await current();
+    const fresh=latest.watchRefreshToken?await tokens.freshAccount():latest;
+    await current();
+    return transport.request({...req,headers:{...req.headers,Authorization:'Bearer '+fresh.watchDeviceToken}});
+   }};
+   const foundation=ports.foundation(account.userId,deviceId,authedTransport,{baseUrl:account.backendBaseUrl,accessToken:account.watchDeviceToken,appVersion:watchAppVersion,assertCurrent:async()=>{await current();}});
+   const cloudKeys=foundation.keys;
+   const readReaderKey=createSyncV3ReaderKeyResolver({
+    userId:account.userId,
+    check:current,
+    heldKey:version=>heldKeys.get(version),
+    readVerifiedKey:(userId,version)=>cloudKeys.accountKey(userId,version),
+    bootstrapKeys:async()=>{
+     const bootstrap=await foundation.client.bootstrap();
      await current();
-     return transport.request({...req,headers:{...req.headers,Authorization:'Bearer '+fresh.watchDeviceToken}});
-    }},key:async version=>{await current();return cloudKeys.accountKey(account.userId,version);}},SyncV3ReaderHttp);
+     const device=bootstrap.devices.find(d=>d.deviceId===deviceId);
+     await cloudKeys.acceptBootstrap(account.userId,deviceId,bootstrap.keyEnvelopes,bootstrap,
+      device?.attestation&&device.attestationKeyVersion?{keyVersion:device.attestationKeyVersion,mac:device.attestation}:undefined);
+    },
+   });
+   const v3=createWatchSyncV3({account,deviceId,host:request,guard:{require:requireCurrent},session:current,
+    transport:authedTransport,key:readReaderKey},SyncV3ReaderHttp);
    if(readerTransport?.scope===scope)v3.api.setBlobTransport(readerTransport.caps);
    else void v3.api.status().then(meta=>{
     if(meta.accountId===account.userId.toLowerCase()&&meta.blobTransport&&identity===scope){
