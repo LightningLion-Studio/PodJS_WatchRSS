@@ -97,6 +97,7 @@ export class LibrarySyncSession {
  private peerCapabilities:ProbeCapabilities={};
  private domainVector?:AckedStateVector;
  private domainPeer?:string;
+ private accountCompletedInSession=false;
  private extensionCapabilities(){const all={...this.options.handleAction?.capabilities,...this.options.capabilities};return Object.fromEntries(["supportsDomainFastPathV2","supportsBookSyncV1","supportsBookReadingDeltaV1","supportsNoteManifestV2","supportsNoteAssetInventory","supportsRssCanonicalIds","supportsFullMetadataOnlyArticles","supportsTokenUsageCursor"].filter(k=>all[k as keyof ProbeCapabilities]!==undefined).map(k=>[k,all[k as keyof ProbeCapabilities]===true]));}
  private capabilities(request:JsonObject){if(request.supportsDomainFastPathV2!==undefined){if(request.supportsDomainFastPathV2===true){const id=trim(string(request.deviceId));if(!id||id.length>512)throw Error('invalid_domain_peer');if(this.domainPeer&&this.domainPeer!==id)throw Error('domain_peer_changed');this.domainPeer=id;}else{this.domainVector?.abort();this.domainVector=undefined;this.domainPeer=undefined;}}for(const key of ["supportsDomainFastPathV2","supportsBookSyncV1","supportsBookReadingDeltaV1","supportsRssCanonicalIds","supportsFullMetadataOnlyArticles"] as const)if(request[key]!==undefined)this.peerCapabilities[key]=request[key]===true;this.repository.configurePeer?.(trim(string(request.deviceId))||"phone",this.peerCapabilities);}
  private async domainAction(request:JsonObject,persistent:boolean,localId:string):Promise<JsonObject>{
@@ -111,6 +112,7 @@ export class LibrarySyncSession {
    if(Object.keys(roots).length||Object.keys(known).length)this.options.binary?.business?.(this.actionContext);
    this.domainVector?.abort();this.domainVector=await this.options.handleAction.domainVectors.open(this.domainPeer,DOMAIN_FAST_PATH_PROFILE);
    const result=await this.timed('domains.summary.prepared',()=>this.domainVector!.summary(roots,known,projectionVersions));
+   if(this.accountCompletedInSession)this.domainVector.completed('account');
    this.log.event('domains.summary.complete',{rootCount:Object.keys(result.roots).length,skipCount:result.skipDomains.length});return {...base,...result};
   }
   if(request.phase!=='commit'||!this.domainVector||typeof request.windowId!=='string'||!Array.isArray(request.completedDomains)||request.completedDomains.some(d=>typeof d!=='string'))throw Error('invalid_domain_window');
@@ -119,6 +121,7 @@ export class LibrarySyncSession {
   this.log.event('domains.commit.complete',{committedCount:result.committedDomains.length,retryCount:result.retryDomains.length});return {...base,...result};
  }
  private domainCompleted(request:JsonObject,response:JsonObject,libraryApplied:boolean){
+  if(request.action==='syncAccount')this.accountCompletedInSession=true;
   if(!this.domainVector)return;
   if(libraryApplied&&request.action==='syncLibrary'&&(!request.libraryMode||request.libraryMode==='merge'))this.domainVector.completed('library');
   if(request.action==='syncBooks'&&request.phase==='manifest'&&Array.isArray(response.missingBookIds)&&response.missingBookIds.length===0)this.domainVector.completed('books');
