@@ -76,7 +76,7 @@ export function watchBookSyncAction(
  intake:LocalTransferIntake,
 ){
  const sessions=new WeakMap<object,{account:string;projection:string|null}>();
- return async(request:JsonObject,session?:object,afterAck?:AfterReadingAck,cancel?:SqlCancellationCheck)=>{
+ return async(request:JsonObject,session?:object,afterAck?:AfterReadingAck,cancel?:SqlCancellationCheck,streamLegacyBook=false)=>{
   const repository=await getRepository();cancel?.();
   if(!SYNC_V2_PRODUCT.syncV2||request.phase==='pull')return repository.syncBooks(request,session,afterAck,undefined,cancel);
   const epoch=accountStore.librarySessionGeneration?.(),account=await accountStore.read();
@@ -109,7 +109,7 @@ export function watchBookSyncAction(
      cancel?.();await commit();
     });
    }):afterAck;
-   return repository.syncBooks(request,session,defer,write,cancel,stamp);
+   return repository.syncBooks(request,session,defer,write,cancel,stamp,streamLegacyBook);
   });
  };
 }

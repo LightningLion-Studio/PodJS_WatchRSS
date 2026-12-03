@@ -329,7 +329,7 @@ export class BinaryBooks {
   // The durable, whole-object-verified assembly is now the recovery source.
   for(const oid of m.segmentObjectIds)await this.removeArtifact(job,oid);
   try{
-   const install=()=>repo.installBinaryPackage(info,state,stagedKey,visit=>importBookPackage(this.files,info,state,visit,this.work),
+   const install=async()=>{await repo.installBinaryPackage(info,state,stagedKey,visit=>importBookPackage(this.files,info,state,visit,this.work),
     async()=>{
      boundary.check?.();
      await (boundary.transaction??(statements=>this.store.db.transaction(statements)))([...boundary.before,
@@ -337,7 +337,7 @@ export class BinaryBooks {
      boundary.check?.();
      if(info.path!==published)await this.files.durableCommit(info.path,published,info.size,info.sha256);
      return {...info,path:published};
-    },pagedBookBoundary(this.store.db,[...key,d.objectId],boundary));
+    },pagedBookBoundary(this.store.db,[...key,d.objectId],boundary));};
    if(this.intake){
     const full=await repo.transferState(id);
     if(!full)fail('BUSINESS_REJECTED');

@@ -77,7 +77,11 @@ const offsets:number[]=[];
 const [readerActive,setReaderActive]=createSignal(true),[keepAwake,setKeepAwake]=createSignal(false);
 const [readerFontSize,setReaderFontSize]=createSignal(16);
 const [pageMode,setPageMode]=createSignal(!scrollSaveMode&&(process.env.PAGE_MODE==='1'||progressMode));
-if(progressMode)kv.set(progressiveReaderKey,'true');
+if(progressMode){
+ const {debugGate}=await import('../../src/debug/gate.ts');
+ await debugGate.initialize(async()=>({debugBuild:true}));
+ kv.set(progressiveReaderKey,'true');
+}
 type Progress=import('../../src/reader/types').ReadingProgress;
 const saved:Progress[]=[];
 const start={offset:0,progress:.85,updatedAt:100,textAnchor:{character:Math.round(longText.length*.85),fraction:0}};

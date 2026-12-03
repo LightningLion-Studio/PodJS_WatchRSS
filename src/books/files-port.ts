@@ -34,7 +34,7 @@ export function createBookFiles(host:BookFileRequest,hashBytes:(b:Uint8Array)=>P
    }
    const stat=await host<{file:boolean}>('file.stat',{path:target});
    deadline?.check();
-   const result=await host<BookFileInfo>('file.commit',{path:path(info.path),target,expectedSize:info.size,expectedSha256:info.sha256,expectedTargetSha256:stat.file?repairTargetSha256??info.sha256:null});
+   const result=await host<BookFileInfo>('file.commit',{path:path(info.path),target,expectedSize:info.size,expectedSha256:info.sha256,syncDirectory:true,expectedTargetSha256:stat.file?repairTargetSha256??info.sha256:null});
    if(result.path!==target||result.size!==info.size||result.sha256!==info.sha256)throw Error('book_file_commit_invalid');
    return result;
   },

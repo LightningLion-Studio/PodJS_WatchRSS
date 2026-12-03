@@ -21,7 +21,7 @@ import {SqlDomainDefinitions,projectionGuard} from './domain-definitions';
 import {LibraryProjectionCache,PROJECTION_EVENT_RETENTION} from './projection-cache';
 import type {AfterReadingAck} from '../books/reading-delta';
 import type {BookState,BookReading} from '../books/protocol';
-import {BookSyncActions} from '../books/actions';
+import {BookSyncActions,type ScanBookPackage} from '../books/actions';
 import type {BookFileInfo} from '../books/files';
 import {stableArticleId} from './local-manifest';
 import {libraryInventory} from './library-inventory';
@@ -634,9 +634,9 @@ export class SqlLibraryCloudRepository extends SqlLibraryBodyRepository implemen
  * cloud workers use the same book store without linking its wire handlers. */
 export class SqlLibrarySessionRepository extends SqlLibraryCloudRepository {
  private readonly bookActions?:BookSyncActions;
- constructor(db:SqlDatabase,ports:SqlLibraryRepositoryPorts){
+ constructor(db:SqlDatabase,ports:SqlLibraryRepositoryPorts,scanBook?:ScanBookPackage){
   super(db,ports);
-  if(this.books)this.bookActions=new BookSyncActions(this.db,this.books);
+  if(this.books)this.bookActions=new BookSyncActions(this.db,this.books,scanBook);
  }
  /** Prepared after native metadata so the recovered original and its body
   * witness become visible together under the same recovery SQL commit. */
@@ -665,5 +665,5 @@ export class SqlLibrarySessionRepository extends SqlLibraryCloudRepository {
    {sql:`UPDATE article_register_state SET body_pending=0,materialized_json=?||COALESCE((SELECT fetched_at FROM articles WHERE id=${item}),0)||? WHERE article_id=?`,params:[JSON.stringify(signature.slice(0,7)).slice(0,-1)+',',id,','+JSON.stringify(signature.slice(8)).slice(1),id]},
   ];
  }
- syncBooks(request:import('./protocol').JsonObject,session?:object,afterAck?:AfterReadingAck,check?:import('../sync-v2/local-transfer-intake').LocalTransferWrite,cancel?:SqlCancellationCheck,readingFence?:string){return this.run(async()=>{if(!this.bookActions)throw Error('book_sync_unavailable');await this.migrate();return this.bookActions.apply(request,session,afterAck?commit=>afterAck(()=>this.run(commit)):undefined,check,cancel,readingFence);});}
+ syncBooks(request:import('./protocol').JsonObject,session?:object,afterAck?:AfterReadingAck,check?:import('../sync-v2/local-transfer-intake').LocalTransferWrite,cancel?:SqlCancellationCheck,readingFence?:string,streamLegacyBook=false){return this.run(async()=>{if(!this.bookActions)throw Error('book_sync_unavailable');await this.migrate();return this.bookActions.apply(request,session,afterAck?commit=>afterAck(()=>this.run(commit)):undefined,check,cancel,readingFence,streamLegacyBook);});}
 }

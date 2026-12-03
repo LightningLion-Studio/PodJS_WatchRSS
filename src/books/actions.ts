@@ -9,18 +9,36 @@ import {SqlBookStore} from './store';
 import {readStoredBookState} from './stored-state';
 import {validateBook,validateBookReading,BOOK_CHUNK_SIZE,BOOK_MAX_PACKAGE_BYTES,type BookReading,type BookState} from './protocol';
 import type {BookFileInfo} from './files';
+import {ResumeError} from '../sync/library-binary/wire';
+import type {importBookPackage} from '../sync/library-binary/book-import';
 import type {LocalTransferWrite} from '../sync-v2/local-transfer-intake';
 import type {SourceRecord} from '../sync-v2/store';
 import {canonicalLegacy,digest} from '../sync-v2/protocol';
 const hex=/^[a-f0-9]{64}$/;
 const integer=(v:unknown,min=0,max=Number.MAX_SAFE_INTEGER):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=min&&v<=max;
 const requireThat=(ok:unknown)=>{if(!ok)throw Error('book_request_invalid');};
+function legacySyntaxFailure(error:unknown):boolean {
+ if(error instanceof SyntaxError)return true;
+ if(!(error instanceof Error))return false;
+ const code='code' in error?error.code:undefined;
+ if(error instanceof ResumeError&&['PROTOCOL','BUSINESS'].includes(String(error.wire().class)))return true;
+ return [code,error.message].some(value=>typeof value==='string'&&
+  /^(INVALID_FRAME|BUSINESS_REJECTED|HASH_MISMATCH|book_package_invalid|book_sync_invalid|invalid_argument)$/i.test(value));
+}
+// Preserve received parts only for interruption or storage failures that can recover.
+function retryableBookInstallFailure(error:unknown):boolean{
+ if(!(error instanceof Error))return false;
+ const code='code' in error?error.code:undefined;
+ return [code,error.message].some(value=>typeof value==='string'&&
+  /^(?:LOCAL_IO|STORAGE_PRESSURE|EIO|ENOSPC|EDQUOT|EBUSY|EAGAIN|EINTR|SQLITE_BUSY|SQLITE_LOCKED|SQLITE_FULL|SQLITE_IOERR|io_error|database is locked|database or disk is full|AUTH_REVOKED|USER_CANCELLED|JOB_CANCELLED|cancelled|book_library_changed_during_staging)(?:$|[:_])/i.test(value));
+}
+export type ScanBookPackage=(info:BookFileInfo,state:BookState,visit:Parameters<typeof importBookPackage>[3],check?:SqlCancellationCheck)=>Promise<void>;
 export class BookSyncActions {
  private readonly fallback={};private pages=new WeakMap<object,BookReading[]>();
  private delta:BookReadingDelta;
  private partsReady?:Promise<void>;
- constructor(private db:SqlDatabase,private store:SqlBookStore){this.delta=new BookReadingDelta(db,store);}
- async apply(request:JsonObject,session:object=this.fallback,afterAck?:AfterReadingAck,check?:LocalTransferWrite,cancel?:SqlCancellationCheck,readingFence?:string):Promise<JsonObject>{
+ constructor(private db:SqlDatabase,private store:SqlBookStore,private scanBook?:ScanBookPackage){this.delta=new BookReadingDelta(db,store);}
+ async apply(request:JsonObject,session:object=this.fallback,afterAck?:AfterReadingAck,check?:LocalTransferWrite,cancel?:SqlCancellationCheck,readingFence?:string,streamLegacyBook=false):Promise<JsonObject>{
   requireThat(request.version===1&&typeof request.deviceId==='string'&&request.deviceId.length>0&&request.deviceId.length<=512);
   const base={success:true,action:'syncBooks',version:1,phase:request.phase},db=cancellableSql(this.db,cancel);
   const protect=async(records:SourceRecord[],file?:BookFileInfo)=>{
@@ -69,11 +87,13 @@ export class BookSyncActions {
   requireThat(request.phase==='body'&&typeof request.packageSha256==='string'&&hex.test(request.packageSha256)&&typeof request.fingerprint==='string'&&hex.test(request.fingerprint)&&integer(request.byteCount,1,BOOK_MAX_PACKAGE_BYTES)&&integer(request.chunkCount,1)&&request.chunkCount===Math.ceil(Number(request.byteCount)/BOOK_CHUNK_SIZE)&&integer(request.chunkIndex,0,Number(request.chunkCount)-1)&&typeof request.dataBase64==='string'&&request.dataBase64.length<=87384);
   const row=(await this.db.query('SELECT fingerprint FROM sync_books WHERE book_id=?',[id as string]))[0];requireThat(row?.fingerprint===request.fingerprint);const data=base64ToBytes(request.dataBase64 as string),expected=Math.min(BOOK_CHUNK_SIZE,Number(request.byteCount)-Number(request.chunkIndex)*BOOK_CHUNK_SIZE);requireThat(data.length===expected&&bytesToBase64(data)===request.dataBase64);
   const key=[id as string,request.packageSha256 as string] as const,index=Number(request.chunkIndex);
-  const protectPackage=async(file:BookFileInfo)=>{
-   if(!check)return;
+  const packageState=async()=>{
    const state=await this.store.transferState(key[0]);
    requireThat(state&&!state.deleted&&state.fingerprint===request.fingerprint);
-   await protect([{kind:'book',logicalId:key[0],value:state!}],file);
+   return state!;
+  };
+  const protectPackage=async(file:BookFileInfo)=>{
+   if(check)await protect([{kind:'book',logicalId:key[0],value:await packageState()}],file);
   };
   const committed=await this.store.package(key[0]);
   if(committed&&committed.sha256===key[1]&&committed.size===request.byteCount){
@@ -106,19 +126,42 @@ export class BookSyncActions {
   requireThat(integer(received,1,Number(request.chunkCount)));
   if(received!==request.chunkCount)return {...base,received:true,complete:false,applied:0};
   const parts=await querySyncPages(this.db,'SELECT * FROM sync_book_parts WHERE book_id=? AND package_sha256=? ORDER BY chunk_index',key);
-  requireThat(parts.length===request.chunkCount&&parts.every((r,i)=>Number(r.chunk_index)===i&&matches(r)));
-  const info=await this.store.ports.files.combine(parts.map(r=>String(r.path)),BOOK_MAX_PACKAGE_BYTES);
+  let info:BookFileInfo|undefined;
+  let applied:number;
   try{
-   let applied:number;
    try{
-    requireThat(info.size===request.byteCount&&info.sha256===key[1]);
-    await protectPackage(info);
-    applied=await this.store.installPackage(info,key[0],undefined,false,cancel,undefined,check?.bodyReceipt?.({kind:'book',logicalId:key[0],sha256:info.sha256}));
+    requireThat(parts.length===request.chunkCount&&parts.every((r,i)=>Number(r.chunk_index)===i&&matches(r)));
+    const combined=await this.store.ports.files.combine(parts.map(r=>String(r.path)),BOOK_MAX_PACKAGE_BYTES);
+    info=combined;
+    requireThat(combined.size===request.byteCount&&combined.sha256===key[1]);
+    await protectPackage(combined);
+    const receipt=check?.bodyReceipt?.({kind:'book',logicalId:key[0],sha256:combined.sha256})??[];
+    const scan=this.scanBook;
+    if(streamLegacyBook&&scan&&combined.size>BOOK_CHUNK_SIZE){
+     const state=await packageState();
+     const stageKey='legacy-stream:'+combined.sha256;
+     try{
+      const count=await this.store.installBinaryPackage(combined,state,stageKey,
+       visit=>scan(combined,state,visit,cancel),
+       ()=>this.store.ports.files.publish(combined,key[0]),
+       {check:cancel,before:[],after:()=>[]},undefined,receipt);
+      if(typeof count!=='number')throw Error('book_request_invalid');
+      applied=count;
+     }catch(error){
+      cancel?.();
+      if(!legacySyntaxFailure(error))throw error;
+      await db.execute('DELETE FROM sync_book_stage WHERE book_id=? AND package_sha256=?',[key[0],stageKey]);
+      applied=await this.store.installPackage(combined,key[0],undefined,false,cancel,undefined,receipt);
+     }
+    }else applied=await this.store.installPackage(combined,key[0],undefined,false,cancel,undefined,receipt);
+   }catch(error){
+    cancel?.();
+    if(!retryableBookInstallFailure(error))await this.discard(key,parts,false,db);
+    throw error;
    }
-   catch(error){if(/book_request_invalid|book_package_|book_sync_invalid/.test(String(error)))await this.discard(key,parts,false,db);throw error;}
    await this.discard(key,parts,true,db);
    return {...base,received:true,complete:true,applied};
-  }finally{await this.store.ports.files.remove(info.path);}
+  }finally{if(info)await this.store.ports.files.remove(info.path);}
  }
  private preparePartReceipts(){
   return this.partsReady??=(async()=>{

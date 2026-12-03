@@ -1,3 +1,4 @@
+import {truncateNoteTitle} from '../notes/title-unicode';
 import {cpuSort} from '@podjs/framework/cpu-work';
 import {lengthPrefixFields} from '@podjs/framework/crypto';
 import {encodeUtf8} from '@podjs/framework/bytes';
@@ -11,6 +12,7 @@ const hex=/^[a-f0-9]{64}$/;
 function check(yes:unknown):asserts yes {if(!yes)throw Error('book_sync_invalid');}
 const integer=(v:unknown,min=0,max=Number.MAX_SAFE_INTEGER)=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=min&&v<=max;
 export const normalizeBookText=(text:string)=>text.replace(/\r\n?/g,'\n');
+export const bookChapterTitle=(title:string)=>title.length<=1000?title:truncateNoteTitle(title,1000);
 const lpFields=(fields:readonly (string|number)[])=>lengthPrefixFields(fields.map(s=>encodeUtf8(String(s),'question')));
 const lp=(...fields:(string|number)[])=>lpFields(fields);
 export function chapterHash(index:number,title:string,text:string,sha:BookHash){check(integer(index,1,BOOK_MAX_CHAPTERS));return sha(lp('watchrss/book/chapter/v1',index,normalizeBookText(title),normalizeBookText(text)));}

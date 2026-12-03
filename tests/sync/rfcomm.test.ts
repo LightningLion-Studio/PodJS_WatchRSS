@@ -3,7 +3,10 @@ import {RfcommLibraryListener,HostSyncByteStream,WATCH_RSS_RFCOMM_UUID,WATCH_RSS
 import {encodeFrame,FrameDecoder,type JsonObject} from '../../src/sync/protocol.ts';
 import type {LibrarySessionRepository} from '../../src/sync/session.ts';
 const operation=<T>(value:T)=>({result:Promise.resolve(value),cancel(){}});
-function setup(request:JsonObject={action:'syncLibrary',phase:'probe',version:14}){const chunks=[encodeFrame(request),encodeFrame({action:'ack',success:true,phase:'applied',applied:true})];let offset=0;const closed=new Set<string>(),listenCalls:unknown[]=[],sent:JsonObject[]=[],decoder=new FrameDecoder();
+function setup(request:JsonObject={action:'syncLibrary',phase:'probe',version:14},followup?:JsonObject|JsonObject[]){
+ const ack={action:'ack',success:true,phase:'applied',applied:true};
+ const actions=followup?(Array.isArray(followup)?followup:[followup]):[];
+ const chunks=[request,ack,...actions.flatMap(action=>[action,ack])].map(frame=>encodeFrame(frame));let offset=0;const closed=new Set<string>(),listenCalls:unknown[]=[],sent:JsonObject[]=[],decoder=new FrameDecoder();
  const ports:RfcommPorts={radio:{requestPermission:()=>operation("granted" as const),status:async()=>({available:true,permission:'granted',enabled:true}),listen:(name,uuid)=>{listenCalls.push([name,uuid]);return operation({id:'listener-1'});},accept:()=>operation({id:'stream-1',remoteName:'Phone',remoteAddress:'fixture'}),close:async id=>{closed.add(id);return {closed:true};}},streams:{read:(_id,max)=>{const head=chunks[0];if(!head)return operation({eof:true,dataBase64:''});const bytes=head.slice(offset,offset+Math.min(max,7));offset+=bytes.length;if(offset===head.length){chunks.shift();offset=0;}return operation({eof:false,dataBase64:Buffer.from(bytes).toString('base64')});},write:(_id,bytes)=>{sent.push(...decoder.push(bytes));return operation({written:bytes.length});},close:async id=>{closed.add(id);return {closed:true};}}};
  const repository={deviceId:async()=>'watch'} as LibrarySessionRepository;return {ports,closed,listenCalls,sent,listener:new RfcommLibraryListener(repository,ports)};
 }
@@ -95,5 +98,128 @@ test('RFCOMM selects WRB3 only for a mutually supported probe and detaches after
   expect(result[0].ack?.applied).toBe(true);
   expect(f.sent[0].syncV3).toEqual(offered);
   expect(f.closed).toEqual(new Set(['listener-1','stream-1']));
+ }
+});
+
+test('cache-only WRB3 offer leaves book sync on the legacy connection',async()=>{
+ const f=setup({
+  action:'syncLibrary',phase:'probe',version:14,deviceId:'old-phone',
+  supportsBookSyncV1:true,supportsPersistentSession:true,requestPersistentSession:true,
+  syncV3:{version:3,framing:'WRB3',maxChunkWireBytes:65616},
+ },{action:'syncSession',phase:'complete',version:14});
+ await f.listener.start({capabilities:{supportsBookSyncV1:true}});
+ expect(f.sent[0]).toMatchObject({success:true,supportsBookSyncV1:true,persistentSessionAccepted:true});
+ expect(f.sent[0]).not.toHaveProperty('syncV3');
+ expect(f.sent[1]).toMatchObject({success:true,action:'syncSession',phase:'complete'});
+});
+
+test('optional BLE cloud decisions intersect the peer probe capabilities',async()=>{
+ for(const [local,remote] of [[false,true],[true,false],[true,true]] as const){
+  const f=setup({
+   action:'syncLibrary',phase:'probe',version:14,deviceId:'phone',
+   ...(remote?{
+    supportsNotePartsV1:true,supportsLegacyChunkResumeV1:true,
+    syncOperationId:'ed744ffe-d8f3-4ab8-932b-ad53fbf9acba',
+   }:{}),
+  });
+  let reads=0;
+  await f.listener.start({
+   capabilities:{supportsNotePartsV1:true,supportsLegacyChunkResumeV1:true},
+   readBleFeatures:()=>{reads++;return {noteParts:local,chunkResume:local,syncOperation:local};},
+  });
+  expect(reads).toBe(remote?1:0);
+  for(const capability of ['supportsNotePartsV1','supportsLegacyChunkResumeV1','supportsSyncOperationV1']){
+   expect(f.sent[0]?.[capability]===true).toBe(local&&remote);
+  }
+ }
+});
+
+test('plain RFCOMM session summaries discard book bodies in both directions',async()=>{
+ const base={action:'syncBooks',deviceId:'phone',version:1,bookId:'a'.repeat(64)};
+ const secret='Qk9EWQ==';
+ const f=setup({
+  action:'syncLibrary',phase:'probe',version:14,deviceId:'phone',
+  supportsPersistentSession:true,requestPersistentSession:true,supportsBookSyncV1:true,
+ },[{...base,phase:'body',dataBase64:secret,chunkIndex:0},
+  {...base,phase:'body',dataBase64:secret,chunkIndex:1},
+  {...base,phase:'pull',chunkIndex:0},
+  {action:'syncSession',phase:'complete',version:14}]);
+ const summaries:unknown[]=[];
+ const result=await f.listener.start({
+  capabilities:{supportsBookSyncV1:true},
+  readBleFeatures:()=>({noteParts:false,chunkResume:false,syncOperation:false}),
+  handleAction:async request=>request.phase==='pull'?{...base,phase:'body',success:true,dataBase64:secret}:
+   {...base,phase:'body',success:true,complete:request.chunkIndex===1},
+  onActionCompleted:value=>summaries.push(value),
+ });
+ expect(f.sent.some(reply=>reply.dataBase64===secret)).toBe(true);
+ expect(result.filter(entry=>entry.request.action==='syncBooks')).toHaveLength(1);
+ expect(JSON.stringify(result)).not.toContain(secret);
+ expect(JSON.stringify(summaries)).not.toContain(secret);
+});
+
+test('reader resume flags cannot bypass the connection probe',async()=>{
+ const base={action:'syncReader',version:1,deviceId:'phone'};
+ const f=setup({
+  action:'syncLibrary',phase:'probe',version:14,deviceId:'phone',
+  supportsPersistentSession:true,requestPersistentSession:true,
+ },[{...base,phase:'pushResource',supportsLegacyChunkResumeV1:true},
+  {...base,phase:'missingResourceChunks'},
+  {action:'syncSession',phase:'complete',version:14}]);
+ let handled=0;
+ await f.listener.start({
+  capabilities:{supportsLegacyChunkResumeV1:true},
+  readBleFeatures:()=>({noteParts:false,chunkResume:true,syncOperation:false}),
+  handleAction:async()=>{handled++;return {success:true};},
+ });
+ expect(handled).toBe(0);
+ expect(f.sent.slice(1,3).map(frame=>frame.errorCode)).toEqual([
+  'legacy_chunk_resume_not_negotiated','legacy_chunk_resume_not_negotiated',
+ ]);
+});
+
+test('a background configuration change takes effect on the next connection',async()=>{
+ const request={action:'syncLibrary',phase:'probe',version:14,deviceId:'phone',
+  supportsPersistentSession:true,requestPersistentSession:true,supportsNotePartsV1:true};
+ const complete={action:'syncSession',phase:'complete',version:14};
+ let cached=false,reads=0;
+ const options={
+  capabilities:{supportsNotePartsV1:true},
+  readBleFeatures:()=>{reads++;return {noteParts:cached,chunkResume:false,syncOperation:false};},
+ };
+ const first=setup(request,[request,complete]);
+ const write=first.ports.streams.write;
+ first.ports.streams.write=(id,bytes)=>{
+  const result=write(id,bytes);
+  if(first.sent.length===1)cached=true;
+  return result;
+ };
+ await first.listener.start(options);
+ expect(first.sent.slice(0,2).map(reply=>reply.supportsNotePartsV1===true)).toEqual([false,false]);
+ expect(reads).toBe(2);
+ const next=setup(request,complete);
+ await next.listener.start(options);
+ expect(next.sent[0]?.supportsNotePartsV1).toBe(true);
+ expect(reads).toBe(3);
+});
+
+test('the ordinary book action receives the streaming gate only after mutual chunk-resume negotiation',async()=>{
+ for(const [local,remote] of [[false,true],[true,false],[true,true]] as const){
+  const f=setup({
+   action:'syncLibrary',phase:'probe',version:14,deviceId:'phone',
+   supportsBookSyncV1:true,...(remote?{supportsLegacyChunkResumeV1:true}:{}),
+   supportsPersistentSession:true,requestPersistentSession:true,
+  },[{action:'syncBooks',phase:'body',version:1,deviceId:'phone'},
+   {action:'syncSession',phase:'complete',version:14}]);
+  let enabled:boolean|undefined;
+  await f.listener.start({
+   capabilities:{supportsBookSyncV1:true,supportsLegacyChunkResumeV1:true},
+   readBleFeatures:()=>({noteParts:false,chunkResume:local,syncOperation:false}),
+   handleAction:async(_request,_diag,context)=>{
+    enabled=context?.legacyChunkResume?.();
+    return {success:true,complete:true};
+   },
+  });
+  expect(enabled).toBe(local&&remote);
  }
 });

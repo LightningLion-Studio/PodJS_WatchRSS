@@ -160,18 +160,18 @@ export class BodyJsonReader {
   await this.ws();if(await this.peek())fail('BUSINESS_REJECTED');
   return result;
  }
- async line():Promise<string>{
+ async line(limit=65536):Promise<string>{
   let line='';
   while(await this.more()){
    const newline=this.input.indexOf('\n',this.at);
    const end=newline<0?this.input.length:newline;
-   if(line.length+end-this.at>65536)fail('BUSINESS_REJECTED');
+   if(line.length+end-this.at>limit)fail('BUSINESS_REJECTED');
    line+=this.input.slice(this.at,end);this.at=end+(newline<0?0:1);
    if(newline>=0)return line;
   }
   return fail('BUSINESS_REJECTED');
  }
- async bookChapter(sink:(name:'contentHtml'|'contentText')=>TextSink):Promise<{chapterIndex:number;title:string;url:string;hasHtml:boolean}|undefined>{
+ async bookChapter(sink:(name:'contentHtml'|'contentText')=>TextSink,metadataLimit=16384):Promise<{chapterIndex:number;title:string;url:string;hasHtml:boolean}|undefined>{
   if(!await this.peek())return;
   await this.expect('{');await this.ws();
   const keys=new Set<string>();let title:string|undefined,url:string|undefined,index:number|undefined,hasHtml:boolean|undefined;
@@ -183,7 +183,7 @@ export class BodyJsonReader {
    switch(key){
     case 'title':case 'url': {
      let text='';
-     await this.string(async part=>{if(text.length+part.length>16384)fail('BUSINESS_REJECTED');text+=part;});
+     await this.string(async part=>{if(key==='url'&&text.length+part.length>metadataLimit)fail('BUSINESS_REJECTED');text+=part;});
      if(key==='title')title=text;else url=text;
      break;
     }

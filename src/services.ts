@@ -18,6 +18,7 @@ import {SqlDomainVectorStore} from './sync/domain-fast-path';
 import {createDomainExternalState} from './sync/domain-external-state';
 import {hashJavaText} from './sync/article-export';
 import {createBookFiles} from './books/files-port';
+import {bookFileWork,importBookPackage} from './sync/library-binary/book-import';
 import {isLocalOnlyRssSource} from './cloud/rss-identity';
 import {resolvePoolFeed,poolFeedXml} from './cloud/rss-pool';
 import {createCloudTransport} from './cloud/transport';
@@ -537,6 +538,11 @@ function libraryRepository(){return librarySyncRepository??=new SqlLibrarySessio
   migrateReading:id=>sqlReadingProgress.migrate(id),prepareReadingMigration:ids=>sqlReadingProgress.migrationStatements(ids),migrateReadingMany:ids=>sqlReadingProgress.migrateMany(ids),cleanupRemovedContent,
   clearContentFiles:(privateData,control)=>clearPrivateContentFiles(fileChunks,{roots:privateData?undefined:LIBRARY_CONTENT_ROOTS,check:()=>control?.check(),onDeleted:count=>control?.progress('files',count)}),
   finishLibraryClear:finishLibraryClear,
+ },async(info,state,visit,check)=>{
+  const work=bookFileWork(fileChunks,hostOperation,()=>check?.());
+  const off=check?.onCancel?.(()=>work.stop());
+  try{await importBookPackage(work.files,info,state,visit,()=>check?.(),true);}
+  finally{off?.();work.stop();}
  });
 }
 let domainVectorStore:Promise<SqlDomainVectorStore>|undefined;

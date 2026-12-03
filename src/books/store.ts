@@ -17,7 +17,7 @@ import {querySyncKeysetPages,querySyncPages} from '../sync/sql-pages';
 import {deviceOrder} from '../sync/saved-state';
 import {onlyChangedSql} from '@podjs/framework/sql-changes';
 import {canonical} from '../cloud/records';
-import {mergeBook,mergeBookReading,validateBook,validateBookReading,chapterHash,bookFingerprint,bookId,bookArticleId,bookInteracted,BOOK_MAX_PACKAGE_BYTES,type BookHash,type BookState,type BookReading,type BookChapter} from './protocol';
+import {mergeBook,mergeBookReading,validateBook,validateBookReading,chapterHash,bookChapterTitle,bookFingerprint,bookId,bookArticleId,bookInteracted,BOOK_MAX_PACKAGE_BYTES,type BookHash,type BookState,type BookReading,type BookChapter} from './protocol';
 import {isBookUrl,bookPackageLines,parseBookChapter,type BookPackageHeader} from './package';
 import type {StreamedBookChapter} from '../sync/library-binary/book-import';
 import type {ReceiptBoundary} from '../sync/library-binary/store';
@@ -438,6 +438,25 @@ export class SqlBookStore {
   }catch(error){if(options.expectedRevision!==undefined||await libraryRevision(this.db)===revision)throw error;}}
   throw Error('book_reading_changed_repeatedly');
  }
+ private async legacyChapterLookup(){
+  const rows=await querySyncKeysetPages(this.db,`SELECT a.id,a.link,a.channel_id,a.dedup_key,ch.url AS channel_url,(SELECT article_id FROM sync_article_ids WHERE item_id=a.id) AS article_id FROM articles a JOIN channels ch ON ch.id=a.channel_id WHERE (a.link LIKE 'https://watchrss.local/import-%' OR a.link LIKE 'watchrss://import/instance-v1/%') AND a.id>? ORDER BY a.id`);
+  return {byUrl:new Map(rows.map(row=>[str(row.link),row])),byId:new Map(rows.map(row=>[num(row.id),row]))};
+ }
+ private async legacyChapterTarget(id:string,header:BookPackageHeader,chapter:Pick<BookChapter,'url'|'chapterIndex'>,
+  mapped:Row|undefined,lookup:Awaited<ReturnType<SqlBookStore['legacyChapterLookup']>>,usedItems:Set<number>,usedUrls:Set<string>){
+  const candidate=lookup.byUrl.get(chapter.url);
+  const found=mapped?.item_id!=null?lookup.byId.get(num(mapped.item_id)):undefined;
+  const old=found&&!usedItems.has(num(found.id))?found:undefined;
+  if(old)usedItems.add(num(old.id));
+  const root=`https://watchrss.local/import-${header.kind==='epub'?'epub':'txt-novel'}/${id}`;
+  const collision=!!candidate&&!old||usedUrls.has(chapter.url);
+  const url=old?str(old.link):collision?`${root}/chapter/${chapter.chapterIndex}`:chapter.url;
+  usedUrls.add(url);
+  const single=header.sourceUrl.startsWith('https://watchrss.local/import-content/txt/');
+  return {old,url,single,channel:old?str(old.channel_url):candidate?root:single?'https://watchrss.local/import-content':header.sourceUrl,
+   article:mapped?str(mapped.article_id):await bookArticleId(id,chapter.chapterIndex,this.ports.sha256),
+   wire:old?.article_id?str(old.article_id):await this.ports.stableId(url)};
+ }
  async installPackage(info:BookFileInfo,id:string,checkpoint?:FileCheckpoint,cloud=false,check?:SqlCancellationCheck,deadline?:PublicationDeadline,bodyReceipt:readonly Statement[]=[]):Promise<number>{
   const db=cancellableSql(this.db,check);check?.();await this.capture(check);
   const startRevision=cloud?await libraryRevision(this.db):undefined;
@@ -476,7 +495,7 @@ export class SqlBookStore {
   });
   if(cloud&&chapterHashes.length!==validatedIndex)throw Error('book_package_invalid');
   const mappings=new Map((await querySyncKeysetPages(this.db,'SELECT * FROM sync_book_chapters WHERE book_id=? AND chapter_index>? ORDER BY chapter_index',[id],{key:'chapter_index'})).map(r=>[num(r.chapter_index),r]));
-  const revision=startRevision??await libraryRevision(this.db),presentRows=await querySyncKeysetPages(this.db,`SELECT a.id,a.link,a.channel_id,a.dedup_key,ch.url AS channel_url,(SELECT article_id FROM sync_article_ids WHERE item_id=a.id) AS article_id FROM articles a JOIN channels ch ON ch.id=a.channel_id WHERE (a.link LIKE 'https://watchrss.local/import-%' OR a.link LIKE 'watchrss://import/instance-v1/%') AND a.id>? ORDER BY a.id`),present=new Map(presentRows.map(r=>[str(r.link),r])),byItem=new Map(presentRows.map(r=>[num(r.id),r]));
+  const revision=startRevision??await libraryRevision(this.db),lookup=await this.legacyChapterLookup();
   const legacyDeletes=new Map((await this.rows('SELECT url,changed_at FROM sync_article_deletions ORDER BY url')).map(r=>[str(r.url),num(r.changed_at)]));
   const resume=num(row.stage_revision)===revision;
   if(!resume)await db.transaction([...(cloud?[revisionGuard(revision)]:[]),{sql:'DELETE FROM sync_book_stage WHERE book_id=? AND package_sha256=?',params:[id,stageKey]},{sql:'UPDATE sync_book_install SET stage_index=0,stage_offset=0,stage_revision=? WHERE binding=?',params:[revision,binding]}]);
@@ -523,9 +542,9 @@ export class SqlBookStore {
     chapterHashes.push(digest);
     validation.push(bookValidationRow(binding,index,digest,c.url,stageOffset));
    }
-   const mapped=mappings.get(c.chapterIndex),candidate=present.get(c.url);const found=mapped?.item_id!=null?byItem.get(num(mapped.item_id)):undefined,old=found&&!usedItems.has(num(found.id))?found:undefined;if(old)usedItems.add(num(old.id));
-   const collision=!!candidate&&!old||usedUrls.has(c.url),bookArticle=mapped?str(mapped.article_id):await bookArticleId(id,c.chapterIndex,this.ports.sha256),url=old?str(old.link):collision?`https://watchrss.local/import-${header.kind==='epub'?'epub':'txt-novel'}/${id}/chapter/${c.chapterIndex}`:c.url,wireId=old?.article_id?str(old.article_id):await this.ports.stableId(url),single=header.sourceUrl.startsWith('https://watchrss.local/import-content/txt/'),channel=old?str(old.channel_url):candidate&&!old?`https://watchrss.local/import-${header.kind==='epub'?'epub':'txt-novel'}/${id}`:single?'https://watchrss.local/import-content':header.sourceUrl;
-   usedUrls.add(url);const clock=legacyDeletes.get(c.url)??0;if(clock>(state.lifecycle?.startedAt??state.updatedAt)){deletionSet.add(c.chapterIndex);maxDelete=Math.max(maxDelete,clock);}
+   const {old,url,single,channel,article:bookArticle,wire:wireId}=
+    await this.legacyChapterTarget(id,header,c,mappings.get(c.chapterIndex),lookup,usedItems,usedUrls);
+   const clock=legacyDeletes.get(c.url)??0;if(clock>(state.lifecycle?.startedAt??state.updatedAt)){deletionSet.add(c.chapterIndex);maxDelete=Math.max(maxDelete,clock);}
    const store=async(text:string|null,key:string)=>{
     if(text===null||text.length<=50000)return text;
     if(stageText&&text.length<=65536){
@@ -536,7 +555,7 @@ export class SqlBookStore {
    };
    const chosen=c.contentHtml?.trim()?c.contentHtml:c.contentText;
    const content=await store(chosen,`${id}-${c.chapterIndex}-content`),html=c.contentHtml===chosen?content:await store(c.contentHtml,`${id}-${c.chapterIndex}-html`),text=c.contentText===chosen?content:await store(c.contentText,`${id}-${c.chapterIndex}-text`);
-   staged.push({sql:'INSERT INTO sync_book_stage(book_id,package_sha256,chapter_index,book_article_id,wire_id,url,channel_url,channel_title,title,content,html,text,deleted,existing_item,chapter_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',params:[id,stageKey,c.chapterIndex,bookArticle,wireId,url,channel,single?'导入内容':state.title,c.title,content,html,text,state.deleted||deletionSet.has(c.chapterIndex)?1:0,old?num(old.id):null,chapterHashes[c.chapterIndex-1]!]});
+   staged.push({sql:'INSERT INTO sync_book_stage(book_id,package_sha256,chapter_index,book_article_id,wire_id,url,channel_url,channel_title,title,content,html,text,deleted,existing_item,chapter_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',params:[id,stageKey,c.chapterIndex,bookArticle,wireId,url,channel,single?'导入内容':state.title,bookChapterTitle(c.title),content,html,text,state.deleted||deletionSet.has(c.chapterIndex)?1:0,old?num(old.id):null,chapterHashes[c.chapterIndex-1]!]});
    // A file-backed chapter contributes only its marker and metadata to SQL.
    // Keep the SQL payload small and journal at most 1 MiB of source per page.
    stageBytes+=cloud?4*(c.title.length+url.length+channel.length+(content?.length??0)+(html?.length??0)+(text?.length??0))+1024:lineBytes;
@@ -551,14 +570,27 @@ export class SqlBookStore {
   if(await libraryRevision(this.db)!==revision)throw Error('book_library_changed_during_staging');
   check?.();deadline?.check();const published=await this.ports.files.publish(info,id,deadline);
   if(cloud)await checkpoint?.check();
-  const ss=this.packageStatements(next,published,stageKey,revision,binding,[],bodyReceipt);
-  if(!db.transactionChanges)throw Error('Book install requires committed counts');deadline?.check();const counts=await db.transactionChanges(ss.map(s=>({...s,sql:onlyChangedSql(s.sql)})));await this.rememberDisplay(id,check);await this.captureReading(check);return (!expected||canonical(expected)!==canonical(next)?1:0)+counts[3]!+counts[6]!+(counts.slice(12,12+this.projectReadingStatements(id).length).some(x=>x>0)?1:0)+await this.applyDeletions(next,check);
+  return this.commitLegacyBook(next,expected,published,stageKey,revision,binding,bodyReceipt,check,deadline);
  }
+
+ private async commitLegacyBook(next:BookState,expected:BookState|undefined,published:BookFileInfo,stageKey:string,revision:number,
+  binding:string|null,bodyReceipt:readonly Statement[],check?:SqlCancellationCheck,deadline?:PublicationDeadline):Promise<number>{
+  const db=cancellableSql(this.db,check);
+  const statements=this.packageStatements(next,published,stageKey,revision,binding,[],bodyReceipt);
+  if(!db.transactionChanges)throw Error('Book install requires committed counts');
+  deadline?.check();
+  const counts=await db.transactionChanges(statements.map(statement=>({...statement,sql:onlyChangedSql(statement.sql)})));
+  await this.rememberDisplay(next.bookId,check);
+  await this.captureReading(check);
+  return (!expected||canonical(expected)!==canonical(next)?1:0)+counts[3]!+counts[6]!+
+   (counts.slice(12,12+this.projectReadingStatements(next.bookId).length).some(count=>count>0)?1:0)+await this.applyDeletions(next,check);
+ }
+
  /** Import into a job-owned shadow. No package path or chapter is readable
   * until the revision, lifecycle, chapter rows and receipt commit together. */
  async installBinaryPackage(info:BookFileInfo,incoming:Pick<BookState,'bookId'|'fingerprint'|'deleted'|'instanceId'|'lifecycle'>,stageKey:string,
   scan:(visit:((header:BookPackageHeader,chapter:StreamedBookChapter)=>Promise<void>)|undefined)=>Promise<void>,
-  publish:()=>Promise<BookFileInfo>,boundary:ReceiptBoundary,restored?:BookState):Promise<void>{
+  publish:()=>Promise<BookFileInfo>,boundary:ReceiptBoundary,restored?:BookState,legacyReceipt?:readonly Statement[]):Promise<number|void>{
   if(!restored)await this.capture();
   const revision=await libraryRevision(this.db),id=incoming.bookId;
   const previous=await this.record(id),current=restored??(previous&&this.state(previous));
@@ -566,13 +598,18 @@ export class SqlBookStore {
   const retained=current.deleted||incoming.deleted||compareLifecycleTokens(current.lifecycle,incoming.lifecycle)!==0;
   const installed=restored?undefined:await this.package(id);
   const installedDirectory=installed?(await this.db.query('SELECT count(*) AS count FROM sync_book_chapters WHERE book_id=?',[id]))[0]:undefined;
-  if(retained||installed&&num(installedDirectory?.count)===current.chapterCount){
+  if(retained||installed&&num(installedDirectory?.count)===current.chapterCount&&(!legacyReceipt||installed.sha256===info.sha256)){
    await scan(undefined);
    let outcome:'retainedLocal'|'alreadyPresent'='retainedLocal';
    if(!retained&&installed?.sha256===info.sha256){
     const measured=await this.ports.files.hash(installed.path);
     if(measured.size!==info.size||measured.sha256!==info.sha256)throw Error('book_package_changed');
     outcome='alreadyPresent';
+   }
+   if(legacyReceipt){
+    if(outcome!=='alreadyPresent')throw Error('book_request_invalid');
+    await this.captureReading(boundary.check);
+    return 0;
    }
    await this.commitBinary(boundary,[revisionGuard(revision),...boundary.before,...boundary.after(outcome)]);
    return;
@@ -582,42 +619,51 @@ export class SqlBookStore {
   const deletionSet=new Set(current.deletedChapters);
   let maxDelete=current.deletionClock,staged:Statement[]=[],stagedBytes=0;
   const urls=new Set<string>(),items=new Set<number>();
+  const legacyLookup=legacyReceipt?await this.legacyChapterLookup():undefined;
   const flush=async()=>{
    if(!staged.length)return;
    boundary.check?.();
    await this.db.transaction([revisionGuard(revision),...staged]);
-   staged=[];stagedBytes=0;urls.clear();items.clear();
+   staged=[];stagedBytes=0;if(!legacyLookup){urls.clear();items.clear();}
   };
   await scan(async(header,chapter)=>{
    const chapterIndex=chapter.chapterIndex;
    const mapped=(await this.db.query('SELECT article_id,item_id FROM sync_book_chapters WHERE book_id=? AND chapter_index=?',[id,chapterIndex]))[0];
-   const found=mapped?.item_id==null?undefined:(await this.db.query(`SELECT a.id,a.link,c.url AS channel_url,i.article_id FROM articles a
-    JOIN channels c ON c.id=a.channel_id LEFT JOIN sync_article_ids i ON i.item_id=a.id WHERE a.id=?
-    AND NOT EXISTS(SELECT 1 FROM sync_book_stage WHERE book_id=? AND package_sha256=? AND existing_item=a.id)`,[mapped.item_id,...key]))[0];
-   const old=found&&!items.has(num(found.id))?found:undefined;
-   if(old)items.add(num(old.id));
-   const candidate=!!(await this.db.query('SELECT 1 FROM articles WHERE link=? LIMIT 1',[chapter.url])).length;
-   const repeated=urls.has(chapter.url)||!!(await this.db.query('SELECT 1 FROM sync_book_stage WHERE book_id=? AND package_sha256=? AND url=? LIMIT 1',[...key,chapter.url])).length;
-   const collision=candidate&&!old||repeated;
-   const root=`https://watchrss.local/import-${header.kind==='epub'?'epub':'txt-novel'}/${id}`;
-   const url=old?str(old.link):collision?`${root}/chapter/${chapterIndex}`:chapter.url;
-   const single=header.sourceUrl.startsWith('https://watchrss.local/import-content/txt/');
-   const channel=old?str(old.channel_url):candidate?root:single?'https://watchrss.local/import-content':header.sourceUrl;
-   const article=mapped?str(mapped.article_id):await bookArticleId(id,chapterIndex,this.ports.sha256);
-   const wire=old?.article_id?str(old.article_id):await this.ports.stableId(url);
+   const {old,url,single,channel,article,wire}=legacyLookup
+    ?await this.legacyChapterTarget(id,header,chapter,mapped,legacyLookup,items,urls)
+    :await (async()=>{
+     const found=mapped?.item_id==null?undefined:(await this.db.query(`SELECT a.id,a.link,c.url AS channel_url,i.article_id FROM articles a
+      JOIN channels c ON c.id=a.channel_id LEFT JOIN sync_article_ids i ON i.item_id=a.id WHERE a.id=?
+      AND NOT EXISTS(SELECT 1 FROM sync_book_stage WHERE book_id=? AND package_sha256=? AND existing_item=a.id)`,[mapped.item_id,...key]))[0];
+     const old=found&&!items.has(num(found.id))?found:undefined;
+     if(old)items.add(num(old.id));
+     const candidate=!!(await this.db.query('SELECT 1 FROM articles WHERE link=? LIMIT 1',[chapter.url])).length;
+     const repeated=urls.has(chapter.url)||!!(await this.db.query('SELECT 1 FROM sync_book_stage WHERE book_id=? AND package_sha256=? AND url=? LIMIT 1',[...key,chapter.url])).length;
+     const collision=candidate&&!old||repeated;
+     const root=`https://watchrss.local/import-${header.kind==='epub'?'epub':'txt-novel'}/${id}`;
+     const url=old?str(old.link):collision?`${root}/chapter/${chapterIndex}`:chapter.url;
+     const single=header.sourceUrl.startsWith('https://watchrss.local/import-content/txt/');
+     const channel=old?str(old.channel_url):candidate?root:single?'https://watchrss.local/import-content':header.sourceUrl;
+     const article=mapped?str(mapped.article_id):await bookArticleId(id,chapterIndex,this.ports.sha256);
+     const wire=old?.article_id?str(old.article_id):await this.ports.stableId(url);
+     urls.add(url);
+     return {old,url,single,channel,article,wire};
+    })();
    if(!restored){
     const clock=num((await this.db.query('SELECT max(changed_at) AS clock FROM sync_article_deletions WHERE url=?',[chapter.url]))[0]?.clock);
     if(clock>(current.lifecycle?.startedAt??current.updatedAt)){deletionSet.add(chapterIndex);maxDelete=Math.max(maxDelete,clock);}
    }
    staged.push({sql:'INSERT INTO sync_book_stage(book_id,package_sha256,chapter_index,book_article_id,wire_id,url,channel_url,channel_title,title,content,html,text,deleted,existing_item,chapter_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-    params:[...key,chapterIndex,article,wire,url,channel,single?'导入内容':'',chapter.title,chapter.content,chapter.html,chapter.text,deletionSet.has(chapterIndex)?1:0,old?num(old.id):null,chapter.chapterHash]});
-   urls.add(url);stagedBytes+=4*(chapter.title.length+url.length+channel.length)+1024;
+    params:[...key,chapterIndex,article,wire,url,channel,single?'导入内容':legacyReceipt?current.title:'',chapter.title,chapter.content,chapter.html,chapter.text,deletionSet.has(chapterIndex)?1:0,old?num(old.id):null,chapter.chapterHash]});
+   stagedBytes+=4*(chapter.title.length+url.length+channel.length)+1024;
    if(staged.length>=32||stagedBytes>=262144)await flush();
   });
   await flush();
   const next=mergeBook(current,{...current,deletedChapters:[...deletionSet].sort((a,b)=>a-b),deletionClock:maxDelete});
   boundary.check?.();
-  const published=await publish(),deletion=await this.deletionStatements(next,boundary);
+  const published=await publish();
+  if(legacyReceipt)return this.commitLegacyBook(next,current,published,stageKey,revision,null,legacyReceipt,boundary.check);
+  const deletion=await this.deletionStatements(next,boundary);
   boundary.check?.();
   await this.commitBinary(boundary,this.packageStatements(next,published,stageKey,revision,null,boundary.before,
    [...deletion.members,...deletion.effects,...this.displayReceiptStatements(id),...boundary.after('merged')],boundary,restored!==undefined));

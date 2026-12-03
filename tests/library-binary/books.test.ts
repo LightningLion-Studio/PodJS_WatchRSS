@@ -12,7 +12,9 @@ import {LibraryBinaryConnection} from '../../src/sync/library-binary/coordinator
 import {ReceiveIndex} from '../../src/sync/library-binary/receive-index';
 import {readSyncSqlText} from '../../src/sync/sql-text';
 import {pagedBookBoundary} from '../../src/sync/library-binary/book-metadata';
-import {bookFileWork} from '../../src/sync/library-binary/book-import';
+import {bookFileWork,importBookPackage} from '../../src/sync/library-binary/book-import';
+import {BookSyncActions} from '../../src/books/actions';
+import {bytesToBase64} from '@podjs/framework/bytes';
 import type {Job} from '../../src/sync/library-binary/store';
 import {BinaryAssets} from '../../src/sync/library-binary/assets';
 import {BOOK_SEGMENT_BYTES,bookObject,validateBookPlan} from '../../src/sync/library-binary/book-plan';
@@ -97,6 +99,105 @@ async function transfer(peer:Awaited<ReturnType<typeof receiver>>,d:ObjectDescri
  return batches;
 }
 
+async function receiveLegacyBook(streamed:boolean,chapterCount=1,title='Chapter one',reuseOnline=false){
+ const f=await binaryRuntime();
+ try{
+  const {repository,files}=await attachBinaryBooks(f);
+  const store=repository.books!;
+  const sample=await sampleBook(f,files,100_000,title,chapterCount===1?undefined:chapterCount);
+  const ports=store.ports.files;
+  store.ports.text.storeText=async(key,value)=>{
+   const name=key+'.txt';
+   await f.files.writeBytes('article_content/'+name,new TextEncoder().encode(value));
+   return 'watchrss-watch-content:'+name;
+  };
+  ports.writeBytes=async bytes=>{
+   const {path}=await files.createTemp('books');
+   await files.appendBytes(path,bytes,0);
+   return {path,...await files.hash(path)};
+  };
+  ports.combine=async paths=>{
+   const {path}=await files.createTemp('books');
+   const ranges=await Promise.all(paths.map(async source=>({path:source,offset:0,size:(await files.stat(source)).size})));
+   const size=ranges.reduce((total,range)=>total+range.size,0);
+   const digest=await files.copyRanges({ranges,target:path,size});
+   return {path,size,sha256:digest.sha256};
+  };
+  ports.publish=async(info,id)=>({...info,...await files.durableCommit(info.path,'books/'+id+'.jsonl',info.size,info.sha256)});
+  let maxRead=0;
+  const streamingFiles={...files,readTextChunk:(id:string,max:number)=>{
+   maxRead=Math.max(maxRead,max);
+   return files.readTextChunk(id,max);
+  },copyRanges:(options:Parameters<typeof files.copyRanges>[0])=>{
+   if((options.prefix?.length??0)>65_536)throw Error('INVALID_FRAME');
+   return files.copyRanges(options);
+  }};
+  const action=new BookSyncActions(f.db,store,(info,state,visit,check)=>
+   importBookPackage(streamingFiles,info,state,visit,()=>check?.(),true));
+  const base={action:'syncBooks',version:1,deviceId:'phone'};
+  const manifest={...base,phase:'manifest',books:[{...sample.state,contentAvailable:true}]};
+  expect((await action.apply(manifest)).missingBookIds).toEqual([sample.state.bookId]);
+  let wireInfo=sample.info;
+  if(reuseOnline){
+   const online='watchrss://import/online-v1/'+'a'.repeat(64);
+   const input=await ports.read(sample.path,0,sample.info.size);
+   const rewritten=new TextDecoder().decode(input.bytes).replace(sample.state.sourceUrl!+'/chapter/1',online);
+   await f.files.writeBytes(sample.path,new TextEncoder().encode(rewritten));
+   wireInfo=await f.files.hash(sample.path);
+   await f.db.execute("INSERT INTO channels(id,url,title,created_at,sort_order) VALUES(1,?,'Existing',1,0)",[sample.state.sourceUrl!]);
+   await f.db.execute("INSERT INTO articles(id,channel_id,title,content,link,dedup_key,fetched_at) VALUES(1,1,'Existing','body',?,?,1)",
+    [online,await store.ports.stableId(online)]);
+  }
+  const count=Math.ceil(wireInfo.size/CHUNK_BYTES);
+  const replies=[];
+  for(let index=0;index<count;index++){
+   const offset=index*CHUNK_BYTES;
+   const {bytes}=await ports.read(sample.path,offset,Math.min(CHUNK_BYTES,wireInfo.size-offset));
+   const reply=await action.apply({...base,phase:'body',bookId:sample.state.bookId,fingerprint:sample.state.fingerprint,
+    byteCount:wireInfo.size,packageSha256:wireInfo.sha256,chunkIndex:index,chunkCount:count,dataBase64:bytesToBase64(bytes)},undefined,undefined,undefined,undefined,undefined,streamed);
+   expect(reply.complete).toBe(index===count-1);
+   replies.push(reply);
+  }
+  expect((await action.apply(manifest)).missingBookIds).toEqual([]);
+  expect((await store.package(sample.state.bookId))?.sha256).toBe(wireInfo.sha256);
+  expect(await f.db.query('SELECT * FROM sync_book_parts')).toEqual([]);
+  if(streamed&&chapterCount===1&&!reuseOnline){
+   const row=(await f.db.query('SELECT content_text FROM article_sync_content'))[0];
+   const marker=String(row?.content_text);
+   expect(marker).toStartWith('watchrss-watch-content:');
+   expect((await files.stat('article_content/'+marker.slice('watchrss-watch-content:'.length))).size).toBe(100_000);
+  }
+  if(reuseOnline){
+   expect(await f.db.query('SELECT id,channel_id FROM articles')).toEqual([{id:1,channel_id:1}]);
+  }
+  return {maxRead,replies, title:(await f.db.query('SELECT title FROM articles LIMIT 1'))[0]?.title};
+ }finally{await f.dispose();}
+}
+
+test('legacy install truncates a 70,000-character title without materializing its 100,000-character chapter',async()=>{
+ const title='A'.repeat(70_000);
+ const baseline=await receiveLegacyBook(false,1,title);
+ const streamed=await receiveLegacyBook(true,1,title);
+ expect(streamed.maxRead).toBe(16_384);
+ expect(baseline.maxRead).toBe(0);
+ expect(baseline.title).toBe('A'.repeat(1000));
+ expect(streamed.title).toBe(baseline.title);
+ expect(streamed.replies).toEqual(baseline.replies);
+});
+
+test('legacy install streams the same two-chapter package with identical per-part wire receipts',async()=>{
+ const baseline=await receiveLegacyBook(false,2);
+ const streamed=await receiveLegacyBook(true,2);
+ expect(streamed.replies).toEqual(baseline.replies);
+ expect(streamed.replies.at(-1)?.applied).toBeGreaterThan(1);
+});
+
+
+test('legacy install reuses a CLI online link and dedup key in both modes',async()=>{
+ const baseline=await receiveLegacyBook(false,1,'Chapter one',true);
+ const streamed=await receiveLegacyBook(true,1,'Chapter one',true);
+ expect(streamed.replies).toEqual(baseline.replies);
+});
 test('book groups admit the 512 MiB limit and reject incorrect segment ordering and missing kinds',async()=>{
  const f=await binaryRuntime({fileRefs:true});
  try{

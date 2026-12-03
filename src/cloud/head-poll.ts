@@ -43,6 +43,13 @@ export function requestHeadPollConfig(transport:HttpTransport,origin:string,vers
 }
 
 export async function requestWatchFeature(transport:HttpTransport,origin:string,versionCode:number,installId:string,key:string,defaultEnabled=false){
+ const config=await requestWatchClientConfig(transport,origin,versionCode,installId);
+ if(!config)return;
+ const enabled=evaluateWatchFeature(config.features[key],versionCode,installId,defaultEnabled);
+ if(enabled!==undefined)return {enabled,ttlMs:config.ttlMs};
+}
+
+export async function requestWatchClientConfig(transport:HttpTransport,origin:string,versionCode:number,installId:string){
  const url=origin+'/functions/v1/client-config?platform=watch&appVersionCode='+versionCode+
   (installId?'&installId='+encodeURIComponent(installId):'');
  const response=await transport.request({method:'GET',url,headers:{}});
@@ -50,17 +57,20 @@ export async function requestWatchFeature(transport:HttpTransport,origin:string,
  const {features,ttlSeconds}=json(response);
  if(!features||typeof features!=='object'||Array.isArray(features))return;
  const ttl=positiveMillis(ttlSeconds);
- const ttlMs=ttl?Math.min(ttl,600)*1000:DEFAULT_CONFIG_TTL;
- const rule=features[key];
- if(rule===undefined)return {enabled:defaultEnabled,ttlMs};
- const {percent,salt,minAppVersionCode,maxAppVersionCode,forced}=rule??{};
+ return {features:features as Record<string,unknown>,ttlMs:ttl?Math.min(ttl,600)*1000:DEFAULT_CONFIG_TTL};
+}
+
+export function evaluateWatchFeature(rule:unknown,versionCode:number,installId:string,defaultEnabled=false){
+ if(rule===undefined)return defaultEnabled;
+ if(!rule||typeof rule!=='object')return;
+ const {percent,salt,minAppVersionCode,maxAppVersionCode,forced}=rule as Record<string,any>;
  if(!Number.isInteger(percent)||percent<0||percent>100||typeof salt!=='string'||!salt||
     !Number.isInteger(minAppVersionCode)||minAppVersionCode<0||
     (maxAppVersionCode!==null&&(!Number.isInteger(maxAppVersionCode)||maxAppVersionCode<minAppVersionCode))||
     ![null,'off','on'].includes(forced))return;
  const eligible=percent>0&&versionCode>=minAppVersionCode&&(maxAppVersionCode===null||versionCode<=maxAppVersionCode);
  const bucket=Number.parseInt(sha256Hex(utf8Encode(salt+':'+installId)).slice(0,4),16)%100;
- return {enabled:eligible&&forced!=='off'&&(forced==='on'||bucket<percent),ttlMs};
+ return eligible&&forced!=='off'&&(forced==='on'||bucket<percent);
 }
 
 type HeadPollConfig={enabled:boolean;ttlMs:number};

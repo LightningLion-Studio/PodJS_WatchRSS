@@ -1,3 +1,5 @@
+import {progressiveReaderAllowed,refreshWatchClientFeatures} from '../cloud/client-features-host';
+import {debugGate} from '../debug/gate';
 import frameworkLock from '../../framework.lock.json';
 import {watchAppVersion} from '../core/app-version';
 import {resolvedReaderStyle,type TypographyRole} from '../reader/preset';
@@ -863,7 +865,9 @@ export const progressiveReaderKey='watchrss.reader.progressive-pagination.enable
 
 export function ReaderBody(props:ReaderBodyProps) {
   return traceServiceWork("reader.ReaderBody",()=>{
-    if(!props.progressivePagination||kv.get<boolean>(progressiveReaderKey)!==true)return ReaderBodyImpl(props);
+    if(!props.progressivePagination)return ReaderBodyImpl(props);
+    void refreshWatchClientFeatures();
+    if(!progressiveReaderAllowed()&&!(debugGate.allowed&&kv.get<boolean>(progressiveReaderKey)===true))return ReaderBodyImpl(props);
 
     // Freeze the mode for each child. Its cleanup samples the source anchor
     // before the next mode mounts, and its owned geometry dies with the child.

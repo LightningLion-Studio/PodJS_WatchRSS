@@ -4,6 +4,8 @@ import {localTransferIntakeFixture} from '../helpers/local-transfer-intake';
 import {BookSyncActions} from '../../src/books/actions';
 import {bookPackageLines} from '../../src/books/package';
 import {chapterHash,bookFingerprint,bookId,BOOK_CHUNK_SIZE,type BookState} from '../../src/books/protocol';
+import {HostServiceError} from '@podjs/framework/services';
+import {ResumeError} from '../../src/sync/library-binary/wire';
 import {bytesToBase64} from '@podjs/framework/bytes';
 async function setup(){const f=await bookFixture(),source='https://watchrss.local/import-epub/transfer',chapters=[{chapterIndex:1,title:'章',contentText:'中文/a\n'.repeat(16000),contentHtml:null,url:source+'/chapter/1'}],hashes=await Promise.all(chapters.map(c=>chapterHash(c.chapterIndex,c.title,c.contentText,f.bookPorts.sha256))),fingerprint=await bookFingerprint(hashes,f.bookPorts.sha256),id=await bookId(fingerprint,f.bookPorts.sha256);const info=await f.files.write(bookPackageLines({format:'watchrss-book',version:1,title:'Book',chapterCount:1,sourceUrl:source,kind:'epub'},chapters),512*1024*1024),bytes=f.data.get(info.path)!;const state:BookState={bookId:id,fingerprint,title:'Book',chapterCount:1,deletedChapters:[],deleted:false,deletionClock:0,deletedAt:0,updatedAt:10,sourceDeviceId:'phone',sourceUrl:source,kind:'epub'};const action=new BookSyncActions(f.db,f.store),request=(phase:string)=>({action:'syncBooks',version:1,phase,deviceId:'phone'}),body=(i:number)=>({...request('body'),bookId:id,fingerprint,packageSha256:info.sha256,byteCount:bytes.length,chunkIndex:i,chunkCount:Math.ceil(bytes.length/BOOK_CHUNK_SIZE),dataBase64:bytesToBase64(bytes.subarray(i*BOOK_CHUNK_SIZE,(i+1)*BOOK_CHUNK_SIZE))});return {...f,action,state,request,body,info,bytes};}
 test('out-of-order durable parts, duplicate replay, restart, complete availability and exact pull',async()=>{const f=await setup();try{const m=await f.action.apply({...f.request('manifest'),books:[{...f.state,contentAvailable:true}]});expect(m.missingBookIds).toEqual([f.state.bookId]);const count=f.body(0).chunkCount;expect(count).toBeGreaterThan(1);await f.action.apply(f.body(count-1));expect((await f.store.manifests())[0]?.contentAvailable).toBe(false);const before=f.changes();await f.action.apply(f.body(count-1));expect(f.changes()).toBe(before);const cold=new BookSyncActions(f.db,f.store);for(let i=0;i<count-1;i++)await cold.apply(f.body(i));expect((await f.store.manifests())[0]?.contentAvailable).toBe(true);expect(await f.db.query('SELECT COUNT(*) AS n FROM articles')).toEqual([{n:1}]);expect(await f.db.query('SELECT * FROM sync_book_parts')).toEqual([]);expect((await cold.apply({...f.request('pull'),bookId:f.state.bookId,chunkIndex:0})).dataBase64).toBe(f.body(0).dataBase64);const stable=f.changes();expect((await cold.apply(f.body(count-1))).applied).toBe(0);expect(f.changes()).toBe(stable);}finally{f.sql.close();}});
@@ -112,5 +114,50 @@ test('legacy book queries missing indices for one package revision and replays i
   const version=await cold.apply({...f.request('packageInfo'),bookId:f.state.bookId,fingerprint:f.state.fingerprint});
   expect(version.packageSha256).toBe(descriptor.packageSha256);
   await expect(cold.apply({...f.request('pull'),bookId:f.state.bookId,chunkIndex:0,packageSha256:'1'.repeat(64),byteCount:version.byteCount})).rejects.toThrow('book_request_invalid');
+ }finally{f.sql.close();}
+});
+
+test('legacy grammar fallback installs a valid package and discards rejected parts',async()=>{
+ for(const [valid,error] of [[true,new ResumeError('BUSINESS_REJECTED')],
+  [true,new HostServiceError('host_error','INVALID_FRAME')],[false,new ResumeError('INVALID_FRAME')]] as const){
+  const f=await setup();
+  try{
+   const action=new BookSyncActions(f.db,f.store,async()=>{throw error;});
+   await action.apply({...f.request('manifest'),books:[{...f.state,contentAvailable:true}]});
+   const bytes=f.bytes.slice();
+   if(!valid)bytes[0]=0x5b; // Invalid header with a matching outer digest.
+   const packageSha256=await f.bookPorts.sha256(bytes),count=f.body(0).chunkCount;
+   for(let i=0;i<count;i++){
+    const result=action.apply({...f.body(i),packageSha256,
+     dataBase64:bytesToBase64(bytes.subarray(i*BOOK_CHUNK_SIZE,(i+1)*BOOK_CHUNK_SIZE))},undefined,undefined,undefined,undefined,undefined,true);
+    if(!valid&&i===count-1)await expect(result).rejects.toThrow('book_package_invalid');
+    else expect((await result).complete).toBe(i===count-1);
+   }
+   expect((await f.store.manifests())[0]?.contentAvailable).toBe(valid);
+   expect(await f.db.query('SELECT * FROM sync_book_parts')).toEqual([]);
+   expect(await f.db.query('SELECT * FROM sync_book_part_receipts')).toEqual([]);
+  }finally{f.sql.close();}
+ }
+});
+
+test('unnegotiated legacy install rejects an unterminated final line and drops received fragments',async()=>{
+ const f=await setup();
+ try{
+  let scans=0;
+  const action=new BookSyncActions(f.db,f.store,async()=>{scans++;throw Error('unexpected stream');});
+  await action.apply({...f.request('manifest'),books:[{...f.state,contentAvailable:true}]});
+  const bytes=f.bytes.slice();
+  bytes[bytes.length-1]=32;
+  const packageSha256=await f.bookPorts.sha256(bytes),count=f.body(0).chunkCount;
+  expect(count).toBeGreaterThan(1);
+  for(let i=0;i<count;i++){
+   const result=action.apply({...f.body(i),packageSha256,
+    dataBase64:bytesToBase64(bytes.subarray(i*BOOK_CHUNK_SIZE,(i+1)*BOOK_CHUNK_SIZE))});
+   if(i===count-1)await expect(result).rejects.toThrow('unterminated_line');
+   else await result;
+  }
+  expect(scans).toBe(0);
+  expect(await f.db.query('SELECT * FROM sync_book_parts')).toEqual([]);
+  expect(await f.db.query('SELECT * FROM sync_book_part_receipts')).toEqual([]);
  }finally{f.sql.close();}
 });
