@@ -80,6 +80,28 @@ export class SqlBookStore {
  async sourceUrls(includeShared=false){return new Set((await this.rows('SELECT DISTINCT m.channel_url FROM sync_book_aliases m JOIN sync_books b ON b.book_id=m.book_id WHERE b.registration_complete=1 ORDER BY m.channel_url')).map(r=>str(r.channel_url)).filter(url=>includeShared||url!=='https://watchrss.local/import-content'));}
  async chapterIds(){return new Set((await this.mappings()).map(r=>r.articleId));}
  async mapping(articleId:string,url?:string):Promise<BookMapping|undefined>{const rows=await this.rows('SELECT m.* FROM sync_book_aliases m JOIN sync_books b ON b.book_id=m.book_id WHERE (b.registration_complete=1 OR b.package_path IS NOT NULL AND EXISTS(SELECT 1 FROM sync_book_lifecycle_clock l WHERE l.book_id=b.book_id)) AND (m.article_id=? OR (? IS NOT NULL AND m.url=?)) ORDER BY m.book_id,m.chapter_index,m.article_id',[articleId,url??null,url??null]);const exact=rows.filter(r=>r.article_id===articleId),candidates=exact.length?exact:rows;if(new Set(candidates.map(r=>str(r.book_id)+':'+num(r.chapter_index))).size!==1)return;const row=candidates[0]!;return {bookId:str(row.book_id),chapterIndex:num(row.chapter_index),articleId:str(row.article_id),itemId:row.item_id==null?null:num(row.item_id),url:str(row.url)};}
+ async mappingBatch(entries:readonly {articleId:string;url?:string}[]):Promise<Map<string,BookMapping>>{
+  const out=new Map<string,BookMapping>();if(!entries.length)return out;
+  const ids=[...new Set(entries.map(e=>e.articleId))],urls=[...new Set(entries.map(e=>e.url).filter((u):u is string=>u!=null))];
+  const byId=new Map<string,Row[]>(),byUrl=new Map<string,Row[]>();
+  const cmp=(a:string,b:string)=>a<b?-1:a>b?1:0;
+  const add=(row:Row)=>{
+   const id=str(row.article_id),url=str(row.url);
+   const a=byId.get(id)??[];a.push(row);byId.set(id,a);
+   if(url){const u=byUrl.get(url)??[];u.push(row);byUrl.set(url,u);}
+  };
+  const base='SELECT m.* FROM sync_book_aliases m JOIN sync_books b ON b.book_id=m.book_id WHERE (b.registration_complete=1 OR b.package_path IS NOT NULL AND EXISTS(SELECT 1 FROM sync_book_lifecycle_clock l WHERE l.book_id=b.book_id)) AND ';
+  for(let at=0;at<ids.length;at+=200){const part=ids.slice(at,at+200);for(const row of await this.rows(`${base}m.article_id IN (${part.map(()=>'?').join(',')}) ORDER BY m.book_id,m.chapter_index,m.article_id`,part))add(row);}
+  for(let at=0;at<urls.length;at+=200){const part=urls.slice(at,at+200);for(const row of await this.rows(`${base}m.url IN (${part.map(()=>'?').join(',')}) ORDER BY m.book_id,m.chapter_index,m.article_id`,part))add(row);}
+  for(const entry of entries){
+   const exact=(byId.get(entry.articleId)??[]).slice().sort((a,b)=>cmp(str(a.book_id),str(b.book_id))||num(a.chapter_index)-num(b.chapter_index)||cmp(str(a.article_id),str(b.article_id)));
+   const candidates=exact.length?exact:((entry.url!=null?byUrl.get(entry.url):undefined)??[]).slice().sort((a,b)=>cmp(str(a.book_id),str(b.book_id))||num(a.chapter_index)-num(b.chapter_index)||cmp(str(a.article_id),str(b.article_id)));
+   if(new Set(candidates.map(r=>str(r.book_id)+':'+num(r.chapter_index))).size!==1)continue;
+   const row=candidates[0]!;
+   out.set(entry.articleId,{bookId:str(row.book_id),chapterIndex:num(row.chapter_index),articleId:str(row.article_id),itemId:row.item_id==null?null:num(row.item_id),url:str(row.url)});
+  }
+  return out;
+ }
 
  async package(id:string):Promise<BookFileInfo|undefined>{const r=(await this.db.query('SELECT package_path,package_sha256,package_bytes,registration_complete FROM sync_books WHERE book_id=?',[id]))[0];if(!r?.package_path||!r.package_sha256||num(r.registration_complete)!==1)return;const stat=await this.ports.files.stat(str(r.package_path));if(!stat.exists||stat.size!==num(r.package_bytes))return;return {path:str(r.package_path),size:stat.size,sha256:str(r.package_sha256)};}
  /** Absence is safe only when no package or local chapter could be lost. */
