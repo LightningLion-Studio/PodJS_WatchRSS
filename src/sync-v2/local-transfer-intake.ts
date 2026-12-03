@@ -8,6 +8,7 @@ import type {AfterReadingAck} from '../books/reading-delta';
 import type {JsonObject} from '../sync/protocol';
 import type {CloudHostRequest} from '../cloud/host-ports';
 import {readCloudSecure} from '../cloud/secure-read';
+import {cloudAccountIdentity} from '../cloud/identity';
 import {ProjectionGate,SYNC_V2_PRODUCT} from './gate';
 import {localProjectionCipher} from './host';
 import {idCommitment} from './identity';
@@ -154,9 +155,11 @@ export function watchLocalTransferIntake(db:ProjectionSql,host:CloudHostRequest)
   const lease=await host<{acquired:boolean}>('cloud.acquire',{localTransferOwner:true});
   if(!lease.acquired)throw Error('BUSY');
   try{
-   const v3Scope=canonical([account.backendBaseUrl.replace(/\/+$/,''),account.userId]);
-   if((await db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync3_watch_adopted'")).length
-    &&(await db.query('SELECT 1 FROM sync3_watch_adopted WHERE scope=?',[v3Scope])).length)return await apply(direct);
+   const v3Scope=cloudAccountIdentity(account);
+   if(((await db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync3_watch_adopted'")).length
+    &&(await db.query('SELECT 1 FROM sync3_watch_adopted WHERE scope=?',[v3Scope])).length)
+    ||((await db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync3_watch_cursor'")).length
+    &&(await db.query('SELECT 1 FROM sync3_watch_cursor WHERE scope=?',[v3Scope])).length))return await apply(direct);
    if(!(await db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='syncv2_control'")).length)return await apply(direct);
    const row=(await db.query('SELECT scope FROM syncv2_control WHERE id=1'))[0];
    if(!row)return await apply(direct);
