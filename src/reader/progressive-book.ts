@@ -33,6 +33,7 @@ export class ProgressiveBook {
  private readonly anchors:PageAnchor[]=[];
  private readonly cache=new PageWindowCache<BookPage>();
  private readonly widths=new Map<string,number>();
+ private readonly wideWidths=new Map<string,number>();
  private readonly options:BookWindowOptions;
  private forward:Cursor;
  private readonly checkpoints:IndexedPageResume[]=[];
@@ -67,8 +68,24 @@ export class ProgressiveBook {
    if(this.widths.size>=2048)this.widths.delete(this.widths.keys().next().value!);
    this.widths.set(key,width);
   };
+  // Large exact probes must not occupy the ordinary width cache. One
+  // oversized run still fits as the sole entry and can be reused on replay.
+  const wideWidths=this.wideWidths;
+  let wideUnits=0;
   const measure=(text:string,slot:number)=>{
-   const key=slot+':'+text,known=this.widths.get(key);
+   const key=slot+':'+text;
+   if(text.length>512){
+    const known=wideWidths.get(key);
+    if(known!==undefined)return known;
+    const value=scalar(text,slot);
+    while(wideWidths.size&&wideUnits+key.length>16384){
+     const oldest=wideWidths.keys().next().value!;
+     wideWidths.delete(oldest);wideUnits-=oldest.length;
+    }
+    wideWidths.set(key,value);wideUnits+=key.length;
+    return value;
+   }
+   const known=this.widths.get(key);
    if(known!==undefined)return known;
    const value=scalar(text,slot);
    remember(key,value);return value;
@@ -370,6 +387,6 @@ export class ProgressiveBook {
  close(){
   this.saveIndex();this.hashTask?.cancel();
   this.closed=true;this.task?.cancel();this.forward.steps.return?.(undefined);this.replay?.steps.return?.(undefined);
-  this.cache.trim(-1);this.widths.clear();this.anchors.length=0;
+  this.cache.trim(-1);this.widths.clear();this.wideWidths.clear();this.anchors.length=0;
  }
 }

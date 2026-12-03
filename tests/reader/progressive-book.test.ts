@@ -240,7 +240,7 @@ test('review cases preserve graphemes, legacy pages and checkpoint continuation'
  const measure=(s:string)=>Array.from(s).length*16;
  const opts={width:192,height:192,round:true,fontSize:16,measure};
  for(const text of ['甲'.repeat(1024),'甲\u200d\n乙','（\r\n甲','甲\r\n'.repeat(400),
-  '甲'+'\u0301'.repeat(600),'甲 '+ '🇦🇧'.repeat(100),'xxxxx'.repeat(44)+'\u200d文','甲'+'A'.repeat(530)]){
+  '甲 '+ '🇦🇧'.repeat(100),'xxxxx'.repeat(44)+'\u200d文','甲'+'A'.repeat(530)]){
   const blocks=[{type:'text',style:'body',text}] as const;
   const pages:import('../../src/reader/pagination').BookPage[]=[];
   const checkpoints:Array<[number,import('../../src/reader/pagination').PageResume]>=[];
@@ -251,6 +251,49 @@ test('review cases preserve graphemes, legacy pages and checkpoint continuation'
   expect(maxCandidate).toBeLessThanOrEqual(512);
   for(const [i,resume] of checkpoints)expect([...streamBookPages(blocks,opts,resume)].filter(Boolean)).toEqual(pages.slice(i));
  }
+});
+
+test('oversized combining graphemes use exact scalar widths and preserve legacy pages',()=>{
+ const marks='\u0301'.repeat(600),cluster='甲'+marks;
+ const withoutMarks=(s:string)=>s.replace(/\p{M}/gu,'').length*16;
+ const opts={width:192,height:192,round:true,fontSize:16};
+ for(const [text,measure] of [
+  [cluster,(s:string)=>s.length*.19],
+  ['乙'+cluster+'丙',withoutMarks],
+  ['ab'+marks+'c',withoutMarks],
+  [('乙'+cluster+'丙\r\n').repeat(20),withoutMarks],
+ ] as const){
+  const blocks=[{type:'text',style:'body',text}] as const;
+  const expected=paginateBook(blocks,{...opts,measure});
+  const actual:import('../../src/reader/pagination').BookPage[]=[];
+  const checkpoints:Array<[number,import('../../src/reader/pagination').PageResume]>=[];
+  for(const page of streamBookPages(blocks,{...opts,measure,measureBatch:texts=>{
+   for(const candidate of texts)expect(candidate.length).toBeLessThanOrEqual(512);
+   return texts.map(measure);
+  }},undefined,resume=>checkpoints.push([actual.length,resume])))if(page)actual.push(page);
+  expect(actual.map(page=>page.anchor)).toEqual(expected.map(page=>page.anchor));
+  expect(actual).toEqual(expected);
+  for(const [index,resume] of checkpoints)expect([...streamBookPages(blocks,{...opts,measure},resume)].filter(Boolean)).toEqual(expected.slice(index));
+ }
+});
+
+test('an isolated oversized grapheme yields during scanning and measures the whole grapheme once',()=>{
+ const text='甲'+'\u0301'.repeat(100_000);
+ let checks=0,calls=0,yields=0;
+ const pages=streamBookPages([{type:'text',style:'body',text}],{...options,measure(value){
+  expect(value).toBe(text);
+  calls++;
+  return 16;
+ }},undefined,undefined,()=>++checks===8||calls>0);
+ for(;;){
+  checks=0;
+  const step=pages.next();
+  if(step.done)break;
+  if(step.value)expect(step.value.lines[0]!.row).toMatchObject({text,character:0,sourceStart:0});
+  else yields++;
+ }
+ expect(yields).toBeGreaterThan(100);
+ expect(calls).toBe(1);
 });
 
 test('corrupt cached index starts over instead of reporting end of chapter',async()=>{

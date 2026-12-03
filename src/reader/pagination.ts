@@ -28,6 +28,23 @@ function graphemes(text:string){
  }
  return out;
 }
+const probeLimit=512;
+
+// Match the legacy grapheme fallback, while keeping only a source offset
+// and checking the deadline inside a cluster of arbitrary length.
+function* graphemeEnd(source:string,start:number,end:number,expired?:()=>boolean):Generator<undefined,number>{
+ let cp=String.fromCodePoint(source.codePointAt(start)!),at=start+cp.length;
+ let join=cp==='\u200d',regional=FLAG.test(cp),checks=0;
+ while(at<end){
+  cp=String.fromCodePoint(source.codePointAt(at)!);
+  const flag=FLAG.test(cp);
+  if(!join&&!MARK.test(cp)&&!(flag&&regional))break;
+  at+=cp.length;join=cp==='\u200d';regional=flag&&!regional;
+  if(++checks%8===0&&expired?.())yield undefined;
+ }
+ return at;
+}
+
 function* controlPages(width:number,height:number,round:boolean,section:'header'|'footer',heights:readonly number[],expired?:()=>boolean):Generator<BookPage|undefined>{
   const safe=round?Math.floor((Math.min(width,height)-16)/Math.SQRT2):height-28;
   if(safe<=0)return;
@@ -152,24 +169,93 @@ export function* streamBookPages(blocks:readonly ContentBlock[],options:Paginati
   // Units are adjacent spans. Check their end before creating a candidate.
   const shortCandidate=(count:number):string|undefined=>{
    const start=sourceStart,end=count?pending[head+count-1]!:start;
-   return end-start<=512?source.slice(start,end):undefined;
+   return end-start<=probeLimit?source.slice(start,end):undefined;
   };
   const scaled=(value:string,w:number)=>w*font.scale+(font.tracking?Math.max(0,graphemes(value).length-1)*font.tracking:0);
   const measure=(value:string)=>scaled(value,options.measure(value,font.fontSlot));
-  function* split(points:readonly string[],width:number):Generator<undefined,string>{
-   const fits=(count:number)=>measure(points.slice(0,count).join(''))<=width;
-   let low=1,high=points.length;
-   for(let probe=16;probe<high;probe*=2){
-    const valid=fits(probe);if(expired?.())yield undefined;
-    if(!valid){high=probe-1;break;}
-    low=probe;
+  function* measureWide(start:number,end:number,single=false):Generator<undefined,number>{
+   let count=1;
+   if(font.tracking&&!single){
+    count=0;
+    for(let at=start;at<end;count++){
+     at=yield* graphemeEnd(source,at,end,expired);
+     if(expired?.())yield undefined;
+    }
    }
-   while(low<high){
-    const middle=Math.floor((low+high+1)/2);
-    if(fits(middle))low=middle;else high=middle-1;
+   if(expired?.())yield undefined;
+   const width=options.measure(source.slice(start,end),font.fontSlot)*font.scale+Math.max(0,count-1)*font.tracking;
+   if(expired?.())yield undefined;
+   return width;
+  }
+  let ordinaryLengths:Map<number,number>|undefined;
+  // Only an indivisible grapheme can extend a probe. A long ordinary word
+  // still stops at the normal budget, even when it follows a wide grapheme.
+  function* ordinaryLength(start:number,end:number,first?:number):Generator<undefined,number>{
+   if(end-start<=probeLimit)return end-start;
+   const previous=ordinaryLengths?.get(start);
+   if(previous!==undefined)return previous;
+   // Pure ASCII words reach the limit before any special cluster can
+   // occur. Include a lookahead so an extender at the boundary is seen.
+   if(end-start>probeLimit+4&&/^[\x00-\x7f]+$/.test(source.slice(start,start+probeLimit+4)))return probeLimit+1;
+   let at=first??start;
+   let ordinary=at-start<=probeLimit?at-start:0;
+   while(at<end&&ordinary<=probeLimit){
+    const next=yield* graphemeEnd(source,at,end,expired),length=next-at;
+    if(length<=probeLimit)ordinary+=length;
+    at=next;
     if(expired?.())yield undefined;
    }
-   return points.slice(0,low).join('');
+   ordinaryLengths??=new Map();
+   if(ordinaryLengths.size>=16)ordinaryLengths.delete(ordinaryLengths.keys().next().value!);
+   ordinaryLengths.set(start,ordinary);
+   return ordinary;
+  }
+  function* fitsWide(count:number,width:number,firstEnd:number,firstWidth:number):Generator<undefined,boolean>{
+   const end=pending[head+count-1]!;
+   if(end===firstEnd)return firstWidth<=width;
+   let ordinary=0,start=sourceStart;
+   for(let i=0;i<count;i++){
+    const next=pending[head+i]!;
+    ordinary+=yield* ordinaryLength(start,next,i===0?firstEnd:undefined);
+    if(ordinary>probeLimit)return false;
+    start=next;
+    if(expired?.())yield undefined;
+   }
+   return (yield* measureWide(sourceStart,end))<=width;
+  }
+  function* splitUnit(end:number,firstEnd:number,firstWidth:number,width:number):Generator<undefined,number>{
+   if(firstEnd===end)return firstEnd;
+   const points=[firstEnd];
+   let at=firstEnd,ordinary=firstEnd-sourceStart<=probeLimit?firstEnd-sourceStart:0;
+   // Grow the fallback by graphemes. A failed probe brackets the exact split
+   // before scanning the suffix of an overlong word.
+   for(let wanted=16;;wanted*=2){
+    while(at<end&&points.length<wanted){
+     const next=yield* graphemeEnd(source,at,end,expired),length=next-at;
+     if(length<=probeLimit&&ordinary+length>probeLimit)break;
+     if(length<=probeLimit)ordinary+=length;
+     points.push(next);at=next;
+     if(expired?.())yield undefined;
+    }
+    const last=points.length-1;
+    const fits=function*(index:number):Generator<undefined,boolean>{
+     const stop=points[index]!;
+     if(index===0)return firstWidth<=width;
+     if(stop-sourceStart>probeLimit)return (yield* measureWide(sourceStart,stop))<=width;
+     if(expired?.())yield undefined;
+     return measure(source.slice(sourceStart,stop))<=width;
+    };
+    if(yield* fits(last)){
+     if(at===end||points.length<wanted)return at;
+     continue;
+    }
+    let low=wanted===16?0:wanted/2-1,high=last-1;
+    while(low<high){
+     const middle=Math.floor((low+high+1)/2);
+     if(yield* fits(middle))low=middle;else high=middle-1;
+    }
+    return points[low]!;
+   }
   }
   if(page?.lines.length)y+=6;
   for(;;){
@@ -184,30 +270,10 @@ export function* streamBookPages(blocks:readonly ContentBlock[],options:Paginati
     checkpoint?.({blockIndex,sourceStart,character:character+position,unitEnd,lastCount});
     page={anchor:anchor('body',character+position,blockIndex,sourceStart),lines:[]};y=12;
    }
-   const long=unitEnd-sourceStart>512;
-   // The run is a source range. Even constructing a long Latin or combining
-   // unit cannot materialize its unseen suffix.
-   let end=Math.min(unitEnd,sourceStart+512);
-   if(end<unitEnd&&/[\udc00-\udfff]/.test(source[end]!)&&/[\ud800-\udbff]/.test(source[end-1]!))end--;
-   const text=isNewline?'\n':source.slice(sourceStart,end);
-   // Most Chinese units contain a single code unit. Materialize grapheme
-   // arrays only for combining units and actual overflow.
-   let points:string[]|undefined;
-   const first=text.length===1?text:(points=graphemes(text))[0]??'';
-   let oversizedEnd=end;
-   if(long&&points?.length===1){
-    // Keep the whole cluster in the output, while using the bounded prefix
-    // as its width proxy. Extenders and joined code points never become a row
-    // of their own. This also keeps continuation checkpoints on cluster edges.
-    let checks=0,join=source[end-1]==='\u200d';
-    while(oversizedEnd<unitEnd){
-     const cp=String.fromCodePoint(source.codePointAt(oversizedEnd)!);
-     if(!join&&!MARK.test(cp))break;
-     join=cp==='\u200d';oversizedEnd+=cp.length;
-     if(++checks%8===0&&expired?.())yield undefined;
-    }
-   }
-   if(long&&points&&points.length>1)points.pop();
+   const long=unitEnd-sourceStart>probeLimit;
+   const text=isNewline?'\n':long?'':source.slice(sourceStart,unitEnd);
+   const first=isNewline||text.length===1?text:long?'':graphemes(text)[0]??'';
+   const firstEnd=long?yield* graphemeEnd(source,sourceStart,unitEnd,expired):sourceStart+first.length;
    if(expired?.())yield undefined;
    let bounds=circleLineBounds(width,height,y,lineHeight,round);
    let firstWidth:number|undefined;
@@ -219,7 +285,10 @@ export function* streamBookPages(blocks:readonly ContentBlock[],options:Paginati
      firstWidth=scaled(first,options.measureWithHint?options.measureWithHint(first,probe,font.fontSlot):options.measureBatch!([first,probe],font.fontSlot)[0]!);
     }
    }
-   if(firstWidth===undefined){if(expired?.())yield undefined;firstWidth=measure(first);}
+   if(firstWidth===undefined){
+    if(expired?.())yield undefined;
+    firstWidth=firstEnd-sourceStart>probeLimit?yield* measureWide(sourceStart,firstEnd,true):measure(long?source.slice(sourceStart,firstEnd):first);
+   }
    while(bounds.width<firstWidth&&y+lineHeight<height/2){
     y+=2;bounds=circleLineBounds(width,height,y,lineHeight,round);
     if(expired?.())yield undefined;
@@ -227,44 +296,39 @@ export function* streamBookPages(blocks:readonly ContentBlock[],options:Paginati
    let line='',consumed=0,raw=0;
    if(isNewline){head++;consumed=1;raw=unitEnd-sourceStart;}
    else {
-    if(long){
-     if(oversizedEnd>end){
-      line=source.slice(sourceStart,oversizedEnd);
-      if(oversizedEnd===unitEnd)head++;
-     }else line=yield* split(points??[text],bounds.width);
-    }else{
-     if(available()<lastCount)yield* fill(lastCount);
-     let high=256,low=0;
-     const fits=(n:number)=>{const value=shortCandidate(n);return value!==undefined&&measure(value)<=bounds.width;};
-     const estimated=Math.min(lastCount,available());
-     if(expired?.())yield undefined;
-     const initialFit=fits(estimated);
-     if(expired?.())yield undefined;
-     if(initialFit){
-      low=estimated;
-      while(low<high){
-       const wanted=Math.min(high,Math.max(low+1,low*2));
-       if(available()<wanted)yield* fill(wanted);
-       const next=Math.min(wanted,available());
-       if(next===low){high=low;break;}
-       const valid=fits(next);
-       if(expired?.())yield undefined;
-       if(valid)low=next;else{high=next-1;break;}
-      }
-     }else high=estimated-1;
+    if(available()<lastCount)yield* fill(lastCount);
+    let high=256,low=0;
+    const fits=(n:number)=>{
+     const value=shortCandidate(n);
+     return value===undefined?undefined:measure(value)<=bounds.width;
+    };
+    const estimated=Math.min(lastCount,available());
+    if(expired?.())yield undefined;
+    const initialFit=fits(estimated)??(yield* fitsWide(estimated,bounds.width,firstEnd,firstWidth));
+    if(expired?.())yield undefined;
+    if(initialFit){
+     low=estimated;
      while(low<high){
-      const middle=Math.floor((low+high+1)/2);
-      if(fits(middle))low=middle;else high=middle-1;
+      const wanted=Math.min(high,Math.max(low+1,low*2));
+      if(available()<wanted)yield* fill(wanted);
+      const next=Math.min(wanted,available());
+      if(next===low){high=low;break;}
+      const valid=fits(next)??(yield* fitsWide(next,bounds.width,firstEnd,firstWidth));
       if(expired?.())yield undefined;
+      if(valid)low=next;else{high=next-1;break;}
      }
-     if(low){line=shortCandidate(low)!;head+=low;lastCount=low;}
-     else{
-      if(oversizedEnd>end){
-      line=source.slice(sourceStart,oversizedEnd);
-      if(oversizedEnd===unitEnd)head++;
-     }else line=yield* split(points??[text],bounds.width);
-      if(sourceStart+line.length===unitEnd)head++;
-     }
+    }else high=estimated-1;
+    while(low<high){
+     const middle=Math.floor((low+high+1)/2);
+     if(fits(middle)??(yield* fitsWide(middle,bounds.width,firstEnd,firstWidth)))low=middle;else high=middle-1;
+     if(expired?.())yield undefined;
+    }
+    if(low){
+     line=source.slice(sourceStart,pending[head+low-1]!);head+=low;lastCount=low;
+    }else{
+     const end=yield* splitUnit(unitEnd,firstEnd,firstWidth,bounds.width);
+     line=source.slice(sourceStart,end);
+     if(end===unitEnd)head++;
     }
     raw=consumed=line.length;
     if(head===pending.length)yield* fill(1);

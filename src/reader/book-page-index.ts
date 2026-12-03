@@ -14,7 +14,7 @@ export interface PageIndexPort {
 }
 
 export const maxIndexedPages=4096;
-export const pageIndexVersion=3;
+export const pageIndexVersion=4;
 
 /** Hash raw UTF-16, including CRLF and lone surrogates. Block metadata and the
  * length prefix make source boundaries part of the identity. */

@@ -10,6 +10,7 @@ const selected=process.env.READER_SAMPLE
 const scheduler=process.env.READER_SCHED==='1'
 const queue=()=>Number(readFileSync('/proc/thread-self/schedstat','utf8').split(' ')[1])/1e6
 const options={width:233,height:233,round:true,fontSize:14,measure:(s:string)=>Array.from(s).length*10}
+const fixtures=selected==='combining'?{combining:[('乙甲'+'\u0301'.repeat(600)+'丙\n').repeat(166)]}:readerFixtures
 type Sample={wall:number;cpu:number;queue:number;layout:number;hash:number;measure:number;publish:number;step:number}
 const phases=['index-read','index-install','index-write'] as const
 const cpu=()=>{const t=process.threadCpuUsage();return (t.user+t.system)/1000}
@@ -18,7 +19,7 @@ function distribution(data:number[]){
  data.sort((a,b)=>a-b)
  return Object.fromEntries([.5,.95,.99,1].map(p=>[p===1?'max':'p'+p*100,round(data[Math.ceil(p*data.length)-1]??0)]))
 }
-for(const [name,chapters] of Object.entries(readerFixtures)){
+for(const [name,chapters] of Object.entries(fixtures)){
  if(selected&&selected!==name)continue
  const samples:Sample[]=[],atomic:number[]=[],forced:number[]=[]
  const outside=Object.fromEntries(phases.map(phase=>[phase,[] as number[]])) as Record<typeof phases[number],number[]>
@@ -45,7 +46,7 @@ for(const [name,chapters] of Object.entries(readerFixtures)){
    }
    try{await new Promise<void>((resolve,reject)=>{
     let position=target,turned=false
-    book=new ProgressiveBook(blocks,{...options,pageIndex:withIndex?index:undefined,profile,slices:{
+    book=new ProgressiveBook(blocks,{...options,...(name==='combining'?{measure:(s:string)=>s.replace(/\p{M}/gu,'').length*10}:{}),pageIndex:withIndex?index:undefined,profile,slices:{
      beforeSlice(){
       if(mode==='turn'){const start=performance.now();Bun.gc(true);if(i>=0)forced.push(performance.now()-start)}
       queued=scheduler?queue():0
