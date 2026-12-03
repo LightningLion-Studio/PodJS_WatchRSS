@@ -3,12 +3,13 @@ import type {ArticleManifest} from './manifest';
 import type {SyncedSource} from './library-wire';
 import type {SyncBodyCodec} from './article-body';
 import {hashJavaText} from './article-export';
+import {querySyncPages} from './sql-pages';
 let generationCounter=0;
 const key=(kind:string,id:string)=>kind+'\0'+id;
 export class PeerEchoStore {
  constructor(private readonly db:SqlDatabase,private readonly codec:SyncBodyCodec){}
  private signature(value:object){const row=value as Record<string,unknown>;return hashJavaText(JSON.stringify(Object.fromEntries(Object.keys(row).sort().map(k=>[k,row[k]]))),this.codec);}
- private async records(peer:string){return this.db.query('SELECT e.* FROM sync_peer_echo e JOIN sync_peer_echo_generation g ON g.peer_device_id=e.peer_device_id AND g.generation=e.generation WHERE e.peer_device_id=?',[peer]);}
+ private async records(peer:string){return querySyncPages(this.db,'SELECT e.* FROM sync_peer_echo e JOIN sync_peer_echo_generation g ON g.peer_device_id=e.peer_device_id AND g.generation=e.generation WHERE e.peer_device_id=? ORDER BY e.kind, e.entity_id',[peer]);}
  async filter(peer:string,articles:readonly ArticleManifest[],sources:readonly SyncedSource[]){
   const proof=new Map((await this.records(peer)).map(r=>[key(String(r.kind),String(r.entity_id)),r]));
   const keep=async(kind:string,id:string,row:{sourceDeviceId:string})=>row.sourceDeviceId!==peer||String(proof.get(key(kind,id))?.local_signature??'')!==await this.signature(row);
