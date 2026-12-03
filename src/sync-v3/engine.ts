@@ -1,5 +1,7 @@
-import {canonical, hexId, openOp, randomOp, sealOp, type Context, type EntityType} from './crypto';
+import {canonical, hexId, openOp, planes, randomOp, sealOp, utf8, type Context, type EntityType} from './crypto';
 import {isDecimal, splitOps, SyncV3Error, type Applied, type Conflict, type Entity, type Op, type Status, type SyncV3Http} from './http';
+import {compactTombstone} from './business-model';
+import {maxHlc} from './hlc';
 import {cid} from './wrc3';
 import {mergeBook, mergeBookmark, mergeBookProgress, mergeChannelCursor, mergeMetadata, mergeNote} from './merge';
 
@@ -10,7 +12,39 @@ export type Intent = {
   localProgress?: {payload: Payload; hlc: string};
 };
 export type Projection = {envelope: Entity; payload: Payload};
+export type PullQuarantineRecord = {
+  entityType: EntityType; entityId: string; revision: string; reason: string; updatedAt: number;
+  envelope?: Entity;
+};
+export type OutboxQuarantineRecord = {
+  entityType: EntityType; entityId: string; reason: string; updatedAt: number; intent: Intent;
+};
+export type PublishErrorKind = 'batch_retryable' | 'quota_exceeded' | 'poison';
 const compareSeq = (a: string, b: string) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
+const maxTombstonePlainBytes = 496;
+const poisonErrorMessages = new Set([
+  'entity_too_large', 'invalid_request', 'invalid_legacy_reference', 'invalid_conflict',
+  'invalid_blob_reference', 'client_non_canonical', 'client_chunk_corrupt',
+  'client_key_unavailable', 'client_aead_invalid', 'client_progress_exception_limit',
+  'client_cursor_exception_limit', 'client_state_limit', 'client_blob_unavailable',
+  'invalid_chapter_count', 'payload_too_large',
+]);
+export function classifyPublishError(error: unknown): PublishErrorKind {
+  if (error instanceof SyncV3Error) {
+    if (error.code === 'quota_exceeded') return 'quota_exceeded';
+    if (error.code === 'library_changed' || error.code === 'version_conflict' ||
+        error.code === 'feature_disabled' || error.code === 'disabled' ||
+        error.code === 'transport_error' || error.code === 'blob_missing' ||
+        error.code === 'upgrade_required') return 'batch_retryable';
+    if (error.status === 400 || error.status === 422) return 'poison';
+    return 'batch_retryable';
+  }
+  if (error instanceof TypeError) return 'poison';
+  if (error instanceof Error && poisonErrorMessages.has(error.message)) return 'poison';
+  return 'batch_retryable';
+}
+const errorReason = (error: unknown) => error instanceof Error ? error.message : String(error);
+
 export interface SyncStore {
   cursor(): Promise<{libraryId: string; after: string} | undefined>;
   /** Pages are staged. replace atomically publishes the snapshot, prunes clean extras and preserves intents. */
@@ -20,23 +54,86 @@ export interface SyncStore {
   apply(libraryId: string, after: string, rows: Projection[]): Promise<void>;
   /** Clear legacy references from stored rows and queued intents without deleting unsynced local content. */
   invalidateLegacy(): Promise<void>;
+  quarantine?(records: PullQuarantineRecord[]): Promise<void>;
+  quarantined?(): Promise<PullQuarantineRecord[]>;
+  clearQuarantine?(keys: {entityType: EntityType; entityId: string}[]): Promise<void>;
+  observeHlc?(remoteHlc: string): Promise<boolean>;
 }
 type PullApi = Pick<SyncV3Http, 'bootstrap' | 'updates'>;
 export class SyncV3Pull {
-  constructor(private readonly ctx: Context, private readonly http: PullApi, private readonly store: SyncStore) {}
-  private async rows(entities: Entity[]) {
+  private lastKeyVersion?: number;
+  constructor(private readonly ctx: Context, private readonly http: PullApi, private readonly store: SyncStore,
+    private readonly now: () => number = Date.now) {}
+  private async openEntity(envelope: Entity): Promise<Projection> {
+    if (!envelope || !isDecimal(envelope.lastSeq) || !isDecimal(envelope.revision) ||
+        typeof envelope.deleted !== 'boolean') throw Error('invalid_sync_entity');
+    const payload = await openOp<Payload>(this.ctx, envelope);
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
+        (payload.deleted !== undefined && typeof payload.deleted !== 'boolean') || !!payload.deleted !== envelope.deleted)
+      throw Error('invalid_sync_entity');
+    return {envelope, payload};
+  }
+  private async rows(entities: Entity[], seqBounds?: {after: string; nextAfter: string}) {
     if (!Array.isArray(entities) || entities.length > 500) throw Error('invalid_sync_page');
     const rows: Projection[] = [];
+    const quarantined: PullQuarantineRecord[] = [];
+    const resolved: {entityType: EntityType; entityId: string}[] = [];
     for (const envelope of entities) {
-      if (!envelope || !isDecimal(envelope.lastSeq) || !isDecimal(envelope.revision) ||
-          typeof envelope.deleted !== 'boolean') throw Error('invalid_sync_entity');
-      const payload = await openOp<Payload>(this.ctx, envelope);
-      if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
-          (payload.deleted !== undefined && typeof payload.deleted !== 'boolean') || !!payload.deleted !== envelope.deleted)
-        throw Error('invalid_sync_entity');
-      rows.push({envelope, payload});
+      if (!envelope || typeof envelope !== 'object' || typeof envelope.entityType !== 'string' ||
+          typeof envelope.entityId !== 'string') throw Error('invalid_sync_page');
+      if (seqBounds && isDecimal(envelope.lastSeq) &&
+          (compareSeq(envelope.lastSeq, seqBounds.after) <= 0 || compareSeq(envelope.lastSeq, seqBounds.nextAfter) > 0)) {
+        throw Error('invalid_sync_page');
+      }
+      try {
+        const projection = await this.openEntity(envelope);
+        rows.push(projection);
+        resolved.push({entityType: envelope.entityType, entityId: envelope.entityId});
+      } catch (error) {
+        quarantined.push({
+          entityType: envelope.entityType,
+          entityId: envelope.entityId,
+          revision: isDecimal(envelope.revision) ? envelope.revision : '0',
+          reason: errorReason(error),
+          updatedAt: this.now(),
+          envelope,
+        });
+      }
     }
-    return rows;
+    return {rows, quarantined, resolved};
+  }
+  private async observeRows(rows: readonly Projection[]) {
+    if (!this.store.observeHlc) return;
+    for (const row of rows) await this.store.observeHlc(row.envelope.hlc);
+  }
+  private async recordQuarantine(quarantined: PullQuarantineRecord[], resolved: {entityType: EntityType; entityId: string}[]) {
+    if (quarantined.length) await this.store.quarantine?.(quarantined);
+    if (resolved.length) await this.store.clearQuarantine?.(resolved);
+  }
+  private async retryQuarantined(libraryId: string, after: string, activeKeyVersion: number) {
+    if (!this.store.quarantined) return;
+    const items = await this.store.quarantined();
+    if (!items.length) return;
+    const keyRingChanged = this.lastKeyVersion !== undefined && this.lastKeyVersion !== activeKeyVersion;
+    const recovered: Projection[] = [];
+    const cleared: {entityType: EntityType; entityId: string}[] = [];
+    for (const item of items) {
+      const env = item.envelope;
+      if (!env) continue;
+      const keyAvailable = item.reason === 'client_key_unavailable' && !!await this.ctx.readKey(env.keyVersion);
+      if (!keyRingChanged && !keyAvailable) continue;
+      try {
+        recovered.push(await this.openEntity(env));
+        cleared.push({entityType: item.entityType, entityId: item.entityId});
+      } catch {
+        // Still quarantined until a newer revision or valid key arrives.
+      }
+    }
+    if (recovered.length) {
+      await this.store.apply(libraryId, after, recovered);
+      await this.store.clearQuarantine?.(cleared);
+      await this.observeRows(recovered);
+    }
   }
   private async bootstrap(libraryId: string) {
     let cursor: string | undefined, snapshot: string | undefined;
@@ -46,7 +143,10 @@ export class SyncV3Pull {
       if (!isDecimal(page.snapshotSeq) || (snapshot !== undefined && snapshot !== page.snapshotSeq))
         throw Error('invalid_sync_page');
       snapshot = page.snapshotSeq;
-      await this.store.stage(libraryId, snapshot, await this.rows(page.entities), cursor === undefined);
+      const {rows, quarantined, resolved} = await this.rows(page.entities);
+      await this.store.stage(libraryId, snapshot, rows, cursor === undefined);
+      await this.recordQuarantine(quarantined, resolved);
+      await this.observeRows(rows);
       if (!page.hasMore) {
         await this.store.replace(libraryId, snapshot);
         return snapshot;
@@ -61,8 +161,12 @@ export class SyncV3Pull {
     try {
       const existing = await this.store.cursor();
       if (existing && existing.libraryId !== libraryId) await this.store.invalidateLegacy();
-      let after = existing?.libraryId === libraryId ? existing.after : await this.bootstrap(libraryId);
-      let reset = false;
+      const headRolledBack = existing?.libraryId === libraryId &&
+        isDecimal(status.headSeq) && compareSeq(status.headSeq, existing.after) < 0;
+      let after = existing?.libraryId === libraryId && !headRolledBack
+        ? existing.after
+        : await this.bootstrap(libraryId);
+      let reset = headRolledBack;
       for (;;) {
         let page;
         try { page = await this.http.updates(after, libraryId); }
@@ -73,14 +177,27 @@ export class SyncV3Pull {
           continue;
         }
         if (page.libraryId !== libraryId) throw new SyncV3Error(409, 'library_changed');
-        if (!isDecimal(page.nextAfter) || compareSeq(page.nextAfter, after) < 0 ||
-            (page.hasMore && page.nextAfter === after)) throw Error('invalid_sync_page');
-        const rows = await this.rows(page.ops);
-        if (rows.some(({envelope}) => compareSeq(envelope.lastSeq, after) <= 0 ||
-            compareSeq(envelope.lastSeq, page.nextAfter) > 0)) throw Error('invalid_sync_page');
+        if (!isDecimal(page.nextAfter)) throw Error('invalid_sync_page');
+        const seqRolledBack =
+          (isDecimal(page.headSeq) && compareSeq(page.headSeq, after) < 0) ||
+          compareSeq(page.nextAfter, after) < 0;
+        if (seqRolledBack) {
+          if (reset) throw Error('invalid_sync_page');
+          after = await this.bootstrap(libraryId);
+          reset = true;
+          continue;
+        }
+        if (page.hasMore && page.nextAfter === after) throw Error('invalid_sync_page');
+        const {rows, quarantined, resolved} = await this.rows(page.ops, {after, nextAfter: page.nextAfter});
         await this.store.apply(libraryId, page.nextAfter, rows);
+        await this.recordQuarantine(quarantined, resolved);
+        await this.observeRows(rows);
         after = page.nextAfter;
-        if (!page.hasMore) return;
+        if (!page.hasMore) {
+          await this.retryQuarantined(libraryId, after, status.activeKeyVersion);
+          this.lastKeyVersion = status.activeKeyVersion;
+          return;
+        }
       }
     } catch (error) {
       if (error instanceof SyncV3Error && error.code === 'library_changed') await this.store.invalidateLegacy();
@@ -96,16 +213,24 @@ export interface ConflictOptions {
   /** Rebuild the complete reference list from the merged payload, including manifests and segments. */
   references(intent: Intent): Promise<Pick<Intent, 'referencedCids' | 'legacyCarrierIds'>>;
 }
-export async function resolveConflict(ctx: Context, local: Intent, remote: Conflict, options: ConflictOptions): Promise<Intent | null> {
+export async function resolveConflictIntents(ctx: Context, local: Intent, remote: Conflict, options: ConflictOptions): Promise<Intent[]> {
   const latest = remote.latestEntity;
   if (!latest) {
     if (remote.currentVersion !== '0') throw Error('invalid_conflict');
-    return {...local, expectedVersion: '0'};
+    return [compactTombstone({...local, expectedVersion: '0'})];
   }
   if (latest.entityId !== local.entityId || latest.entityType !== local.entityType || latest.revision !== remote.currentVersion)
     throw Error('invalid_conflict');
   const current = await openOp<Payload>(ctx, latest);
   if (!!current.deleted !== latest.deleted) throw Error('invalid_conflict');
+  const localHlc = local.localProgress?.hlc ?? local.hlc;
+  const mergedHlc = maxHlc(localHlc, latest.hlc);
+  const finalize = async (candidate: Intent): Promise<Intent> => {
+    const compacted = compactTombstone(candidate);
+    const {referencedCids: _refs, legacyCarrierIds: _legacy, ...withoutOldReferences} = compacted;
+    if (compacted.payload.deleted === true) return withoutOldReferences;
+    return {...withoutOldReferences, ...await options.references(compacted)};
+  };
   let payload: Payload;
   switch (local.entityType) {
     case 'book_progress':
@@ -114,19 +239,32 @@ export async function resolveConflict(ctx: Context, local: Intent, remote: Confl
       break;
     case 'channel_cursor':
       payload = mergeChannelCursor(local.payload as unknown as Parameters<typeof mergeChannelCursor>[0],
-        current as unknown as Parameters<typeof mergeChannelCursor>[0], await options.itemTimes(local.entityId),options.preserveDetachedCursorItems) as unknown as Payload;
+        current as unknown as Parameters<typeof mergeChannelCursor>[0],
+        await options.itemTimes(local.entityId), options.preserveDetachedCursorItems ?? true) as unknown as Payload;
       break;
     case 'note': {
-      if (local.payload.deleted || current.deleted) {
-        payload = mergeMetadata(local.payload,current,local.hlc,latest.hlc);
-        break;
+      const localDeleted = !!local.payload.deleted, remoteDeleted = !!current.deleted;
+      const needsCopy = localDeleted !== remoteDeleted ||
+        (!localDeleted && !remoteDeleted && local.payload.contentSha256 !== current.contentSha256);
+      const copyId = needsCopy ? await options.copyId() : local.entityId;
+      const {original, copy} = mergeNote(
+        local.payload as typeof current & Parameters<typeof mergeNote>[0],
+        current as typeof current & Parameters<typeof mergeNote>[0],
+        local.hlc, latest.hlc, copyId,
+      );
+      const out: Intent[] = [];
+      if (copy) {
+        out.push(await finalize({
+          ...local, entityId: copy.noteId, payload: copy, expectedVersion: '0', hlc: mergedHlc,
+        }));
       }
-      const {original, copy} = mergeNote(local.payload as typeof current & Parameters<typeof mergeNote>[0],
-        current as typeof current & Parameters<typeof mergeNote>[0], local.hlc, latest.hlc,
-        local.payload.contentSha256 === current.contentSha256 ? local.entityId : await options.copyId());
-      if (copy) return {...local, entityId: copy.noteId, payload: copy, expectedVersion: '0'};
-      payload = original;
-      break;
+      const origIntent = compactTombstone({
+        ...local, payload: original, expectedVersion: latest.revision, hlc: mergedHlc,
+      });
+      if (canonical(origIntent.payload) !== canonical(current)) {
+        out.push(await finalize(origIntent));
+      }
+      return out;
     }
     case 'book': {
       type Book = Payload & Parameters<typeof mergeBook>[0];
@@ -134,6 +272,10 @@ export async function resolveConflict(ctx: Context, local: Intent, remote: Confl
       break;
     }
     case 'bookmark': {
+      if (local.payload.deleted || current.deleted) {
+        payload = mergeMetadata(local.payload, current, local.hlc, latest.hlc);
+        break;
+      }
       type Bookmark = Payload & Parameters<typeof mergeBookmark>[0];
       payload = mergeBookmark(local.payload as Bookmark, current as Bookmark);
       break;
@@ -141,12 +283,16 @@ export async function resolveConflict(ctx: Context, local: Intent, remote: Confl
     default:
       payload = mergeMetadata(local.payload, current, local.hlc, latest.hlc);
   }
-  if (canonical(payload) === canonical(current)) return null;
-  const localHlc = local.localProgress?.hlc ?? local.hlc;
-  const merged = {...local, payload, expectedVersion: latest.revision, hlc: localHlc >= latest.hlc ? localHlc : latest.hlc,
-    ...(local.entityType === 'book_progress' ? {localProgress: local.localProgress ?? {payload: local.payload, hlc: local.hlc}} : {})};
-  const {referencedCids: _refs, legacyCarrierIds: _legacy, ...withoutOldReferences} = merged;
-  return {...withoutOldReferences, ...await options.references(merged)};
+  const merged = compactTombstone({
+    ...local, payload, expectedVersion: latest.revision, hlc: mergedHlc,
+    ...(local.entityType === 'book_progress' ? {localProgress: local.localProgress ?? {payload: local.payload, hlc: local.hlc}} : {}),
+  });
+  if (canonical(merged.payload) === canonical(current)) return [];
+  return [await finalize(merged)];
+}
+export async function resolveConflict(ctx: Context, local: Intent, remote: Conflict, options: ConflictOptions): Promise<Intent | null> {
+  const intents = await resolveConflictIntents(ctx, local, remote, options);
+  return intents[0] ?? null;
 }
 
 type WriteApi = Pick<SyncV3Http, 'ops' | 'checkBlobs' | 'putBlob'> & Partial<Pick<SyncV3Http, 'uploadBlobs' | 'setBlobTransport'>>;
@@ -156,6 +302,9 @@ export interface Outbox {
   prepare(intent: Intent, seal: () => Promise<Op>): Promise<Op>;
   /** Replace the same intent version only. A concurrent edit must stay queued. */
   settled(intent: Intent, retry: Intent | null): Promise<boolean>;
+  queue?(intent: Intent): Promise<void>;
+  quarantineIntent?(intent: Intent, reason: string): Promise<boolean>;
+  observeHlc?(remoteHlc: string): Promise<boolean>;
   localBlob(cid: string): Promise<Uint8Array>;
   invalidateLegacy(): Promise<void>;
 }
@@ -166,58 +315,174 @@ export async function flushOps(ctx: Context, http: WriteApi, outbox: Outbox, sta
   if (!status.writable) return false;
   if (status.blobTransport) http.setBlobTransport?.(status.blobTransport);
   let wrote = false;
+  let quotaExceeded = false;
   let pending = (await outbox.pending()).sort((a, b) => Number(owners.has(b.entityType)) - Number(owners.has(a.entityType))).slice(0, 8);
+  const quarantine = async (intent: Intent, error: unknown) => {
+    await outbox.quarantineIntent?.(intent, errorReason(error));
+  };
   try {
     for (let attempt = 0; pending.length && attempt <= 3; attempt++) {
-      const ops = await Promise.all(pending.map(intent => outbox.prepare(intent, async () => {
-        if (!isDecimal(intent.expectedVersion)) throw Error('invalid_request');
-        const {entityType, entityId, hlc, payload, expectedVersion} = intent;
-        const deleted = payload.deleted === true;
-        if (intent.legacyCarrierIds?.some(id => !hexId.test(id))) throw Error('invalid_legacy_reference');
-        const route = await randomOp(ctx, {entityType, entityId, hlc, keyVersion: status.activeKeyVersion});
-        return {...await sealOp(ctx, route, payload), expectedVersion, deleted,
-          ...(!deleted && intent.referencedCids?.length ? {referencedCids: intent.referencedCids} : {}),
-          ...(!deleted && intent.legacyCarrierIds?.length ? {legacyCarrierIds: intent.legacyCarrierIds} : {})};
-      })));
-      const results: (Applied | Conflict)[] = [];
-      for (const batch of splitOps(ops)) {
-        const refs = [...new Set(batch.flatMap(op => op.referencedCids ?? []))].sort();
-        const uploadAll = async (missing: Iterable<string>) => {
+      const candidates = quotaExceeded ? pending.filter(intent => planes[intent.entityType] === 'state') : pending;
+      if (!candidates.length) return wrote;
+      const prepared: {intent: Intent; op: Op}[] = [];
+      for (const intent of candidates) {
+        try {
+          const op = await outbox.prepare(intent, async () => {
+            if (!isDecimal(intent.expectedVersion)) throw Error('invalid_request');
+            const effective = compactTombstone(intent);
+            const {entityType, entityId, hlc, payload, expectedVersion} = effective;
+            const deleted = payload.deleted === true;
+            if (deleted && utf8(canonical(payload)).length > maxTombstonePlainBytes) throw Error('entity_too_large');
+            if (effective.legacyCarrierIds?.some(id => !hexId.test(id))) throw Error('invalid_legacy_reference');
+            const route = await randomOp(ctx, {entityType, entityId, hlc, keyVersion: status.activeKeyVersion});
+            return {...await sealOp(ctx, route, payload), expectedVersion, deleted,
+              ...(!deleted && effective.referencedCids?.length ? {referencedCids: effective.referencedCids} : {}),
+              ...(!deleted && effective.legacyCarrierIds?.length ? {legacyCarrierIds: effective.legacyCarrierIds} : {})};
+          });
+          prepared.push({intent, op});
+        } catch (error) {
+          const kind = classifyPublishError(error);
+          if (kind === 'poison') {
+            await quarantine(intent, error);
+            continue;
+          }
+          if (kind === 'quota_exceeded') {
+            quotaExceeded = true;
+            if (planes[intent.entityType] === 'meta') continue;
+          }
+          throw error;
+        }
+      }
+      if (!prepared.length) return wrote;
+      const pairs: {intent: Intent; result: Applied | Conflict}[] = [];
+      const submitItems = async (items: {intent: Intent; op: Op}[]) => {
+        if (!items.length) return;
+        const active = [...items];
+        const uploadAll = async (missing: Iterable<string>, current: {intent: Intent; op: Op}[]) => {
+          const allowedRefs = new Set(current.flatMap(entry => entry.op.referencedCids ?? []));
           const blobs = new Map<string, Uint8Array>();
+          const poisoned = new Set<{intent: Intent; op: Op}>();
           for (const id of missing) {
-            if (!refs.includes(id)) throw Error('invalid_blob_reference');
+            if (!allowedRefs.has(id)) throw Error('invalid_blob_reference');
             if (blobs.has(id)) continue;
-            const wire = await outbox.localBlob(id);
-            if (await cid(ctx, wire) !== id) throw Error('client_chunk_corrupt');
-            blobs.set(id, wire);
+            try {
+              const wire = await outbox.localBlob(id);
+              if (await cid(ctx, wire) !== id) throw Error('client_chunk_corrupt');
+              blobs.set(id, wire);
+            } catch (error) {
+              if (classifyPublishError(error) !== 'poison') throw error;
+              for (const entry of current) {
+                if (entry.op.referencedCids?.includes(id) && !poisoned.has(entry)) {
+                  poisoned.add(entry);
+                  await quarantine(entry.intent, error);
+                }
+              }
+            }
+          }
+          if (poisoned.size) {
+            for (const entry of poisoned) {
+              const idx = active.indexOf(entry);
+              if (idx >= 0) active.splice(idx, 1);
+            }
+            const remainingRefs = new Set(active.flatMap(entry => entry.op.referencedCids ?? []));
+            for (const id of [...blobs.keys()]) if (!remainingRefs.has(id)) blobs.delete(id);
           }
           if (!blobs.size) return;
           if (http.uploadBlobs) await http.uploadBlobs(libraryId, blobs, true);
           else for (const [id, wire] of blobs) await http.putBlob(libraryId, id, wire);
         };
+        const refs = [...new Set(active.flatMap(entry => entry.op.referencedCids ?? []))].sort();
         for (let i = 0; i < refs.length; i += 64) {
           const slice = refs.slice(i, i + 64);
-          const checked = await http.checkBlobs(libraryId, slice);
-          if (!Array.isArray(checked.missing) || checked.missing.some(id => !slice.includes(id))) throw Error('invalid_blob_reference');
-          await uploadAll(checked.missing);
+          try {
+            const checked = await http.checkBlobs(libraryId, slice);
+            if (!Array.isArray(checked.missing) || checked.missing.some(id => !slice.includes(id))) throw Error('invalid_blob_reference');
+            await uploadAll(checked.missing, active);
+          } catch (error) {
+            const kind = classifyPublishError(error);
+            if (kind === 'quota_exceeded') {
+              quotaExceeded = true;
+              const stateOnly = active.filter(entry => planes[entry.intent.entityType] === 'state');
+              if (stateOnly.length && stateOnly.length < active.length) {
+                await submitItems(stateOnly);
+              }
+              return;
+            }
+            throw error;
+          }
         }
-        const reply = await http.ops(libraryId, batch).catch(async error => {
-          if (!(error instanceof SyncV3Error) || error.code !== 'blob_missing' || !Array.isArray(error.details.missingCids) ||
-              !error.details.missingCids.length) throw error;
-          await uploadAll(error.details.missingCids as string[]);
-          return http.ops(libraryId, batch);
-        });
-        if (!Array.isArray(reply.results) || reply.results.length !== batch.length ||
-            reply.results.some((result, i) => result.opId !== batch[i].opId)) throw Error('invalid_sync_results');
-        results.push(...reply.results);
+        if (!active.length) return;
+        const batchOps = active.map(entry => entry.op);
+        try {
+          const reply = await http.ops(libraryId, batchOps).catch(async error => {
+            if (!(error instanceof SyncV3Error) || error.code !== 'blob_missing' || !Array.isArray(error.details.missingCids) ||
+                !error.details.missingCids.length) throw error;
+            await uploadAll(error.details.missingCids as string[], active);
+            if (!active.length) return {headSeq: '0', results: [] as (Applied | Conflict)[]};
+            return http.ops(libraryId, active.map(entry => entry.op));
+          });
+          if (!active.length) return;
+          if (!Array.isArray(reply.results) || reply.results.length !== active.length ||
+              reply.results.some((result, i) => result.opId !== active[i].op.opId)) throw Error('invalid_sync_results');
+          for (let i = 0; i < active.length; i++) pairs.push({intent: active[i].intent, result: reply.results[i]});
+        } catch (error) {
+          const kind = classifyPublishError(error);
+          if (kind === 'quota_exceeded') {
+            quotaExceeded = true;
+            const stateOnly = active.filter(entry => planes[entry.intent.entityType] === 'state');
+            if (stateOnly.length && stateOnly.length < active.length) {
+              await submitItems(stateOnly);
+            }
+            return;
+          }
+          if (kind === 'poison') {
+            if (active.length === 1) {
+              await quarantine(active[0].intent, error);
+              return;
+            }
+            for (const single of active) await submitItems([single]);
+            return;
+          }
+          throw error;
+        }
+      };
+      const opBatches = splitOps(prepared.map(entry => entry.op));
+      let offset = 0;
+      for (const batch of opBatches) {
+        const chunk = prepared.slice(offset, offset + batch.length);
+        offset += batch.length;
+        await submitItems(chunk);
       }
       const retry: Intent[] = [];
-      for (const [i, result] of results.entries()) {
-        const intent = pending[i];
+      for (const {intent, result} of pairs) {
         if (result.status === 'conflict') {
-          const merged = await resolveConflict(ctx, intent, result, options);
-          const stored = await outbox.settled(intent, merged);
-          if (merged && stored) retry.push(merged);
+          if (result.latestEntity) await outbox.observeHlc?.(result.latestEntity.hlc);
+          let resolved: Intent[];
+          try {
+            resolved = await resolveConflictIntents(ctx, intent, result, options);
+          } catch (error) {
+            if (classifyPublishError(error) === 'poison') {
+              await quarantine(intent, error);
+              continue;
+            }
+            throw error;
+          }
+          if (!resolved.length) {
+            await outbox.settled(intent, null);
+          } else if (resolved.length === 1) {
+            const stored = await outbox.settled(intent, resolved[0]);
+            if (stored) retry.push(resolved[0]);
+          } else {
+            const primaryIdx = resolved.findIndex(r => r.entityId === intent.entityId);
+            const primary = primaryIdx >= 0 ? resolved[primaryIdx] : resolved[resolved.length - 1];
+            const extras = resolved.filter(r => r !== primary);
+            for (const extra of extras) {
+              await outbox.queue?.(extra);
+              retry.push(extra);
+            }
+            const stored = await outbox.settled(intent, primary);
+            if (stored) retry.push(primary);
+          }
         } else if (result.status === 'applied' || result.status === 'duplicate_applied') {
           wrote = true;
           await outbox.settled(intent, null);

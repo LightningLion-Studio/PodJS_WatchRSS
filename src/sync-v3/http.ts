@@ -28,6 +28,10 @@ export type Applied = {opId: string; status: 'applied' | 'duplicate_applied'; se
 export type Conflict = {opId: string; status: 'conflict'; currentVersion: string; currentSeq: string; latestEntity: Entity | null};
 // The server accepts at most 512 KiB. Leave room for JSON framing.
 const maxOpBatchBytes = 480 * 1024;
+export const defaultBootstrapLimit = 200;
+export const defaultBootstrapMaxBytes = 262_144;
+export const defaultUpdatesLimit = 100;
+export const defaultUpdatesMaxBytes = 262_144;
 export function splitOps(ops: Op[]) {
   const batches: Op[][] = [];
   let batch: Op[] = [], size = 10;
@@ -233,16 +237,17 @@ export class SyncV3Http {
     return reply;
   }
   provision() { return this.json<Provision>('POST', '/provision', {}); }
-  bootstrap(cursor?: string, snapshotSeq?: string, libraryId?: string) {
+  bootstrap(cursor?: string, snapshotSeq?: string, libraryId?: string, maxBytes = defaultBootstrapMaxBytes) {
     if ((cursor !== undefined) !== (snapshotSeq !== undefined) ||
-        (snapshotSeq !== undefined && !isDecimal(snapshotSeq))) throw badReq();
+        (snapshotSeq !== undefined && !isDecimal(snapshotSeq)) || !posInt(maxBytes)) throw badReq();
     return this.json<{libraryId: string; snapshotSeq: string; hasMore: boolean; nextCursor: string | null; entities: Entity[]}>(
-      'GET', '/bootstrap?limit=20' + (cursor ? '&cursor=' + encodeURIComponent(cursor) + '&snapshotSeq=' + snapshotSeq : ''), undefined, libraryId);
+      'GET', `/bootstrap?limit=${defaultBootstrapLimit}&maxBytes=${maxBytes}` +
+        (cursor ? '&cursor=' + encodeURIComponent(cursor) + '&snapshotSeq=' + snapshotSeq : ''), undefined, libraryId);
   }
-  updates(after: string, libraryId?: string) {
-    if (!isDecimal(after)) throw badReq();
+  updates(after: string, libraryId?: string, maxBytes = defaultUpdatesMaxBytes) {
+    if (!isDecimal(after) || !posInt(maxBytes)) throw badReq();
     return this.json<{libraryId: string; headSeq: string; hasMore: boolean; nextAfter: string; ops: (Entity & {seq: string})[]}>(
-      'GET', '/updates?limit=6&after=' + after, undefined, libraryId);
+      'GET', `/updates?limit=${defaultUpdatesLimit}&maxBytes=${maxBytes}&after=` + after, undefined, libraryId);
   }
   protected postOps(path: '/ops' | '/migration/import', ops: Op[], libraryId?: string) {
     if (splitOps(ops).length !== 1) throw Error('invalid_op_batch');

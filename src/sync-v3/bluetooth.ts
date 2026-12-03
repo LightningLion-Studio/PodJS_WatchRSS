@@ -1,6 +1,6 @@
 import {equalAuthenticationTag, hex} from '@podjs/framework/crypto';
 import {b64url, canonical, concat, domainKey, hexId, lp, prefix, text, u32, unb64url, utf8, view, type Context} from './crypto';
-import {cid, crc32, manifestIndex, maxRecordSize, readHeader} from './wrc3';
+import {cid, crc32, manifestIndex, maxRecordSize, openRecord, readHeader} from './wrc3';
 
 export const bluetoothCapability = {version: 3, framing: 'WRB3', maxChunkWireBytes: maxRecordSize} as const;
 export const enum FrameType { Control = 1, Chunk = 2, Ack = 3 }
@@ -36,6 +36,7 @@ export function decodeHeader(header: Uint8Array) {
 }
 export interface BlockCache {
   has(blobId: string, index: number): Promise<boolean>;
+  hasMany?(blobId: string, range: [number, number]): Promise<Set<number>>;
   get(blobId: string, index: number): Promise<Uint8Array | undefined>;
   put(blobId: string, index: number, wire: Uint8Array): Promise<void>;
   remove(blobId: string, index: number): Promise<void>;
@@ -76,7 +77,13 @@ export async function haveChunks(cache: BlockCache, blobId: string, count: numbe
     throw Error('invalid_wrb3');
   }
   const bitmap = new Uint8Array(Math.ceil(count / 8));
-  for (let i = range[0]; i <= range[1]; i++) if (await cache.has(blobId, i)) bitmap[i >>> 3] |= 1 << (i & 7);
+  if (cache.hasMany) {
+    for (const i of await cache.hasMany(blobId, range)) {
+      if (i >= range[0] && i <= range[1]) bitmap[i >>> 3] |= 1 << (i & 7);
+    }
+  } else {
+    for (let i = range[0]; i <= range[1]; i++) if (await cache.has(blobId, i)) bitmap[i >>> 3] |= 1 << (i & 7);
+  }
   return b64url(bitmap);
 }
 function controlPayload(frame: Awaited<ReturnType<typeof receive>>) {
@@ -136,6 +143,9 @@ export async function receiveWrb3(io: FrameIO, ctx: Context, watchDeviceId: stri
               Math.max(1, Math.ceil(header.total / 65536)) !== transfer.count) throw Error('invalid_wrb3');
           transfer.transferId = transferId;
         } catch { ack[8] = 4; }
+        if (!ack[8]) {
+          try { await openRecord(ctx, wire); } catch { ack[8] = 2; }
+        }
         if (!ack[8]) {
           try { await cache.put(transfer.blobId, index, wire); transfer.acked.add(index); } catch { ack[8] = 3; }
         }

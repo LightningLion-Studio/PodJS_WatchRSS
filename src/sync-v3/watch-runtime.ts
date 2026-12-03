@@ -86,8 +86,9 @@ export async function syncWatchV3Business(ctx: Context, api: SyncV3Http, store: 
   const business = await openBusiness();
   const basis = await business.capture();
   while ((await store.pending()).length) {
-    await flushOps(ctx,api,store,status,business.conflicts);
+    const wrote = await flushOps(ctx,api,store,status,business.conflicts);
     await pull.pull(status);
+    if (!wrote) break;
   }
   await business.project(basis);
 }

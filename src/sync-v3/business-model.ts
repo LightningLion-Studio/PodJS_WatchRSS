@@ -4,15 +4,18 @@ import {isImportedContentUrl} from '../core/imported-content';
 import {canonicalRssUrl} from '../cloud/rss-identity';
 import {cidPattern, idPattern, naturalId, type Context, type EntityType, utf8, uuidAccount} from './crypto';
 import type {Intent, Payload} from './engine';
+import {formatHlc, HlcClock, maxHlc, parseHlc} from './hlc';
 import {compressReadState, type BookProgress, type ChannelCursor} from './merge';
+
+export {formatHlc, HlcClock, maxHlc, parseHlc};
 
 export type V2MetadataRow = {kind: Kind; id: string; value: Payload; deleted: boolean;
   legacy?: {carrierId: string; sourceHash: string; packageBytes: number}};
 type Reading = {chapterIndex: number; isRead: boolean; readingProgressMicros: number;
   readingPositionBytes: number; readingPositionChangedAt: number; favoriteSaved?: boolean; favoriteChangedAt?: number};
 
-export function watchHlc(at: number, device: string) {
-  return String(Math.max(0, Math.min(9_999_999_999_999, Math.trunc(at)))).padStart(13, '0') + '-0000-' + device;
+export function watchHlc(at: number, device: string, counter = 0) {
+  return formatHlc(at, counter, device);
 }
 
 export function bookProgress(bookId: string, chapterCount: number, deletions: number[], deletedAt: number,
@@ -28,7 +31,9 @@ export function bookProgress(bookId: string, chapterCount: number, deletions: nu
   for (const row of byIndex.values()) {
     if (row.readingPositionChangedAt > 0 && (!cursor || row.readingPositionChangedAt > cursor.readingPositionChangedAt ||
         row.readingPositionChangedAt === cursor.readingPositionChangedAt && row.chapterIndex > cursor.chapterIndex)) cursor = row;
-    if (row.isRead && row.chapterIndex <= sparse.readMaxOrdinal) floorTime = Math.max(floorTime, row.readingPositionChangedAt);
+    if (row.isRead && (sparse.readRanges !== undefined || row.chapterIndex <= sparse.readMaxOrdinal)) {
+      floorTime = Math.max(floorTime, row.readingPositionChangedAt);
+    }
   }
   for (const id of sparse.extraRead) stamp(id, 'read', byIndex.get(id)?.readingPositionChangedAt ?? 0, 1);
   for (const id of sparse.unreadExceptions) stamp(id, 'read', byIndex.get(id)?.readingPositionChangedAt ?? 0, 0);

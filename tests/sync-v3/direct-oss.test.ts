@@ -556,7 +556,7 @@ test('presigned URL expires at expiresAt - 60s, refreshes once on 403, clears on
   const api = new SyncV3Http({
     request: async req => {
       if (req.url.endsWith('/status')) return jsonReply(baseStatus);
-      if (req.url.endsWith('/updates?limit=6&after=0') && triggerLibraryChanged) {
+      if (req.url.includes('/updates?') && req.url.endsWith('&after=0') && triggerLibraryChanged) {
         return jsonReply({error: {code: 'library_changed'}}, 409);
       }
       if (req.url.endsWith('/blobs/download-urls')) {

@@ -90,7 +90,7 @@ test('dual track queries status each round, provisions empty libraries, waits th
     phase = 'no_library';
     expect(await round.sync()).toEqual({track: 'v3'});
     expect(requests.map(r => r.path)).toEqual(['/status','/status','/status','/provision','/status',
-      '/bootstrap?limit=20','/updates?limit=6&after=5']);
+      '/bootstrap?limit=200&maxBytes=262144','/updates?limit=100&maxBytes=262144&after=5']);
     expect(requests.every(r => r.headers['X-WatchRSS-Sync-Capability'] === '3')).toBe(true);
     phase = 'v2_retired';
     await expect(round.sync()).rejects.toMatchObject({status: 426, code: 'upgrade_required'});
@@ -202,8 +202,7 @@ test('WRB3 receives original ciphertext into durable cache, reconnects with a bi
     const wire = unhex(vectors['TV-04'].expected.chunk1.recordHex);
     const blobId = hex(readHeader(wire).id);
     const replayCrypto = {...crypto, random: async () => unhex(auth.watchNonce),
-      encrypt: async () => { throw Error('unexpected_encrypt'); },
-      decrypt: async () => { throw Error('unexpected_decrypt'); }};
+      encrypt: async () => { throw Error('unexpected_encrypt'); }};
     const bt = context(replayCrypto, ctx.accountId, async version=>version===2 ? new Uint8Array(32).fill(42) : ctx.readKey(version));
     const control = (payload: unknown) => encodeFrame({type: FrameType.Control, flags: 0, streamId: 1, payload: utf8(canonical(payload))});
     const hello = control({action: 'AUTH_HELLO', accountId: ctx.accountId, deviceId: auth.phoneDeviceId, keyVersion: 1,
@@ -329,8 +328,8 @@ test('bootstrap passes the pinned snapshot sequence with an opaque cursor', asyn
   }}, 'https://sync.example', async () => ({token: 'test', deviceId: 'watch'}));
   await api.bootstrap();
   await api.bootstrap('opaque/+', '1842');
-  expect(urls[0]).toEndWith('/bootstrap?limit=20');
-  expect(urls[1]).toEndWith('/bootstrap?limit=20&cursor=opaque%2F%2B&snapshotSeq=1842');
+  expect(urls[0]).toEndWith('/bootstrap?limit=200&maxBytes=262144');
+  expect(urls[1]).toEndWith('/bootstrap?limit=200&maxBytes=262144&cursor=opaque%2F%2B&snapshotSeq=1842');
   expect(() => api.bootstrap('opaque')).toThrow('invalid_request');
 });
 
@@ -434,7 +433,7 @@ test('server-elected metadata driver imports a legacy pointer and compressed rea
   calls=[];
   higherPriority=false;
   expect(await migrateWatchMetadata(ctx,api,notStarted,source,power,()=>1000)).toBe('active');
-  expect(calls).toEqual(['/migration/begin','/migration/fence','/migration/import','/bootstrap?limit=20','/migration/activate']);
+  expect(calls).toEqual(['/migration/begin','/migration/fence','/migration/import','/bootstrap?limit=200&maxBytes=262144','/migration/activate']);
   expect(sequence[0]).toMatchObject({entityType:'book',legacyCarrierIds:[carrier]});
   expect(await openOp(ctx,sequence[0])).toMatchObject({legacyBody:{carrierId:carrier,packageBytes:2000},
     sourceHash,bodyManifestCid:null,catalogCid:null});

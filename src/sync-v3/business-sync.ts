@@ -12,11 +12,11 @@ import {businessRevision, installBusinessRevision, sameBusinessRevision, type Bu
 import {watchMaterializer} from '../sync-v2/materializer';
 import {noteUpsert, upsert} from '../sync-v2/note-rows';
 import {SqlBusinessSource} from '../sync-v2/source';
-import {businessIntents, compactTombstone, watchHlc, type V2MetadataRow} from './business-model';
+import {businessIntents, compactTombstone, maxHlc, watchHlc, type V2MetadataRow} from './business-model';
 import {canonical, naturalId, randomOp, utf8, type Context, type EntityType} from './crypto';
 import type {ConflictOptions, Intent, Payload} from './engine';
 import type {Status, SyncV3Http} from './http';
-import {mergeBookProgress, mergeChannelCursor, type BookProgress, type ChannelCursor} from './merge';
+import {isBookProgressOrdinalRead, mergeBookProgress, mergeChannelCursor, type BookProgress, type ChannelCursor} from './merge';
 import {readNoteBlob, readNoteBody, stageNoteBlob, stageNoteBody} from './note-body';
 import {openManifest, type BlobKind} from './wrc3';
 import type {WatchSyncV3Store} from './store';
@@ -258,6 +258,7 @@ export class WatchV3Business {
             }
           }
           next.payload = {...prior,...mergeChannelCursor(cursor,existing,times,true)};
+          next.hlc = maxHlc(local.hlc, pending?.hlc ?? remote?.envelope.hlc ?? '');
           if (canonical(next.payload) === canonical(prior)) return;
         }
         break;
@@ -271,6 +272,7 @@ export class WatchV3Business {
       case 'book_progress':
         if (prior && !prior.deleted) {
           next.payload = {...mergeBookProgress(p as unknown as BookProgress,prior as unknown as BookProgress)};
+          next.hlc = maxHlc(local.hlc, pending?.hlc ?? remote?.envelope.hlc ?? '');
           if (canonical(next.payload) === canonical(prior)) return;
         } else {
           const owner = await this.st.project('book', id);
@@ -426,9 +428,9 @@ export class WatchV3Business {
       let projecting = false;
       for (const alias of aliases) {
         const chapter = num(alias.chapter_index), stamps = progress.ordinalStamps[chapter];
-        const read = progress.extraRead.includes(chapter) || chapter <= progress.readMaxOrdinal && !progress.unreadExceptions.includes(chapter);
+        const read = isBookProgressOrdinalRead(progress, chapter);
         const starred = progress.starredOrdinals.includes(chapter), selected = progress.currentOrdinal === chapter;
-        const readHlc = stamps?.read ? stamps.read.hlc : (chapter <= progress.readMaxOrdinal ? progress.readMaxHlc : '');
+        const readHlc = stamps?.read ? stamps.read.hlc : (read ? progress.readMaxHlc : '');
         const readAt = millis(readHlc), cursorAt = selected ? millis(progress.cursorHlc) : 0;
         const clock = Math.max(readAt, cursorAt);
         const readSource = selected && cursorAt >= readAt
