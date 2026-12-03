@@ -13,7 +13,7 @@ import {cidPattern, concat, text, utf8} from './crypto';
 import {DemandReader, type BookLocation} from './demand';
 import {SyncV3Error} from './http';
 import {restoreLegacy} from './legacy';
-import type {BookProgress} from './merge';
+import {isOrdinalRead, normalizeReadRanges, stateToReadRanges, subtractOrdinalsFromRanges, type BookProgress} from './merge';
 import {watchHlc} from './business-model';
 import type {SyncV3ReaderHttp} from './reader-http';
 import type {WatchV3Runtime} from './watch-runtime';
@@ -39,6 +39,7 @@ export class WatchV3Books {
     this.demand = new DemandReader(runtime.context, {
       blob: (id,range) => this.read(() => runtime.api.blob(id,range,this.library)),
       prefetchDownloadUrls: cids => this.read(() => runtime.api.prefetchDownloadUrls(cids,this.library)),
+      reportCorruptBlob: id => this.read(() => runtime.api.reportCorruptBlob(id,this.library)),
     }, cache);
     this.files = createBookFiles(host);
   }
@@ -178,7 +179,7 @@ export class WatchV3Books {
     const {ordinal,title} = entry, progress = book.progress;
     return {id:idPrefix+book.id+':'+ordinal,channelId:idPrefix+book.id,channelTitle:book.title,title,
       link:urlPrefix+book.id+'/chapter/'+ordinal,content:'',
-      read:!!progress && (progress.extraRead.includes(ordinal) || ordinal<=progress.readMaxOrdinal && !progress.unreadExceptions.includes(ordinal)),
+      read: !!progress && isOrdinalRead(progress, ordinal),
       saved:progress?.starredOrdinals.includes(ordinal),
       readingPositionChangedAt: progress?.currentOrdinal===ordinal ? Number(progress.cursorHlc.slice(0,13)) : 0};
   }
@@ -271,29 +272,50 @@ export class WatchV3Books {
       const book = await this.book(bookId);
       if (!book || ordinal > book.chapterCount || book.progress?.deletedOrdinals.includes(ordinal)) return;
       const at = 'progress' in change ? change.progress.updatedAt : Date.now();
-      const hlc = watchHlc(at,this.deviceId);
+      const hlc = typeof this.runtime.store.nextHlc === 'function'
+        ? await this.runtime.store.nextHlc(this.deviceId, at)
+        : watchHlc(at, this.deviceId);
       const old = book.progress;
       const progress: BookProgress = old ? structuredClone(old) : {
         bookId,cursorHlc:zeroHlc,currentOrdinal:0,currentOffsetBytes:0,currentProgressMicros:0,
         readMaxOrdinal:0,readMaxHlc:zeroHlc,unreadExceptions:[],extraRead:[],starredOrdinals:[],deletedOrdinals:[],ordinalStamps:{},
       };
       if ('read' in change) {
-        const key = ordinal<=progress.readMaxOrdinal ? 'unreadExceptions' : 'extraRead';
-        const include = key==='extraRead' ? change.read : !change.read;
-        if (progress[key].includes(ordinal)===include) return;
-        const ordinals = progress[key].filter(n=>n!==ordinal);
-        if (include) ordinals.push(ordinal);
-        if (ordinals.length>2048) throw Error('client_progress_exception_limit');
-        progress[key]=ordinals.sort((a,b)=>a-b);
-        (progress.ordinalStamps[ordinal]??={}).read={hlc,v:change.read?1:0};
-        while(progress.extraRead[0]===progress.readMaxOrdinal+1){
-          const next=progress.extraRead.shift()!;
-          progress.readMaxOrdinal=next;
-          const stamps=progress.ordinalStamps[next];
-          if(stamps?.read){
-            if(stamps.read.hlc>progress.readMaxHlc)progress.readMaxHlc=stamps.read.hlc;
-            delete stamps.read;
-            if(!Object.keys(stamps).length)delete progress.ordinalStamps[next];
+        if (isOrdinalRead(progress, ordinal) === change.read) return;
+        const applyAsRanges = () => {
+          const base = stateToReadRanges(progress);
+          const nextRanges = change.read
+            ? normalizeReadRanges([...base, [ordinal, ordinal]])
+            : subtractOrdinalsFromRanges(base, [ordinal]);
+          if (nextRanges.length > 2048) throw Error('client_state_limit');
+          progress.readRanges = nextRanges;
+          progress.readMaxOrdinal = nextRanges[0]?.[0] === 1 ? nextRanges[0][1] : 0;
+          progress.unreadExceptions = [];
+          progress.extraRead = [];
+          (progress.ordinalStamps[ordinal] ??= {}).read = {hlc, v: change.read ? 1 : 0};
+        };
+        if (Array.isArray(progress.readRanges)) {
+          applyAsRanges();
+        } else {
+          const key = ordinal<=progress.readMaxOrdinal ? 'unreadExceptions' : 'extraRead';
+          const include = key==='extraRead' ? change.read : !change.read;
+          const ordinals = progress[key].filter(n=>n!==ordinal);
+          if (include) ordinals.push(ordinal);
+          if (ordinals.length>2048) {
+            applyAsRanges();
+          } else {
+            progress[key]=ordinals.sort((a,b)=>a-b);
+            (progress.ordinalStamps[ordinal]??={}).read={hlc,v:change.read?1:0};
+            while(progress.extraRead[0]===progress.readMaxOrdinal+1){
+              const next=progress.extraRead.shift()!;
+              progress.readMaxOrdinal=next;
+              const stamps=progress.ordinalStamps[next];
+              if(stamps?.read){
+                if(stamps.read.hlc>progress.readMaxHlc)progress.readMaxHlc=stamps.read.hlc;
+                delete stamps.read;
+                if(!Object.keys(stamps).length)delete progress.ordinalStamps[next];
+              }
+            }
           }
         }
       } else {

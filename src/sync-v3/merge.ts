@@ -62,7 +62,8 @@ export function isBookProgressOrdinalRead(state: BookProgress, ordinal: number):
   if (Array.isArray(state.readRanges)) return isOrdinalInReadRanges(state.readRanges, ordinal);
   return state.extraRead.includes(ordinal) || (ordinal <= state.readMaxOrdinal && !state.unreadExceptions.includes(ordinal));
 }
-function subtractOrdinalsFromRanges(ranges: readonly ReadRange[], excluded: readonly number[]): ReadRange[] {
+export const isOrdinalRead = isBookProgressOrdinalRead;
+export function subtractOrdinalsFromRanges(ranges: readonly ReadRange[], excluded: readonly number[]): ReadRange[] {
   if (!ranges.length || !excluded.length) return ranges.map(([s, e]) => [s, e]);
   const sorted = sortNumbers(excluded);
   const result: ReadRange[] = [];
@@ -79,7 +80,7 @@ function subtractOrdinalsFromRanges(ranges: readonly ReadRange[], excluded: read
   }
   return result;
 }
-function stateToReadRanges(state: BookProgress): ReadRange[] {
+export function stateToReadRanges(state: BookProgress): ReadRange[] {
   if (Array.isArray(state.readRanges)) return normalizeReadRanges(state.readRanges);
   const base: ReadRange[] = state.readMaxOrdinal >= 1
     ? subtractOrdinalsFromRanges([[1, state.readMaxOrdinal]], state.unreadExceptions)
@@ -120,10 +121,12 @@ function mergeBookProgressRanges(local: BookProgress, remote: BookProgress, winn
   const addedRead: ReadRange[] = [];
   const removedRead: number[] = [];
   for (const ordinal of ordinals) {
+    const hasExplicitRead = !!(local.ordinalStamps[ordinal]?.read || remote.ordinalStamps[ordinal]?.read);
     const read = vote(readVote(local, ordinal), readVote(remote, ordinal));
     const fields: ProgressStamps = {};
     if (read?.v === 1) {
       addedRead.push([ordinal, ordinal]);
+      if (hasExplicitRead) fields.read = read;
     } else if (read?.v === 0) {
       removedRead.push(ordinal);
       fields.read = read;
@@ -142,6 +145,9 @@ function mergeBookProgressRanges(local: BookProgress, remote: BookProgress, winn
   trimClearedStamps(ordinals, ordinalStamps);
   const combined = normalizeReadRanges([...stateToReadRanges(local), ...stateToReadRanges(remote), ...addedRead]);
   const readRanges = subtractOrdinalsFromRanges(combined, removedRead);
+  if (readRanges.length > 2048) {
+    throw Error('client_state_limit');
+  }
   const readMaxOrdinal = readRanges[0]?.[0] === 1 ? readRanges[0][1] : 0;
   return {
     ...winner, readMaxHlc, readMaxOrdinal, unreadExceptions: [], extraRead: [],
@@ -224,11 +230,13 @@ export function compressReadState(chapterCount: number, readOrdinals: Iterable<n
   const firstExtra = Math.max(contiguous, read.length - 2048);
   const readMaxOrdinal = read[firstExtra - 1] ?? 0;
   if (readMaxOrdinal - firstExtra > 2048) {
+    const readRanges = ordinalsToReadRanges(read);
+    if (readRanges.length > 2048) throw Error('client_state_limit');
     return {
       readMaxOrdinal: contiguous,
       unreadExceptions: [],
       extraRead: [],
-      readRanges: ordinalsToReadRanges(read),
+      readRanges,
       starredOrdinals: sortNumbers(starred),
     };
   }
@@ -257,24 +265,24 @@ export function mergeChannelCursor(local: ChannelCursor, remote: ChannelCursor, 
   const detached = new Set([local,remote].flatMap(side => [
     ...side.extraReadItemIds,...side.unreadExceptionItemIds,...Object.keys(side.itemStamps),
   ]).filter(id => !Object.hasOwn(times,id) || times[id] === 0));
-  const votes = Object.entries(times).filter(([id]) => !preserveDetached || !detached.has(id)).map(([id, time]) => ({id, time, read: vote(current(local, id, time), current(remote, id, time))!}))
-    .sort((a, b) => a.time - b.time || order(a.id, b.id));
-  const beyond = votes.filter(item => item.time > readCursorTimeMs && item.read.v === 1);
-  if (beyond.length > 256) readCursorTimeMs = beyond[beyond.length - 257].time;
   const unreadExceptionItemIds: string[] = [], extraReadItemIds: string[] = [];
   const itemStamps: ChannelCursor['itemStamps'] = Object.create(null);
+  if (preserveDetached) for (const id of detached) {
+    const read = vote(local.itemStamps[id]?.read, remote.itemStamps[id]?.read);
+    if (!read) continue;
+    (read.v === 1 ? extraReadItemIds : unreadExceptionItemIds).push(id);
+    itemStamps[id] = {read};
+  }
+  if (unreadExceptionItemIds.length > 256 || extraReadItemIds.length > 256) throw Error('client_cursor_exception_limit');
+  const votes = Object.entries(times).filter(([id]) => !preserveDetached || !detached.has(id)).map(([id, time]) => ({id, time, read: vote(current(local, id, time), current(remote, id, time))!}))
+    .sort((a, b) => a.time - b.time || order(a.id, b.id));
+  const maxKnownExtra = 256 - extraReadItemIds.length;
+  const beyond = votes.filter(item => item.time > readCursorTimeMs && item.read.v === 1);
+  if (beyond.length > maxKnownExtra) readCursorTimeMs = beyond[beyond.length - maxKnownExtra - 1].time;
   for (const {id, read, time} of votes) {
     if ((time <= readCursorTimeMs) === (read.v === 1)) continue;
     (time <= readCursorTimeMs ? unreadExceptionItemIds : extraReadItemIds).push(id);
     itemStamps[id] = {read};
-  }
-  if (preserveDetached) for (const id of detached) {
-    const read = vote(local.itemStamps[id]?.read, remote.itemStamps[id]?.read);
-    const set = read?.v === 1 ? extraReadItemIds : unreadExceptionItemIds;
-    if (read) {
-      set.push(id);
-      itemStamps[id] = {read};
-    }
   }
   if (unreadExceptionItemIds.length > 256 || extraReadItemIds.length > 256) throw Error('client_cursor_exception_limit');
   return {...winner, readCursorTimeMs, unreadExceptionItemIds: unreadExceptionItemIds.sort(),
@@ -314,9 +322,16 @@ export function mergeBook<T extends Book>(local: T, remote: T, localHlc: string,
   const {bodyManifestCid, catalogCid, legacyBody, bodyFormat} = body;
   return {...winner, bodyManifestCid, catalogCid, legacyBody, bodyFormat};
 }
-type Bookmark = {updatedHlc: string; deleted?: boolean; highlights?: {id: string}[] | null; deletedHighlightIds?: string[] | null};
-export function mergeBookmark<T extends Bookmark>(local: T, remote: T): Omit<T, 'highlights' | 'deletedHighlightIds'> & {highlights: {id: string}[]; deletedHighlightIds: string[]} {
-  const winner = lww(local, remote, local.updatedHlc, remote.updatedHlc);
+type Bookmark = {updatedHlc?: string; deleted?: boolean; highlights?: {id: string}[] | null; deletedHighlightIds?: string[] | null};
+export function mergeBookmark<T extends Bookmark>(
+  local: T,
+  remote: T,
+  localFallbackHlc = '',
+  remoteFallbackHlc = '',
+): Omit<T, 'highlights' | 'deletedHighlightIds'> & {highlights: {id: string}[]; deletedHighlightIds: string[]} {
+  const localHlc = typeof local.updatedHlc === 'string' && local.updatedHlc ? local.updatedHlc : localFallbackHlc;
+  const remoteHlc = typeof remote.updatedHlc === 'string' && remote.updatedHlc ? remote.updatedHlc : remoteFallbackHlc;
+  const winner = lww(local, remote, localHlc, remoteHlc);
   const other = winner === local ? remote : local;
   const winnerDeletedIds = Array.isArray(winner.deletedHighlightIds) ? winner.deletedHighlightIds : [];
   const otherDeletedIds = Array.isArray(other.deletedHighlightIds) ? other.deletedHighlightIds : [];

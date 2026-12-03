@@ -2,12 +2,12 @@ import {hex} from '@podjs/framework/crypto';
 import type {Kind} from '../sync-v2/protocol';
 import {isImportedContentUrl} from '../core/imported-content';
 import {canonicalRssUrl} from '../cloud/rss-identity';
-import {cidPattern, idPattern, naturalId, type Context, type EntityType, utf8, uuidAccount} from './crypto';
+import {canonical, cidPattern, idPattern, naturalId, type Context, type EntityType, utf8, uuidAccount} from './crypto';
 import type {Intent, Payload} from './engine';
-import {formatHlc, HlcClock, maxHlc, parseHlc} from './hlc';
+import {formatHlc, HlcClock, maxHlc, parseHlc, parseHlcMs} from './hlc';
 import {compressReadState, type BookProgress, type ChannelCursor} from './merge';
 
-export {formatHlc, HlcClock, maxHlc, parseHlc};
+export {formatHlc, HlcClock, maxHlc, parseHlc, parseHlcMs};
 
 export type V2MetadataRow = {kind: Kind; id: string; value: Payload; deleted: boolean;
   legacy?: {carrierId: string; sourceHash: string; packageBytes: number}};
@@ -52,14 +52,14 @@ export function bookProgress(bookId: string, chapterCount: number, deletions: nu
 }
 
 export async function* businessIntents(ctx: Context, firstKeyVersion: number, device: string,
-  rows: AsyncIterable<V2MetadataRow>, migration: boolean): AsyncGenerator<Intent> {
+  rows: AsyncIterable<V2MetadataRow>, migration: boolean, hlcFor?: (at: number) => string): AsyncGenerator<Intent> {
   const books = new Map<string, {count: number; deleted: number[]; deletionClock: number}>();
   const sourceIds = new Map<string, string>();
   const channels = new Map<string, Intent>();
   const articles = new Map<string, V2MetadataRow>();
   const rss: V2MetadataRow[] = [];
   const reading = new Map<string, Reading[]>();
-  const hlc = (at: number) => watchHlc(at, device);
+  const hlc = hlcFor ?? ((at: number) => watchHlc(at, device));
   const hash = async (s: string) => hex(await ctx.crypto.sha256(utf8(s)));
   const make = (entityType: EntityType, entityId: string, payload: Payload, at: number): Intent => {
     if (!idPattern.test(entityId)) throw Error('client_migration_entity_id');
@@ -223,9 +223,15 @@ export function compactTombstone(intent: Intent): Intent {
     note:['noteId','folderId'],folder:['folderId'],channel:['channelId'],book:['bookId'],
     bookmark:['bookmarkId','channelId','itemId','articleId','updatedHlc'],
   };
-  const payload: Payload = {deleted:true,deletedAtMs:Number(intent.hlc.slice(0,13))};
+  const payload: Payload = {deleted:true,deletedAtMs:parseHlcMs(intent.hlc)};
   for (const key of keep[intent.entityType] ?? []) if (Object.hasOwn(intent.payload,key)) payload[key] = intent.payload[key];
   // Existing bookmark merge reads these registers even for a tombstone.
-  if (intent.entityType === 'bookmark') Object.assign(payload,{highlights:[],deletedHighlightIds:[]});
+  if (intent.entityType === 'bookmark') {
+    Object.assign(payload,{highlights:[],deletedHighlightIds:[]});
+    for (const droppable of ['channelId','itemId','articleId'] as const) {
+      if (utf8(canonical(payload)).length <= 496) break;
+      delete payload[droppable];
+    }
+  }
   return {...intent,payload};
 }

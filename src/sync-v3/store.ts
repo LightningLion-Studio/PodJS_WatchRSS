@@ -1,10 +1,11 @@
 import {SqlProgram, SQL_PROGRAM_SCHEMA} from '@podjs/framework/sql-program';
 import {encodeUtf8} from '@podjs/framework/bytes';
+import {watchAppVersion} from '../core/app-version';
 import type {SqlDatabase} from '../core/types';
 import type {BusinessRevision} from '../sync-v2/business-revision';
 import type {LocalCipher} from '../sync-v2/store';
 import {canonical, type EntityType} from './crypto';
-import type {Intent, Outbox, OutboxQuarantineRecord, Projection, PullQuarantineRecord, SyncStore} from './engine';
+import type {Intent, Outbox, OutboxQuarantineRecord, Projection, PullPageMeta, PullQuarantineRecord, SyncStore} from './engine';
 import {HlcClock} from './hlc';
 import type {Entity, Op} from './http';
 
@@ -16,11 +17,14 @@ type Statement = Parameters<Database['transaction']>[0][number];
 const P = 'sync3_watch_';
 const T_ADOPTED = P + 'adopted', T_ADOPTION = P + 'adoption', T_RECEIPTS = P + 'receipts',
   T_CAS = P + 'cas', T_CURSOR = P + 'cursor', T_ENTITIES = P + 'entities', T_OUTBOX = P + 'outbox',
-  T_QUARANTINE = P + 'quarantine', T_OUTBOX_QUARANTINE = P + 'outbox_quarantine', T_HLC = P + 'hlc';
+  T_QUARANTINE = P + 'quarantine', T_OUTBOX_QUARANTINE = P + 'outbox_quarantine', T_HLC = P + 'hlc',
+  T_META = P + 'meta';
 const REV = 'business_sync_revision', CT = 'CREATE TABLE IF NOT EXISTS ' + P;
 const WS = ' WHERE scope=?', WK = WS + ' AND kind=? AND id=?';
 const INS = 'INSERT OR REPLACE INTO ', DEL = 'DELETE FROM ', SEL = 'SELECT ';
 const NT = ' TEXT NOT NULL', SC = 'scope' + NT;
+const baseShelveBackoffMs = 60_000;
+const maxShelveBackoffMs = 24 * 60 * 60 * 1000;
 const schema = [
   CT + 'adopted (scope TEXT PRIMARY KEY)',
   CT + `adoption (scope TEXT PRIMARY KEY,library_id${NT},epoch${NT},revision${NT})`,
@@ -28,10 +32,11 @@ const schema = [
   CT + 'cas (valid INTEGER CHECK(valid=1))',
   CT + `cursor (scope TEXT PRIMARY KEY,library_id${NT},seq${NT})`,
   CT + `entities (${SC},stage INTEGER NOT NULL,kind${NT},id${NT},deleted INTEGER NOT NULL,owner TEXT,value${NT},PRIMARY KEY(scope,stage,kind,id))`,
-  CT + `outbox (${SC},kind${NT},id${NT},value${NT},op TEXT,legacy_blocked INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(scope,kind,id))`,
+  CT + `outbox (${SC},kind${NT},id${NT},value${NT},op TEXT,legacy_blocked INTEGER NOT NULL DEFAULT 0,shelve_attempts INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(scope,kind,id))`,
   CT + `quarantine (${SC},kind${NT},id${NT},revision${NT},reason${NT},updated_at INTEGER NOT NULL,envelope TEXT,PRIMARY KEY(scope,kind,id))`,
-  CT + `outbox_quarantine (${SC},kind${NT},id${NT},value${NT},reason${NT},updated_at INTEGER NOT NULL,PRIMARY KEY(scope,kind,id))`,
+  CT + `outbox_quarantine (${SC},kind${NT},id${NT},value${NT},reason${NT},updated_at INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 1,next_retry_at INTEGER NOT NULL DEFAULT 0,app_version${NT} DEFAULT '',PRIMARY KEY(scope,kind,id))`,
   CT + `hlc (scope TEXT PRIMARY KEY,last_hlc${NT},offset_ms INTEGER NOT NULL DEFAULT 0)`,
+  CT + `meta (scope TEXT PRIMARY KEY,key_ring_version INTEGER NOT NULL)`,
 ];
 const aad = (scope: string, area: string, kind: string, id: string) => canonical(['sync3-watch', scope, area, kind, id]);
 const revWhere = REV + ' WHERE epoch=? AND revision=CAST(? AS INTEGER)';
@@ -83,20 +88,50 @@ const cascade = (scope: string, stage: 0 | 1): Statement => ({
 const setCursor = (scope: string, libraryId: string, seq: string): Statement => ({
   sql: `${INS}${T_CURSOR} (scope,library_id,seq) VALUES (?,?,?)`, params: [scope, libraryId, seq],
 });
+const setKeyRingStmt = (scope: string, version: number): Statement => ({
+  sql: `${INS}${T_META} (scope,key_ring_version) VALUES (?,?)`, params: [scope, version],
+});
+const quarantineStmts = (scope: string, records?: readonly PullQuarantineRecord[]): Statement[] =>
+  (records ?? []).map(r => ({
+    sql: `${INS}${T_QUARANTINE} (scope,kind,id,revision,reason,updated_at,envelope) VALUES (?,?,?,?,?,?,?)`,
+    params: [scope, r.entityType, r.entityId, r.revision, r.reason, r.updatedAt, r.envelope ? JSON.stringify(r.envelope) : null],
+  }));
+const clearQuarantineStmts = (scope: string, keys?: readonly {entityType: EntityType; entityId: string}[]): Statement[] =>
+  (keys ?? []).map(k => ({
+    sql: `${DEL}${T_QUARANTINE}${WK}`,
+    params: [scope, k.entityType, k.entityId],
+  }));
 const readIntent = (scope: string, cipher: LocalCipher, row: Record<string, unknown>) =>
   cipher.open(aad(scope, 'intent', String(row.kind), String(row.id)), String(row.value)) as Promise<Intent>;
 async function exact(db: Database, scope: string, cipher: LocalCipher, intent: Intent) {
   const {entityType: kind, entityId: id} = intent;
-  const [row] = await db.query(`${SEL}kind,id,value,op FROM ${T_OUTBOX}${WK}`, [scope, kind, id]);
+  const [row] = await db.query(`${SEL}kind,id,value,op,shelve_attempts FROM ${T_OUTBOX}${WK}`, [scope, kind, id]);
   return row && canonical(await readIntent(scope, cipher, row)) === canonical(intent) ? row : undefined;
+}
+async function ensureColumns(db: Database) {
+  const migrate = async (table: string, additions: readonly [string, string][]) => {
+    const info = await db.query(`PRAGMA table_info(${table})`);
+    const existing = new Set(info.map(row => String(row.name)));
+    const stmts: Statement[] = [];
+    for (const [col, def] of additions) {
+      if (!existing.has(col)) stmts.push({sql: `ALTER TABLE ${table} ADD COLUMN ${col} ${def}`});
+    }
+    if (stmts.length) await db.transaction(stmts);
+  };
+  await migrate(T_OUTBOX, [['shelve_attempts', 'INTEGER NOT NULL DEFAULT 0']]);
+  await migrate(T_OUTBOX_QUARANTINE, [
+    ['attempts', 'INTEGER NOT NULL DEFAULT 1'],
+    ['next_retry_at', 'INTEGER NOT NULL DEFAULT 0'],
+    ['app_version', "TEXT NOT NULL DEFAULT ''"],
+  ]);
 }
 
 export class WatchSyncV3Store implements SyncStore, Outbox {
   private r?: Promise<void>;
   constructor(private readonly d: Database, private readonly s: string, private readonly c: LocalCipher,
-    readonly localBlob: Outbox['localBlob']) {}
+    readonly localBlob: Outbox['localBlob'], private readonly appVersion: string = watchAppVersion) {}
   initialize() {
-    return this.r ??= this.d.transaction(schema.map(sql => ({sql}))).catch(error => {
+    return this.r ??= this.d.transaction(schema.map(sql => ({sql}))).then(() => ensureColumns(this.d)).catch(error => {
       this.r = undefined;
       throw error;
     });
@@ -152,21 +187,99 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
       [this.s, after]);
     return Promise.all(rows.map(async row => await this.c.open(aad(this.s, 'entity', 'book', String(row.id)), String(row.value)) as StoredProjection));
   }
-  async stage(_libraryId: string, _snapshotSeq: string, rows: Projection[], first: boolean) {
+  private async prepareHlcStmts(remoteHlcs?: readonly string[], nowMs: number = Date.now()): Promise<Statement[]> {
+    if (!remoteHlcs?.length) return [];
+    const state = await this.getHlcState();
+    const device = state?.lastHlc ? state.lastHlc.slice(19) : 'watch';
+    const clock = new HlcClock(device, state, () => nowMs);
+    let changed = false;
+    for (const remoteHlc of remoteHlcs) {
+      if (clock.observe(remoteHlc, nowMs)) changed = true;
+    }
+    if (!changed || !clock.lastHlc) return [];
+    return [{
+      sql: `${INS}${T_HLC} (scope,last_hlc,offset_ms) VALUES (?,?,?)`,
+      params: [this.s, clock.lastHlc, Math.trunc(clock.serverClockOffsetMs)],
+    }];
+  }
+  async stage(_libraryId: string, _snapshotSeq: string, rows: Projection[], first: boolean, meta?: PullPageMeta) {
     await this.initialize();
     const reset = {sql: `${DEL}${T_ENTITIES}${WS} AND stage=1`, params: [this.s]};
-    await this.d.transaction([...(first ? [reset] : []), ...await upserts(this.s, this.c, rows, 1)]);
-  }
-  async replace(libraryId: string, snapshotSeq: string) {
+    const hlcStmts = await this.prepareHlcStmts(meta?.remoteHlcs, meta?.nowMs);
     await this.d.transaction([
-      {sql: `${DEL}${T_ENTITIES}${WS} AND stage=0`, params: [this.s]},
-      {sql: `UPDATE ${T_ENTITIES} SET stage=0${WS} AND stage=1`, params: [this.s]},
-      cascade(this.s, 0), setCursor(this.s, libraryId, snapshotSeq),
+      ...(first ? [reset] : []),
+      ...await upserts(this.s, this.c, rows, 1),
+      ...quarantineStmts(this.s, meta?.quarantined),
+      ...clearQuarantineStmts(this.s, meta?.resolved),
+      ...hlcStmts,
     ]);
   }
-  async apply(libraryId: string, after: string, rows: Projection[]) {
+  async replace(libraryId: string, snapshotSeq: string, options?: {preserveLocal?: boolean}) {
     await this.initialize();
-    await this.d.transaction([...await upserts(this.s, this.c, rows, 0), cascade(this.s, 0), setCursor(this.s, libraryId, after)]);
+    const preserveLocal = options?.preserveLocal === true;
+    const preserveIntents: Statement[] = [];
+    if (preserveLocal) {
+      const localOnly = await this.d.query(
+        `${SEL}e0.kind,e0.id,e0.value FROM ${T_ENTITIES} e0 WHERE e0.scope=? AND e0.stage=0 AND e0.deleted=0 AND NOT EXISTS (${SEL}1 FROM ${T_ENTITIES} e1 WHERE e1.scope=e0.scope AND e1.stage=1 AND e1.kind=e0.kind AND e1.id=e0.id) AND NOT EXISTS (${SEL}1 FROM ${T_QUARANTINE} q WHERE q.scope=e0.scope AND q.kind=e0.kind AND q.id=e0.id) AND NOT EXISTS (${SEL}1 FROM ${T_OUTBOX} o WHERE o.scope=e0.scope AND o.kind=e0.kind AND o.id=e0.id)`,
+        [this.s],
+      );
+      for (const row of localOnly) {
+        const kind = String(row.kind) as EntityType;
+        const id = String(row.id);
+        const stored = await this.c.open(aad(this.s, 'entity', kind, id), String(row.value)) as StoredProjection;
+        const intent: Intent = {
+          entityType: kind, entityId: id, expectedVersion: '0',
+          hlc: stored.envelope.hlc, payload: stored.payload,
+        };
+        const sealed = await this.c.seal(aad(this.s, 'intent', kind, id), intent);
+        preserveIntents.push({
+          sql: `INSERT OR IGNORE INTO ${T_OUTBOX} (scope,kind,id,value,op,legacy_blocked,shelve_attempts) VALUES (?,?,?,?,NULL,0,0)`,
+          params: [this.s, kind, id, sealed],
+        });
+      }
+    }
+    const deleteStage0: Statement = preserveLocal
+      ? {
+          sql: `${DEL}${T_ENTITIES} WHERE scope=? AND stage=0 AND (EXISTS (${SEL}1 FROM ${T_ENTITIES} s1 WHERE s1.scope=${T_ENTITIES}.scope AND s1.stage=1 AND s1.kind=${T_ENTITIES}.kind AND s1.id=${T_ENTITIES}.id) OR (deleted=1 AND NOT EXISTS (${SEL}1 FROM ${T_QUARANTINE} q WHERE q.scope=${T_ENTITIES}.scope AND q.kind=${T_ENTITIES}.kind AND q.id=${T_ENTITIES}.id)))`,
+          params: [this.s],
+        }
+      : {
+          sql: `${DEL}${T_ENTITIES} WHERE scope=? AND stage=0 AND (EXISTS (${SEL}1 FROM ${T_ENTITIES} s1 WHERE s1.scope=${T_ENTITIES}.scope AND s1.stage=1 AND s1.kind=${T_ENTITIES}.kind AND s1.id=${T_ENTITIES}.id) OR NOT EXISTS (${SEL}1 FROM ${T_QUARANTINE} q WHERE q.scope=${T_ENTITIES}.scope AND q.kind=${T_ENTITIES}.kind AND q.id=${T_ENTITIES}.id))`,
+          params: [this.s],
+        };
+    await this.d.transaction([
+      deleteStage0,
+      {sql: `UPDATE ${T_ENTITIES} SET stage=0${WS} AND stage=1`, params: [this.s]},
+      cascade(this.s, 0),
+      setCursor(this.s, libraryId, snapshotSeq),
+      ...(preserveLocal ? [
+        {sql: `UPDATE ${T_OUTBOX} SET op=NULL${WS}`, params: [this.s]},
+        ...preserveIntents,
+        {sql: `${DEL}${T_RECEIPTS}${WS}`, params: [this.s]},
+      ] : []),
+    ]);
+  }
+  async apply(libraryId: string, after: string, rows: Projection[], meta?: PullPageMeta) {
+    await this.initialize();
+    const hlcStmts = await this.prepareHlcStmts(meta?.remoteHlcs, meta?.nowMs);
+    await this.d.transaction([
+      ...await upserts(this.s, this.c, rows, 0),
+      cascade(this.s, 0),
+      setCursor(this.s, libraryId, after),
+      ...quarantineStmts(this.s, meta?.quarantined),
+      ...clearQuarantineStmts(this.s, meta?.resolved),
+      ...hlcStmts,
+      ...(meta?.keyRingVersion !== undefined ? [setKeyRingStmt(this.s, meta.keyRingVersion)] : []),
+    ]);
+  }
+  async getKeyRingVersion(): Promise<number | undefined> {
+    await this.initialize();
+    const [row] = await this.d.query(`${SEL}key_ring_version FROM ${T_META}${WS}`, [this.s]);
+    return row ? Number(row.key_ring_version) : undefined;
+  }
+  async setKeyRingVersion(version: number) {
+    await this.initialize();
+    await this.d.transaction([setKeyRingStmt(this.s, version)]);
   }
   async project(kind: EntityType, id: string): Promise<StoredProjection | undefined> {
     await this.initialize();
@@ -187,14 +300,38 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
     const {entityType: kind, entityId: id} = intent;
     const value = await this.c.seal(aad(this.s, 'intent', kind, id), intent);
     const statements: Statement[] = [
-      {sql: `${INS}${T_OUTBOX} (scope,kind,id,value,op) VALUES (?,?,?,?,NULL)`, params: [this.s, kind, id, value]},
+      {sql: `${INS}${T_OUTBOX} (scope,kind,id,value,op,legacy_blocked,shelve_attempts) VALUES (?,?,?,?,NULL,0,0)`, params: [this.s, kind, id, value]},
       {sql: `${DEL}${T_OUTBOX_QUARANTINE}${WK}`, params: [this.s, kind, id]},
     ];
     if (basis) await writeBusiness(this.d, basis, statements);
     else await this.d.transaction(statements);
   }
-  async pending(): Promise<Intent[]> {
+  async pending(nowMs: number = Date.now(), appVersion: string = this.appVersion): Promise<Intent[]> {
     await this.initialize();
+    const due = await this.d.query(
+      `${SEL}1 FROM ${T_OUTBOX_QUARANTINE}${WS} AND (next_retry_at<=? OR app_version!=?) LIMIT 1`,
+      [this.s, nowMs, appVersion],
+    );
+    if (due.length) {
+      await this.d.transaction([
+        {
+          sql: `INSERT OR IGNORE INTO ${T_OUTBOX} (scope,kind,id,value,op,legacy_blocked,shelve_attempts) ${SEL}scope,kind,id,value,NULL,0,0 FROM ${T_OUTBOX_QUARANTINE}${WS} AND app_version!=?`,
+          params: [this.s, appVersion],
+        },
+        {
+          sql: `${DEL}${T_OUTBOX_QUARANTINE}${WS} AND app_version!=?`,
+          params: [this.s, appVersion],
+        },
+        {
+          sql: `INSERT OR IGNORE INTO ${T_OUTBOX} (scope,kind,id,value,op,legacy_blocked,shelve_attempts) ${SEL}scope,kind,id,value,NULL,0,attempts FROM ${T_OUTBOX_QUARANTINE}${WS} AND next_retry_at<=?`,
+          params: [this.s, nowMs],
+        },
+        {
+          sql: `${DEL}${T_OUTBOX_QUARANTINE}${WS} AND next_retry_at<=?`,
+          params: [this.s, nowMs],
+        },
+      ]);
+    }
     const rows = await this.d.query(`${SEL}pending.kind,pending.id,pending.value FROM ${T_OUTBOX} AS pending WHERE pending.scope=? AND pending.legacy_blocked=0 AND NOT EXISTS (${SEL}1 FROM ${T_ENTITIES} AS parent WHERE parent.scope=pending.scope AND parent.stage=0 AND parent.id=pending.id AND parent.deleted=1 AND ((parent.kind='book' AND pending.kind='book_progress') OR (parent.kind='channel' AND pending.kind='channel_cursor'))) ORDER BY CASE WHEN pending.kind IN ('book','channel','folder') THEN 0 ELSE 1 END, pending.rowid LIMIT 8`, [this.s]);
     return Promise.all(rows.map(row => readIntent(this.s, this.c, row)));
   }
@@ -283,15 +420,18 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
       params: [this.s, k.entityType, k.entityId],
     })));
   }
-  async quarantineIntent(intent: Intent, reason: string, nowMs: number = Date.now()) {
+  async quarantineIntent(intent: Intent, reason: string, nowMs: number = Date.now(), appVersion: string = this.appVersion) {
     await this.initialize();
     const row = await exact(this.d, this.s, this.c, intent);
     if (!row) return false;
     const {entityType: kind, entityId: id} = intent;
+    const attempts = (Number(row.shelve_attempts) || 0) + 1;
+    const delay = Math.min(baseShelveBackoffMs * Math.pow(2, attempts - 1), maxShelveBackoffMs);
+    const nextRetryAt = nowMs + delay;
     await this.d.transaction([
       {
-        sql: `${INS}${T_OUTBOX_QUARANTINE} (scope,kind,id,value,reason,updated_at) VALUES (?,?,?,?,?,?)`,
-        params: [this.s, kind, id, row.value, reason, nowMs],
+        sql: `${INS}${T_OUTBOX_QUARANTINE} (scope,kind,id,value,reason,updated_at,attempts,next_retry_at,app_version) VALUES (?,?,?,?,?,?,?,?,?)`,
+        params: [this.s, kind, id, row.value, reason, nowMs, attempts, nextRetryAt, appVersion],
       },
       {sql: `${DEL}${T_OUTBOX}${WK} AND value=?`, params: [this.s, kind, id, row.value]},
     ]);
@@ -300,7 +440,7 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
   async quarantinedIntents(): Promise<OutboxQuarantineRecord[]> {
     await this.initialize();
     const rows = await this.d.query(
-      `${SEL}kind,id,value,reason,updated_at FROM ${T_OUTBOX_QUARANTINE}${WS} ORDER BY updated_at ASC`,
+      `${SEL}kind,id,value,reason,updated_at,attempts,next_retry_at,app_version FROM ${T_OUTBOX_QUARANTINE}${WS} ORDER BY updated_at ASC`,
       [this.s],
     );
     return Promise.all(rows.map(async row => ({
@@ -308,6 +448,9 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
       entityId: String(row.id),
       reason: String(row.reason),
       updatedAt: Number(row.updated_at),
+      attempts: Number(row.attempts) || 1,
+      nextRetryAt: Number(row.next_retry_at) || 0,
+      appVersion: String(row.app_version ?? ''),
       intent: await readIntent(this.s, this.c, row),
     })));
   }

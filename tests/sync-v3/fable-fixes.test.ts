@@ -388,18 +388,22 @@ test('P1-2: real monotonic HLC with persisted state, serverClockOffsetMs, and +2
   const h3 = clock.next();
   expect(h3).toBe('1735689605000-0002-watch01');
 
-  // Counter rollover at 9999 -> ms + 1, counter 0000.
-  const rollover = new HlcClock('watch01', {lastHlc: '1735689605000-9999-watch01'}, () => 1_735_689_600_000);
+  // Counter rollover at ffff -> ms + 1, counter 0000 (4-digit lowercase hex).
+  const hexStep = new HlcClock('watch01', {lastHlc: '1735689605000-0009-watch01'}, () => 1_735_689_600_000);
+  expect(hexStep.next()).toBe('1735689605000-000a-watch01');
+  const hexCarry = new HlcClock('watch01', {lastHlc: '1735689605000-000f-watch01'}, () => 1_735_689_600_000);
+  expect(hexCarry.next()).toBe('1735689605000-0010-watch01');
+  const rollover = new HlcClock('watch01', {lastHlc: '1735689605000-ffff-watch01'}, () => 1_735_689_600_000);
   expect(rollover.next()).toBe('1735689605001-0000-watch01');
 
   // Remote HLC within +24h advances lastHlc; remote HLC > +24h is rejected.
   const baseMs = 1_735_689_600_000;
-  const within24h = watchHlc(baseMs + 3_600_000, 'phone01', 42);
+  const within24h = watchHlc(baseMs + 3_600_000, 'phone01', 0x2a);
   const beyond24h = watchHlc(baseMs + 25 * 3_600_000, 'evil01', 0);
   expect(clock.observe(within24h, baseMs)).toBe(true);
-  expect(clock.next(baseMs)).toBe('1735693200000-0043-watch01');
+  expect(clock.next(baseMs)).toBe('1735693200000-002b-watch01');
   expect(clock.observe(beyond24h, baseMs)).toBe(false);
-  expect(clock.next(baseMs)).toBe('1735693200000-0044-watch01');
+  expect(clock.next(baseMs)).toBe('1735693200000-002c-watch01');
 
   // Persistence in WatchSyncV3Store across reloads.
   const sql = new Database();
@@ -509,11 +513,13 @@ test('P1-6: SyncV3Pull detects sequence rollback (headSeq < localCursor) and re-
       },
     }, store);
 
-    // Server headSeq (12) < localCursor (50) -> re-bootstraps and resets cursor to 12.
+    // Server headSeq (12) < localCursor (50) -> discovered from /updates, re-bootstraps, resets cursor to 12,
+    // and preserves local-only post-backup entity by re-queuing it with expectedVersion '0' (N-P1-5 & N-P1-7).
     await pull.pull({...baseStatus, headSeq: '12'});
-    expect(calls).toEqual(['bootstrap', 'updates:12']);
+    expect(calls).toEqual(['updates:50', 'bootstrap', 'updates:12']);
     expect(await store.cursor()).toEqual({libraryId: libId, after: '12'});
-    expect(await store.project('folder', 'f-old')).toBeUndefined();
+    expect((await store.project('folder', 'f-old'))?.payload.name).toBe('Old');
+    expect((await store.pending()).map(i => [i.entityId, i.expectedVersion])).toEqual([['f-old', '0']]);
     expect((await store.project('folder', 'f-restored'))?.payload.name).toBe('Restored');
 
     // Also test rollback discovered mid-updates (status.headSeq >= cursor, but /updates returns headSeq < cursor).

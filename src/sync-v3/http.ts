@@ -11,7 +11,13 @@ export type BlobTransport = {
 };
 export type Status = {protocolVersion: 3; accountId: string; libraryId: string | null; headSeq: string;
   retentionFloor: string; activeKeyVersion: number; writable: boolean; migrationState: MigrationState;
+  serverTimeMs?: number;
   migration?: {retryAfterMillis?: number | null; adoptMode?: 'prune' | 'union'}; blobTransport?: BlobTransport};
+export type ReportCorruptResult = {
+  cid: string;
+  status: 'verified' | 'reverted' | 'stale' | 'uploading' | 'not_found';
+  wireBytes: number;
+};
 export type DirectUploadTarget = {method: string; url: string; headers: Record<string, string>};
 export type UploadIntentBlob = {cid: string; blobKind: number; wireBytes: number; contentMd5: string};
 export type UploadIntentItem =
@@ -160,10 +166,13 @@ function putCached(cache: Map<string, CachedUrl>, id: string, entry: CachedUrl) 
   if (cache.size > 128) cache.delete(cache.keys().next().value!);
 }
 
+const reportCorruptCooldownMs = 60_000;
+
 export class SyncV3Http {
   private readonly b: string;
   private c: BlobTransport = defaultCaps();
   private readonly u = new Map<string, CachedUrl>();
+  private readonly reportedCorrupt = new Map<string, number>();
   private a?: string;
   private l?: string | null;
   constructor(private readonly t: HttpTransport, baseUrl: string,
@@ -309,7 +318,16 @@ export class SyncV3Http {
   async blob(id: string, range?: Range, libraryId?: string) {
     const cid = pathCid(id);
     if (range) formatRange(range);
-    const proxy = async () => (await this.send('GET', BLOBS + cid, undefined, libraryId, range)).body;
+    const proxy = async () => {
+      try {
+        return (await this.send('GET', BLOBS + cid, undefined, libraryId, range)).body;
+      } catch (e) {
+        if (e instanceof SyncV3Error && e.status === 422 && e.code === 'integrity_mismatch') {
+          await this.reportCorruptBlob(cid, libraryId).catch(() => null);
+        }
+        throw e;
+      }
+    };
     if (!this.c.directDownload) return proxy();
     this.sc(libraryId);
     const resolve = async (fresh: boolean): Promise<CachedUrl | undefined> => {
@@ -343,6 +361,17 @@ export class SyncV3Http {
   }
   putBlob(libraryId: string, id: string, wire: Uint8Array) {
     return this.send('PUT', BLOBS + pathCid(id), wire, libraryId);
+  }
+  async reportCorruptBlob(id: string, libraryId?: string): Promise<ReportCorruptResult | null> {
+    const cid = pathCid(id);
+    const now = this.n();
+    const last = this.reportedCorrupt.get(cid);
+    if (last !== undefined && now - last < reportCorruptCooldownMs) return null;
+    this.reportedCorrupt.delete(cid);
+    this.reportedCorrupt.set(cid, now);
+    if (this.reportedCorrupt.size > 128) this.reportedCorrupt.delete(this.reportedCorrupt.keys().next().value!);
+    this.u.delete(cid);
+    return this.json<ReportCorruptResult>('POST', BLOBS + cid + '/report-corrupt', {}, libraryId);
   }
   async uploadBlobs(libraryId: string, blobs: ReadonlyMap<string, Uint8Array>, skipCheck = false) {
     if (!blobs.size) return;

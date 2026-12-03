@@ -12,7 +12,7 @@ import {businessRevision, installBusinessRevision, sameBusinessRevision, type Bu
 import {watchMaterializer} from '../sync-v2/materializer';
 import {noteUpsert, upsert} from '../sync-v2/note-rows';
 import {SqlBusinessSource} from '../sync-v2/source';
-import {businessIntents, compactTombstone, maxHlc, watchHlc, type V2MetadataRow} from './business-model';
+import {businessIntents, compactTombstone, maxHlc, parseHlcMs, type V2MetadataRow} from './business-model';
 import {canonical, naturalId, randomOp, utf8, type Context, type EntityType} from './crypto';
 import type {ConflictOptions, Intent, Payload} from './engine';
 import type {Status, SyncV3Http} from './http';
@@ -105,7 +105,7 @@ export class WatchV3Business {
 
   conflicts: ConflictOptions = {
     preserveDetachedCursorItems:true,
-    copyId: async () => (await randomOp(this.cx,{entityId:'copy',entityType:'note',hlc:watchHlc(0,this.dv),
+    copyId: async () => (await randomOp(this.cx,{entityId:'copy',entityType:'note',hlc:await this.st.nextHlc(this.dv),
       keyVersion:this.ss.activeKeyVersion})).opId,
     itemTimes: async id => {
       let times = this.t.get(id);
@@ -279,6 +279,13 @@ export class WatchV3Business {
           if (!owner || owner.envelope.deleted) return;
         }
         break;
+    }
+    const realHlc = await this.st.nextHlc(this.dv);
+    next.hlc = maxHlc(realHlc, next.hlc);
+    if (kind === 'bookmark') {
+      next.payload = {...next.payload, updatedHlc: next.hlc};
+    } else if (kind === 'book' && prior) {
+      next.payload = {...next.payload, updatedAtMs: parseHlcMs(next.hlc)};
     }
     await this.st.queue(compactTombstone(next),basis);
   }

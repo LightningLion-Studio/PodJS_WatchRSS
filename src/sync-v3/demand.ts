@@ -2,15 +2,15 @@ import {hex} from '@podjs/framework/crypto';
 import {decodeCatalogPage, entriesPerPage, type CatalogEntry} from './catalog';
 import type {BlockCache} from './bluetooth';
 import type {Context} from './crypto';
-import type {SyncV3Http} from './http';
-import {chunkRange, chunkSize, openManifest, openRecord, type BlobKind} from './wrc3';
+import {SyncV3Error, type SyncV3Http} from './http';
+import {chunkRange, chunkSize, cid, openManifest, openRecord, type BlobKind} from './wrc3';
 
 type OpenManifest = Awaited<ReturnType<typeof openManifest>>;
 export type BookLocation = {bodyManifestCid: string; catalogCid: string; chapterCount: number};
 type Job = {priority: number; run(): Promise<void>; cancel(): void};
 const preempted = 'client_preload_cancelled';
 
-type DemandHttp = Pick<SyncV3Http, 'blob'> & Partial<Pick<SyncV3Http, 'prefetchDownloadUrls'>>;
+type DemandHttp = Pick<SyncV3Http, 'blob'> & Partial<Pick<SyncV3Http, 'prefetchDownloadUrls' | 'reportCorruptBlob'>>;
 
 export class DemandReader {
   private readonly manifests = new Map<string, Promise<OpenManifest>>();
@@ -59,7 +59,26 @@ export class DemandReader {
     let promise = this.manifests.get(key);
     if (promise) this.manifests.delete(key);
     else {
-      promise = this.http.blob(id).then(wire => openManifest(this.ctx, wire, id, kind));
+      promise = (async () => {
+        const load = async () => {
+          try { return await this.http.blob(id); }
+          catch (error) {
+            if (error instanceof SyncV3Error && error.status === 422 && error.code === 'integrity_mismatch') {
+              await this.http.reportCorruptBlob?.(id).catch(() => null);
+            }
+            throw error;
+          }
+        };
+        let wire = await load();
+        if (await cid(this.ctx, wire) !== id) {
+          wire = await load();
+          if (await cid(this.ctx, wire) !== id) {
+            await this.http.reportCorruptBlob?.(id).catch(() => null);
+            throw Error('client_chunk_corrupt');
+          }
+        }
+        return openManifest(this.ctx, wire, id, kind);
+      })();
       const current = promise;
       void promise.catch(() => { if (this.manifests.get(key) === current) this.manifests.delete(key); });
     }
@@ -83,8 +102,33 @@ export class DemandReader {
       try { return await accept(cached); }
       catch { await this.cache.remove(manifest.blobId, index); }
     }
-    const wire = await this.http.blob(segment.cid, {start, end, total: segment.wireBytes});
-    const plain = await accept(wire);
+    let wire: Uint8Array;
+    try {
+      wire = await this.http.blob(segment.cid, {start, end, total: segment.wireBytes});
+    } catch (error) {
+      if (error instanceof SyncV3Error && error.status === 422 && error.code === 'integrity_mismatch') {
+        await this.http.reportCorruptBlob?.(segment.cid).catch(() => null);
+      }
+      throw error;
+    }
+    let plain: Uint8Array;
+    try {
+      plain = await accept(wire);
+    } catch (error) {
+      if (!(error instanceof Error && error.message === 'client_key_unavailable') && this.http.reportCorruptBlob) {
+        try {
+          const full = await this.http.blob(segment.cid);
+          if (full.length !== segment.wireBytes || await cid(this.ctx, full) !== segment.cid) {
+            await this.http.reportCorruptBlob(segment.cid).catch(() => null);
+          }
+        } catch (verifyErr) {
+          if (verifyErr instanceof SyncV3Error && verifyErr.status === 422 && verifyErr.code === 'integrity_mismatch') {
+            await this.http.reportCorruptBlob(segment.cid).catch(() => null);
+          }
+        }
+      }
+      throw error;
+    }
     // A cache quota failure does not block the current read.
     await this.cache.put(manifest.blobId, index, wire).catch(() => {});
     return plain;

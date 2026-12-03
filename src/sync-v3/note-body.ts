@@ -1,11 +1,11 @@
 import {hex} from '@podjs/framework/crypto';
 import {concat, text, utf8, type Context} from './crypto';
 import type {Intent} from './engine';
-import type {SyncV3Http} from './http';
+import {SyncV3Error, type SyncV3Http} from './http';
 import {blobIdentity, chunkRange, chunkSize, cid, openManifest, openRecord, sealManifest, sealRecord, type Segment} from './wrc3';
 
 type StageApi = Pick<SyncV3Http,'checkBlobs'|'putBlob'> & Partial<Pick<SyncV3Http,'uploadBlobs'>>;
-type ReadApi = Pick<SyncV3Http,'blob'> & Partial<Pick<SyncV3Http,'prefetchDownloadUrls'>>;
+type ReadApi = Pick<SyncV3Http,'blob'> & Partial<Pick<SyncV3Http,'prefetchDownloadUrls'|'reportCorruptBlob'>>;
 
 export async function stageNoteBlob(ctx: Context, api: StageApi,
   libraryId: string, version: number, kind: 'note_body'|'attachment', bytes: Uint8Array) {
@@ -60,7 +60,24 @@ export async function stageNoteBody(ctx: Context, api: StageApi,
 
 export async function readNoteBlob(ctx: Context, api: ReadApi, libraryId: string,
   id: string, kind: 'note_body'|'attachment', size: unknown, sha256?: unknown) {
-  const {manifest, keyVersion} = await openManifest(ctx, await api.blob(id, undefined, libraryId), id, kind);
+  const fetchFull = async (blobCid: string) => {
+    try { return await api.blob(blobCid, undefined, libraryId); }
+    catch (error) {
+      if (error instanceof SyncV3Error && error.status === 422 && error.code === 'integrity_mismatch') {
+        await api.reportCorruptBlob?.(blobCid, libraryId).catch(() => null);
+      }
+      throw error;
+    }
+  };
+  let manifestWire = await fetchFull(id);
+  if (await cid(ctx, manifestWire) !== id) {
+    manifestWire = await fetchFull(id);
+    if (await cid(ctx, manifestWire) !== id) {
+      await api.reportCorruptBlob?.(id, libraryId).catch(() => null);
+      throw Error('client_chunk_corrupt');
+    }
+  }
+  const {manifest, keyVersion} = await openManifest(ctx, manifestWire, id, kind);
   if (manifest.plainTotalBytes > 5 * 1024 * 1024 || manifest.plainTotalBytes !== size ||
       (sha256 !== undefined && manifest.plainSha256 !== sha256)) throw Error('client_note_body_unavailable');
   if (api.prefetchDownloadUrls && manifest.segments.length) {
@@ -69,7 +86,30 @@ export async function readNoteBlob(ctx: Context, api: ReadApi, libraryId: string
   const chunks = [];
   for (let index = 0; index < manifest.chunkCount; index++) {
     const {segment, start, end} = chunkRange(manifest, index);
-    const {header, plain} = await openRecord(ctx, await api.blob(segment.cid, {start,end,total:segment.wireBytes}, libraryId));
+    let wire: Uint8Array;
+    try {
+      wire = await api.blob(segment.cid, {start,end,total:segment.wireBytes}, libraryId);
+    } catch (error) {
+      if (error instanceof SyncV3Error && error.status === 422 && error.code === 'integrity_mismatch') {
+        await api.reportCorruptBlob?.(segment.cid, libraryId).catch(() => null);
+      }
+      throw error;
+    }
+    let opened: Awaited<ReturnType<typeof openRecord>>;
+    try {
+      opened = await openRecord(ctx, wire);
+    } catch (error) {
+      if (!(error instanceof Error && error.message === 'client_key_unavailable') && api.reportCorruptBlob) {
+        try {
+          const full = await fetchFull(segment.cid);
+          if (full.length !== segment.wireBytes || await cid(ctx, full) !== segment.cid) {
+            await api.reportCorruptBlob(segment.cid, libraryId).catch(() => null);
+          }
+        } catch {}
+      }
+      throw error;
+    }
+    const {header, plain} = opened;
     if (header.kind !== kind || header.index !== index || hex(header.id) !== manifest.blobId ||
         header.keyVersion !== keyVersion || header.total !== manifest.plainTotalBytes) throw Error('client_chunk_corrupt');
     chunks.push(plain);
