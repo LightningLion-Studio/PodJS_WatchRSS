@@ -11,6 +11,10 @@ for(const baseline of [true,false])test(`real ReaderBody inline contain, relayou
  const dir=await mkdtemp(join(tmpdir(),'reader-image-'));const env={...process.env,WRSS_IMAGE_BASELINE:baseline?'1':''};
  try{await run([join(import.meta.dir,'fixtures/build-reader-image.ts'),dir],env);
   for(const local of [false,true])for(const native of [false,true])await run([join(dir,'reader-image.js')],{...env,LOCAL:local?'1':'',NATIVE_LAYOUT:native?'1':'0'});
+  if(!baseline)await run([join(dir,'reader-image.js')],{...env,PROGRESSIVE_MODE:'1',NATIVE_LAYOUT:'0'});
+  if(!baseline)await run([join(dir,'reader-image.js')],{...env,SCROLL_PROGRESS_SAVE:'1',NATIVE_LAYOUT:'0'});
+  if(!baseline)for(const rejected of [false,true])await run([join(dir,'reader-image.js')],{...env,MOVEMENT_CHECKPOINT:'1',MOVEMENT_REJECTED:rejected?'1':'0',NATIVE_LAYOUT:'0'});
+  if(!baseline)for(const rejected of [false,true])await run([join(dir,'reader-image.js')],{...env,ROLLBACK_CHECKPOINT:'1',ROLLBACK_REJECTED:rejected?'1':'0',NATIVE_LAYOUT:'0'});
   if(!baseline)for(const page of [false,true])await run([join(dir,'reader-image.js')],{...env,LOCAL:'1',NATIVE_LAYOUT:'0',LATE_IMAGE:'1',PAGE_MODE:page?'1':'0'});
  }finally{await rm(dir,{recursive:true,force:true});}
 },30000);

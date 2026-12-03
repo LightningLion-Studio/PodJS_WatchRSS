@@ -19,3 +19,10 @@ test('CLI single TXT package accepts its existing local URI hint with the produc
   await expect(validateBookPackage(splitBookLines(chunks(cliSingle.packageUtf8.replaceAll(cliSingle.sourceUrl,bad))),sha,cliSingle)).rejects.toThrow();
  }
 });
+
+test('long JSONL lines join once across input chunks and retain consecutive LF records',async()=>{
+ const long=JSON.stringify({body:'山'.repeat(100_000)});
+ const collected:string[]=[];
+ for await(const line of splitBookLines(chunks(long+'\n\n{}\n')))collected.push(line);
+ expect(collected).toEqual([long,'','{}']);
+});

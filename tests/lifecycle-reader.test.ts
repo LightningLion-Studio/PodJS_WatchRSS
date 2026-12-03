@@ -48,3 +48,32 @@ test('production list lifecycle checkpoint survives a cold realm with saved scro
  const child=Bun.spawn([process.execPath,'--conditions=browser','test',new URL('./activity-lifecycle.isolated.ts',import.meta.url).pathname],{stdout:'pipe',stderr:'pipe'});
  const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);expect(code,out+err).toBe(0);
 });
+
+test('legacy open keeps the origin/master operation order for a no-mode snapshot arriving during load',async()=>{
+ const {legacyProgressWithPreciseRecovery}=await import('../src/reader/precise-lifecycle-progress.ts');
+ const run=async(compatibility:boolean)=>{
+  const trace:unknown[]=[];
+  const disk=storage();
+  const storagePort={
+   get:<T>(key:string)=>{trace.push(['get',key]);return disk.get<T>(key);},
+   set:(key:string,snapshot:unknown)=>{trace.push(['set',key,snapshot]);disk.set(key,snapshot);},
+   delete:(key:string)=>{trace.push(['delete',key]);return disk.delete(key);},
+  };
+  let finishLoad!:(progress:ReturnType<typeof value>)=>void;
+  const backend={
+   load:(id:number)=>{trace.push(['load',id]);return new Promise<ReturnType<typeof value>>(resolve=>{finishLoad=resolve;});},
+   saveSnapshot:async(id:number,sample:ReturnType<typeof value>)=>{trace.push(['save',id,sample]);},
+  };
+  const reader=compatibility?legacyProgressWithPreciseRecovery(backend,storagePort,7,async()=>{throw Error('untyped snapshot entered precise recovery');}):undefined;
+  const store=reader?.store??new LifecycleReadingProgressStore(backend,storagePort);
+  const opening=reader?reader.load():store.load(7);
+  store.checkpoint(7,value(256,250));
+  finishLoad(value(128,125));
+  return {restored:await opening,trace,left:disk.values.size};
+ };
+ const baseline=await run(false);
+ expect(baseline.restored.textAnchor?.character).toBe(256);
+ expect(baseline.trace.map(entry=>(entry as string[])[0])).toEqual(['load','set','get','save','get','delete']);
+ expect(baseline.left).toBe(0);
+ expect(await run(true)).toEqual(baseline);
+});

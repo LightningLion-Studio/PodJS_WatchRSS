@@ -22,4 +22,20 @@ export async function* bookPackageLines(header:BookPackageHeader,chapters:AsyncI
  if(index!==header.chapterCount)invalid();
 }
 /** Host readers split UTF-8 first; keep only one JSONL line in guest memory. */
-export async function* splitBookLines(chunks:AsyncIterable<string>):AsyncGenerator<string>{let pending='',first=true;for await(const chunk of chunks){if(first){first=false;if(chunk.charCodeAt(0)===0xfeff)invalid();}pending+=chunk;let at:number;while((at=pending.indexOf('\n'))>=0){const line=pending.slice(0,at);if(line.endsWith('\r'))invalid();yield line;pending=pending.slice(at+1);}}if(pending.length)invalid();}
+export async function* splitBookLines(chunks:AsyncIterable<string>):AsyncGenerator<string>{
+ let pieces:string[]=[],first=true;
+ for await(const chunk of chunks){
+  if(!chunk.length)continue;
+  if(first){first=false;if(chunk.charCodeAt(0)===0xfeff)invalid();}
+  let start=0;
+  for(let end=chunk.indexOf('\n');end>=0;end=chunk.indexOf('\n',start)){
+   const tail=chunk.slice(start,end);
+   let line=tail;
+   if(pieces.length){pieces.push(tail);line=pieces.join('');pieces=[];}
+   if(line.endsWith('\r'))invalid();
+   yield line;start=end+1;
+  }
+  if(start<chunk.length)pieces.push(chunk.slice(start));
+ }
+ if(pieces.length)invalid();
+}

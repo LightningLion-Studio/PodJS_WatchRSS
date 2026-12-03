@@ -305,6 +305,7 @@ export class WatchV3Books {
       const revision = (await this.runtime.store.project('book_progress',bookId))?.envelope.revision ?? '0';
       await this.runtime.store.queue({entityType:'book_progress',entityId:bookId,expectedVersion:revision,hlc,payload:{...progress}});
       this.changed();
+      return true;
     });
     this.edits=task;
     return task;

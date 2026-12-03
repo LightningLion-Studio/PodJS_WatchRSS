@@ -6,6 +6,7 @@ import {trimNoteText} from './text';
 import {mergeNoteMarkdown} from './merge';
 import {noteConflictId} from './conflict-id';
 import {sha256Hex} from '@podjs/framework/crypto';
+import {decodeUtf8Chunk} from '@podjs/framework/bytes';
 import {memoPlainText,memoTitle} from './text.ts';
 export {memoPlainText,memoTitle} from './text.ts';
 import type { SqlCancellationCheck, SqlDatabase, SqlParams } from "../core/types.ts";
@@ -25,6 +26,7 @@ function fallbackUuid(): string {
 function defaultId(): string { return globalThis.crypto?.randomUUID?.() ?? fallbackUuid(); }
 const bool = (v: unknown) => Boolean(Number(v));
 function note(row: Record<string,unknown>): MemoNote { return { noteId:String(row.note_id),folderId:row.folder_id == null?null:String(row.folder_id),title:String(row.title),markdown:String(row.markdown),plainText:String(row.plain_text),contentHash:String(row.content_hash),baseContentHash:String(row.base_content_hash),baseMarkdown:String(row.base_markdown),pinned:bool(row.pinned),createdAt:Number(row.created_at),updatedAt:Number(row.updated_at),modifiedBy:String(row.modified_by),deleted:bool(row.deleted),deletedAt:Number(row.deleted_at) }; }
+export interface MemoSummary {noteId:string;title:string;plainText:string;pinned:boolean}
 function folder(row: Record<string,unknown>): MemoFolder { return {folderId:String(row.folder_id),name:String(row.name),sortOrder:Number(row.sort_order),updatedAt:Number(row.updated_at),modifiedBy:String(row.modified_by),deleted:bool(row.deleted),deletedAt:Number(row.deleted_at)}; }
 // Kept local so notes also work in the Android QuickJS host, where Web Crypto is optional.
 const sha256=(value:string)=>sha256Hex(utf8Encode(value));
@@ -36,11 +38,68 @@ function nextTime(now:number,...notes:(MemoNote|null)[]):number {
 }
 const NOTE_COLUMNS='note_id,folder_id,title,markdown,plain_text,content_hash,base_content_hash,base_markdown,pinned,created_at,updated_at,modified_by,deleted,deleted_at';
 const noteValues=(n:MemoNote)=>[n.noteId,n.folderId,n.title,n.markdown,n.plainText,n.contentHash,n.baseContentHash,n.baseMarkdown,n.pinned?1:0,n.createdAt,n.updatedAt,n.modifiedBy,n.deleted?1:0,n.deletedAt];
+const summaryLimit=120;
+const summaryChunkBytes=1024;
+// Include lookahead to keep a UTF-8 sequence intact at the chunk boundary.
+const summaryReadBytes=summaryChunkBytes+4;
+
+async function memoSummary(title:string,excerpt:string,readMore:(offset:number)=>Promise<string>):Promise<string>{
+  const titleText=title.trim(),prefixLimit=Math.max(summaryLimit,titleText.length);
+  let result='',firstLine=true,prefix='',length=0,trimmedLength=0,offset=1;
+  const isTitle=()=>firstLine&&trimmedLength===titleText.length&&prefix.slice(0,trimmedLength)===titleText;
+  const finishLine=()=>{
+    if(!trimmedLength)return;
+    if(!isTitle())result+= (result?' ':'')+prefix.slice(0,Math.min(trimmedLength,summaryLimit));
+    firstLine=false;prefix='';length=0;trimmedLength=0;
+  };
+  while(excerpt){
+    const bytes=new Uint8Array(excerpt.length/2);
+    for(let i=0;i<bytes.length;i++)bytes[i]=parseInt(excerpt.slice(2*i,2*i+2),16);
+    const {text,next}=decodeUtf8Chunk(bytes,0,{maxBytes:summaryChunkBytes});
+    for(let i=0;i<text.length;i++){
+      const char=text[i]!;
+      if(char==='\n'){finishLine();if(result.length>=summaryLimit)return result.slice(0,summaryLimit);continue;}
+      const space=/\s/u.test(char);
+      if(space&&!length)continue;
+      if(length++<prefixLimit)prefix+=char;
+      if(space)continue;
+      trimmedLength=length;
+      const separator=result?' ':'';
+      if(result.length+separator.length+trimmedLength>=summaryLimit&&
+        (!firstLine||!titleText.startsWith(prefix.slice(0,trimmedLength))||trimmedLength>titleText.length)){
+        return (result+separator+prefix).slice(0,summaryLimit);
+      }
+    }
+    if(next===bytes.length)break;
+    offset+=next;excerpt=await readMore(offset);
+  }
+  finishLine();
+  return result.slice(0,summaryLimit);
+}
+
 export class MemoRepository {
   private cloudSchema?:Promise<void>;
   constructor(private readonly db: SqlDatabase, private readonly deviceId: string, private readonly idFactory: () => string = defaultId, private readonly clock: () => number = Date.now) {}
   async initialize(): Promise<void> { await initializeMemoSchema(this.db); }
   async list(): Promise<MemoNote[]> { return (await this.db.query(`SELECT * FROM memo_notes WHERE deleted=0 ORDER BY pinned DESC,updated_at DESC`)).map(note); }
+  async listSummaries():Promise<MemoSummary[]> {
+    // SQLite text functions stop at NUL. Slice UTF-8 bytes and use hex so
+    // the SQL bridge preserves embedded zero bytes and only returns a prefix.
+    const rows=await this.db.query(`SELECT note_id,title,pinned,updated_at,
+      hex(substr(CAST(plain_text AS BLOB),1,?)) AS excerpt
+      FROM memo_notes WHERE deleted=0 ORDER BY pinned DESC,updated_at DESC`,[summaryReadBytes]);
+    const result:MemoSummary[]=[];
+    for(const row of rows){
+      const noteId=String(row.note_id),title=String(row.title);
+      const plainText=await memoSummary(title,String(row.excerpt),async offset=>{
+        const [part]=await this.db.query(`SELECT hex(substr(CAST(plain_text AS BLOB),?,?)) AS excerpt
+          FROM memo_notes WHERE note_id=? AND updated_at=? AND deleted=0`,[offset,summaryReadBytes,noteId,Number(row.updated_at)]);
+        return part?String(part.excerpt):'';
+      });
+      result.push({noteId,title,plainText,pinned:bool(row.pinned)});
+    }
+    return result;
+  }
   async allIncludingDeleted(): Promise<MemoNote[]> { return (await this.db.query(`SELECT * FROM memo_notes ORDER BY updated_at DESC`)).map(note); }
   /** BLE and cloud share the same conflict-preserving transaction. */
   async merge(incoming: readonly MemoNote[], check?:SqlCancellationCheck): Promise<number> {

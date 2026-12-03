@@ -1,14 +1,15 @@
+import type {MeasureTextBatch} from '@podjs/framework/progressive-pages';
 import {prepareTextLayout,type TextLayoutSliceOptions} from '@podjs/framework/text-layout';
 import {readerMediaRatio} from './media-geometry.ts';
 import type {ContentBlock} from './content.ts';
 import {contentFont,presetContentFont,type ReaderRow} from './content-layout.ts';
-import {breakUnits} from './line-break.ts';
+import {breakUnits,breakUnitEnds} from '@podjs/framework/text-lines';
 import type {ReaderPreset} from './preset.ts';
 
 export interface PageAnchor {section:'header'|'body'|'footer';character:number;blockIndex:number;sourceStart:number;sectionOffset:number}
 export interface PageLine {row:ReaderRow;left:number;top:number;width:number}
 export interface BookPage {anchor:PageAnchor;lines:PageLine[];controls?:{index:number;offset:number;height:number}[];loading?:number}
-export interface PaginationOptions {width:number;height:number;round:boolean;fontSize:number;preset?:ReaderPreset;measure:(text:string,slot:number)=>number;ratios?:Readonly<Record<number,number>>;header?:readonly number[];footer?:readonly number[];unloaded?:(index:number)=>boolean}
+export interface PaginationOptions {width:number;height:number;round:boolean;fontSize:number;preset?:ReaderPreset;measure:(text:string,slot:number)=>number;measureBatch?:MeasureTextBatch;measureWithHint?:(first:string,hint:string,slot:number)=>number;ratios?:Readonly<Record<number,number>>;header?:readonly number[];footer?:readonly number[];unloaded?:(index:number)=>boolean}
 /** The entire line rectangle, including its top and bottom corners, fits the circle. */
 export function circleLineBounds(width:number,height:number,top:number,lineHeight:number,round:boolean,margin=6){
  if(!round)return {left:14,width:Math.max(1,width-28)};
@@ -27,22 +28,26 @@ function graphemes(text:string){
  }
  return out;
 }
-/** Build discrete pages from source text. No continuous-scroll offsets or viewport cropping. */
-export function* paginateBookSteps(blocks:readonly ContentBlock[],options:PaginationOptions):Generator<void,BookPage[]>{
- const {width,height,round}=options,pages:BookPage[]=[];
- const controls=(section:'header'|'footer',heights:readonly number[])=>{
+function* controlPages(width:number,height:number,round:boolean,section:'header'|'footer',heights:readonly number[],expired?:()=>boolean):Generator<BookPage|undefined>{
   const safe=round?Math.floor((Math.min(width,height)-16)/Math.SQRT2):height-28;
-  let page:BookPage|undefined,y=0,sectionOffset=0;
+  if(safe<=0)return;
+ let page:BookPage|undefined,y=0,sectionOffset=0;
   for(let index=0;index<heights.length;index++){
+   if(expired?.())yield undefined;
    const total=heights[index]!;let offset=0;
    while(offset<total){
-    if(!page||y>=safe||offset===0&&total<=safe&&y+total>safe){page={anchor:anchor(section,0,0,0,sectionOffset+offset),lines:[],controls:[]};pages.push(page);y=0;}
+    if(expired?.())yield undefined;
+    if(!page||y>=safe||offset===0&&total<=safe&&y+total>safe){if(page)yield page;page={anchor:anchor(section,0,0,0,sectionOffset+offset),lines:[],controls:[]};y=0;}
     const part=Math.min(total-offset,safe-y);page.controls!.push({index,offset,height:part});y+=part;offset+=part;
    }
    sectionOffset+=total;
   }
- };
- controls('header',options.header??[]);
+ if(page)yield page;
+}
+/** Build discrete pages from source text. No continuous-scroll offsets or viewport cropping. */
+export function* paginateBookSteps(blocks:readonly ContentBlock[],options:PaginationOptions):Generator<void,BookPage[]>{
+ const {width,height,round}=options,pages:BookPage[]=[];
+ for(const control of controlPages(width,height,round,'header',options.header??[]))if(control)pages.push(control);
  let page:BookPage|undefined,y=12,character=0;
  const newPage=(start:PageAnchor)=>{page={anchor:start,lines:[]};pages.push(page);y=12;};
  for(let blockIndex=0;blockIndex<blocks.length;blockIndex++){
@@ -65,7 +70,8 @@ export function* paginateBookSteps(blocks:readonly ContentBlock[],options:Pagina
   const units=text.split(/(\n)/).flatMap(part=>part==='\n'?['\n']:breakUnits(part));
   let unit=0,position=0,paragraphEnd=units.indexOf("\n"),lastCount=8;
   if(paragraphEnd<0)paragraphEnd=units.length;
-  const measure=(value:string)=>options.measure(value,font.fontSlot)*font.scale+(font.tracking?Math.max(0,graphemes(value).length-1)*font.tracking:0);
+  const scaled=(value:string,width:number)=>width*font.scale+(font.tracking?Math.max(0,graphemes(value).length-1)*font.tracking:0);
+  const measure=(value:string)=>scaled(value,options.measure(value,font.fontSlot));
   if(page?.lines.length)y+=6;
   while(unit<units.length){
    let sourceStart=position+removed;
@@ -100,9 +106,185 @@ export function* paginateBookSteps(blocks:readonly ContentBlock[],options:Pagina
   }
   character+=text.length+1;
  }
- controls('footer',options.footer??[]);
+ for(const control of controlPages(width,height,round,'footer',options.footer??[]))if(control)pages.push(control);
  return pages.length?pages:[{anchor:anchor('body'),lines:[]}];
 }
+export interface PageResume {
+ blockIndex:number;sourceStart:number;character:number;unitEnd:number;lastCount:number;
+}
+/** Emit completed pages and cooperative checkpoints without retaining the
+ * chapter. The line and paragraph state survives every scheduler yield. */
+export function* streamBookPages(blocks:readonly ContentBlock[],options:PaginationOptions,resume?:PageResume,checkpoint?:(value:PageResume)=>void,expired?:()=>boolean):Generator<BookPage|undefined>{
+ const {width,height,round}=options;
+ let emitted=!!resume,page:BookPage|undefined,y=12,character=resume?.character??0;
+ if(!resume)for(const control of controlPages(width,height,round,'header',options.header??[],expired)){if(control)emitted=true;yield control;}
+ for(let blockIndex=resume?.blockIndex??0;blockIndex<blocks.length;blockIndex++){
+  if(expired?.())yield undefined;
+  const block=blocks[blockIndex]!,loading=options.unloaded?.(blockIndex);
+  if(page&&(options.unloaded||block.type!=='text')){emitted=true;yield page;page=undefined;}
+  if(loading){emitted=true;yield {anchor:anchor('body',character,blockIndex),lines:[],loading:blockIndex};continue;}
+  if(block.type!=='text'){
+   const side=round?Math.floor((Math.min(width,height)-16)/Math.SQRT2):width-28;
+   const ratio=readerMediaRatio(block,options.ratios?.[blockIndex]);
+   const h=Math.min(side,side/ratio,height-28),w=Math.min(side,h*ratio);
+   emitted=true;yield {anchor:anchor('body',character,blockIndex),lines:[{
+    row:{kind:block.type,block,blockIndex,character,top:0,height:h,gap:0},left:(width-w)/2,top:(height-h)/2,width:w,
+   }]};
+   continue;
+  }
+  const font=options.preset?presetContentFont(options.preset,block.style):{...contentFont(options.fontSize,block.style),tracking:0,textAlign:0};
+  const source=block.text,saved=resume?.blockIndex===blockIndex?resume:undefined;
+  const lineHeight=font.lineHeight,steps=breakUnitEnds(source,saved?.unitEnd,expired);
+  const pending:number[]=saved?[saved.unitEnd]:[];
+  let head=0,ended=false,position=0,sourceStart=saved?.sourceStart??0,lastCount=saved?.lastCount??8;
+  const newline=(end:number|undefined)=>end!==undefined&&(source[end-1]==='\n'||source[end-1]==='\r');
+  const available=()=>pending.length-head-(head<pending.length&&newline(pending.at(-1))?1:0);
+  function* fill(count:number):Generator<undefined>{
+   let work=0;
+   while(!ended&&pending.length-head<count&&(head===pending.length||!newline(pending.at(-1)))){
+    const step=steps.next();
+    if(step.done)ended=true;
+    else if(step.value===undefined)yield undefined;
+    else pending.push(step.value);
+    if(++work%8===0&&expired?.())yield undefined;
+   }
+  }
+  // Units are adjacent spans. Check their end before creating a candidate.
+  const shortCandidate=(count:number):string|undefined=>{
+   const start=sourceStart,end=count?pending[head+count-1]!:start;
+   return end-start<=512?source.slice(start,end):undefined;
+  };
+  const scaled=(value:string,w:number)=>w*font.scale+(font.tracking?Math.max(0,graphemes(value).length-1)*font.tracking:0);
+  const measure=(value:string)=>scaled(value,options.measure(value,font.fontSlot));
+  function* split(points:readonly string[],width:number):Generator<undefined,string>{
+   const fits=(count:number)=>measure(points.slice(0,count).join(''))<=width;
+   let low=1,high=points.length;
+   for(let probe=16;probe<high;probe*=2){
+    const valid=fits(probe);if(expired?.())yield undefined;
+    if(!valid){high=probe-1;break;}
+    low=probe;
+   }
+   while(low<high){
+    const middle=Math.floor((low+high+1)/2);
+    if(fits(middle))low=middle;else high=middle-1;
+    if(expired?.())yield undefined;
+   }
+   return points.slice(0,low).join('');
+  }
+  if(page?.lines.length)y+=6;
+  for(;;){
+   if(head>=pending.length){head=0;pending.length=0;}
+   // A consumed newline is no longer a lookahead barrier.
+   yield* fill(1);
+   const unitEnd=pending[head];
+   if(unitEnd===undefined)break;
+   const isNewline=newline(unitEnd);
+   if(!page||y+lineHeight>height-34){
+    if(page){emitted=true;yield page;}
+    checkpoint?.({blockIndex,sourceStart,character:character+position,unitEnd,lastCount});
+    page={anchor:anchor('body',character+position,blockIndex,sourceStart),lines:[]};y=12;
+   }
+   const long=unitEnd-sourceStart>512;
+   // The run is a source range. Even constructing a long Latin or combining
+   // unit cannot materialize its unseen suffix.
+   let end=Math.min(unitEnd,sourceStart+512);
+   if(end<unitEnd&&/[\udc00-\udfff]/.test(source[end]!)&&/[\ud800-\udbff]/.test(source[end-1]!))end--;
+   const text=isNewline?'\n':source.slice(sourceStart,end);
+   // Most Chinese units contain a single code unit. Materialize grapheme
+   // arrays only for combining units and actual overflow.
+   let points:string[]|undefined;
+   const first=text.length===1?text:(points=graphemes(text))[0]??'';
+   let oversizedEnd=end;
+   if(long&&points?.length===1){
+    // Keep the whole cluster in the output, while using the bounded prefix
+    // as its width proxy. Extenders and joined code points never become a row
+    // of their own. This also keeps continuation checkpoints on cluster edges.
+    let checks=0,join=source[end-1]==='\u200d';
+    while(oversizedEnd<unitEnd){
+     const cp=String.fromCodePoint(source.codePointAt(oversizedEnd)!);
+     if(!join&&!MARK.test(cp))break;
+     join=cp==='\u200d';oversizedEnd+=cp.length;
+     if(++checks%8===0&&expired?.())yield undefined;
+    }
+   }
+   if(long&&points&&points.length>1)points.pop();
+   if(expired?.())yield undefined;
+   let bounds=circleLineBounds(width,height,y,lineHeight,round);
+   let firstWidth:number|undefined;
+   if(!isNewline&&!long&&(options.measureWithHint||options.measureBatch)){
+    if(available()<lastCount)yield* fill(lastCount);
+    const probe=shortCandidate(Math.min(lastCount,available()));
+    if(probe&&probe!==first){
+     if(expired?.())yield undefined;
+     firstWidth=scaled(first,options.measureWithHint?options.measureWithHint(first,probe,font.fontSlot):options.measureBatch!([first,probe],font.fontSlot)[0]!);
+    }
+   }
+   if(firstWidth===undefined){if(expired?.())yield undefined;firstWidth=measure(first);}
+   while(bounds.width<firstWidth&&y+lineHeight<height/2){
+    y+=2;bounds=circleLineBounds(width,height,y,lineHeight,round);
+    if(expired?.())yield undefined;
+   }
+   let line='',consumed=0,raw=0;
+   if(isNewline){head++;consumed=1;raw=unitEnd-sourceStart;}
+   else {
+    if(long){
+     if(oversizedEnd>end){
+      line=source.slice(sourceStart,oversizedEnd);
+      if(oversizedEnd===unitEnd)head++;
+     }else line=yield* split(points??[text],bounds.width);
+    }else{
+     if(available()<lastCount)yield* fill(lastCount);
+     let high=256,low=0;
+     const fits=(n:number)=>{const value=shortCandidate(n);return value!==undefined&&measure(value)<=bounds.width;};
+     const estimated=Math.min(lastCount,available());
+     if(expired?.())yield undefined;
+     const initialFit=fits(estimated);
+     if(expired?.())yield undefined;
+     if(initialFit){
+      low=estimated;
+      while(low<high){
+       const wanted=Math.min(high,Math.max(low+1,low*2));
+       if(available()<wanted)yield* fill(wanted);
+       const next=Math.min(wanted,available());
+       if(next===low){high=low;break;}
+       const valid=fits(next);
+       if(expired?.())yield undefined;
+       if(valid)low=next;else{high=next-1;break;}
+      }
+     }else high=estimated-1;
+     while(low<high){
+      const middle=Math.floor((low+high+1)/2);
+      if(fits(middle))low=middle;else high=middle-1;
+      if(expired?.())yield undefined;
+     }
+     if(low){line=shortCandidate(low)!;head+=low;lastCount=low;}
+     else{
+      if(oversizedEnd>end){
+      line=source.slice(sourceStart,oversizedEnd);
+      if(oversizedEnd===unitEnd)head++;
+     }else line=yield* split(points??[text],bounds.width);
+      if(sourceStart+line.length===unitEnd)head++;
+     }
+    }
+    raw=consumed=line.length;
+    if(head===pending.length)yield* fill(1);
+    if(newline(pending[head])){const br=pending[head++]!;consumed++;raw=br-sourceStart;}
+   }
+   const row:ReaderRow={kind:'text',text:line,blockIndex,sourceStart,character:character+position,top:y,height:lineHeight,gap:0,...font,lineHeight};
+   page.lines.push({row,left:bounds.left,top:y,width:bounds.width});
+   sourceStart+=raw;position+=consumed;y+=lineHeight;
+   if(head>=256){
+    pending.copyWithin(0,head);pending.length-=head;head=0;
+   }
+   yield undefined;
+  }
+  character+=position+1;
+ }
+ if(page){emitted=true;yield page;}
+ for(const control of controlPages(width,height,round,'footer',options.footer??[],expired)){if(control)emitted=true;yield control;}
+ if(!emitted)yield {anchor:anchor('body'),lines:[]};
+}
+
 /** Synchronous page mode and sliced speculative preparation consume identical steps. */
 export function paginateBook(blocks:readonly ContentBlock[],options:PaginationOptions):BookPage[]{
  const steps=paginateBookSteps(blocks,options);for(;;){const next=steps.next();if(next.done)return next.value;}

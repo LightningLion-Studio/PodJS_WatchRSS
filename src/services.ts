@@ -242,7 +242,7 @@ function mapNote(row: Record<string, unknown>): Note {
   return { id: String(row.id), articleId: String(row.article_id), title: String(row.title ?? "笔记"), body: String(row.body), updatedAt: String(row.updated_at) };
 }
 const readerSpeech = new ReaderSpeech(new ConfiguredSpeechPort(new TtsConfigStore(),ttsTransport,()=>summaryAccountStore.read()),()=>delay(200).result);
-const sqlReadingProgress = new SqlReadingProgressStore({query:async(q,p)=>{await init();return db.query(q,p);},execute:async(q,p)=>{await init();return db.execute(q,p);},transaction:async(s)=>{await init();return db.transaction(s);}},new ReadingProgressStore({get:async key=>kv.get<string>(key)??null,set:async(key,value)=>{kv.set(key,value);}}));
+const sqlReadingProgress = new SqlReadingProgressStore({query:async(q,p)=>{await init();return db.query(q,p);},execute:async(q,p)=>{await init();return db.execute(q,p);},transaction:async(s)=>{await init();return db.transaction(s);},transactionChanges:async(s)=>{await init();return db.transactionChanges!(s);}},new ReadingProgressStore({get:async key=>kv.get<string>(key)??null,set:async(key,value)=>{kv.set(key,value);}}));
 export const services: AppServices = {
   async readAccountStatus(){return accountStatusSnapshot(await summaryAccountStore.read(),Date.now(),readCloudAccountStatus());},
   subscribeAccountStatus(listener){const account=summaryAccountStore.subscribe(account=>listener({kind:"account",account})),cloud=subscribeCloudAccountStatus(()=>listener({kind:"cloud"}));return ()=>{account();cloud();};},
@@ -250,6 +250,7 @@ export const services: AppServices = {
   syncV3ReadingProgress:{
     async load(id){return (await openWatchV3Books())?.progress(id)??normalizeReadingProgress({});},
     async saveSnapshot(id,value){const books=await openWatchV3Books();if(!books)throw Error('cloud_account_busy');await books.edit(id,{progress:value});},
+    async saveSnapshotConfirmed(id,value){const books=await openWatchV3Books();if(!books)throw Error('cloud_account_busy');return await books.edit(id,{progress:value})===true;},
   },
   async retryOfflineMedia(id){await init();return offlineMediaQueue.retry(Number(id));},
   loadImportedTextChunk(handle,index) {return importedTextStore.chunk(handle,index);},

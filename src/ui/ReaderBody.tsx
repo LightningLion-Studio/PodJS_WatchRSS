@@ -1,3 +1,10 @@
+import frameworkLock from '../../framework.lock.json';
+import {watchAppVersion} from '../core/app-version';
+import {resolvedReaderStyle,type TypographyRole} from '../reader/preset';
+import {localPageIndex} from '../reader/book-page-index';
+import {atlasWidthBatch} from '@podjs/framework/progressive-pages';
+import {ProgressiveBook,type BookPosition} from '../reader/progressive-book';
+import type {ReadingProgress} from '../reader/types';
 import {isSyncV3Book} from '../sync-v3/book-id';
 import {onMemoryTrim,memoryPressureLevel} from '@podjs/framework/memory';
 import {WindowedReaderDocument,needsReaderWindows} from '../reader/windowed-document';
@@ -49,7 +56,7 @@ import { kv, onLifecycleCheckpoint, __onHostEvent, getDisplayMetrics, getFontMet
 import { AutoScrollController, ReadingProgressStore } from "../reader/index.ts";
 import { pressedSpeechAnchor, type SpeechAnchor } from "../reader/speech-segments.ts";
 import {readerReachedBottom} from "../reader/watch-later-completion.ts";
-import {LifecycleReadingProgressStore} from "../reader/lifecycle-progress.ts";
+import {legacyProgressWithPreciseRecovery,PreciseLifecycleReadingProgressStore,type ProgressSaveMode} from "../reader/precise-lifecycle-progress.ts";
 import {normalizeReadingProgress} from "../reader/progress.ts";
 import {ReadingProgressWriteQueue} from "../reader/progress-write-queue.ts";
 import {ReaderTextRow,createReaderTextEnvironment} from "./ReaderTextRow.tsx";
@@ -66,8 +73,9 @@ export interface ReaderBodyHandle {
   reachedBottom:()=>boolean;
   flushProgress:()=>Promise<void>;
 }
-function ReaderBodyImpl(props:{
+type ReaderBodyProps={
   pageMode?:boolean;
+  progressivePagination?:boolean;
   fitRoundText?:boolean;
   touchOrigin?:{left:number;top:number};
   onMoving?:(moving:boolean)=>void;
@@ -84,7 +92,14 @@ function ReaderBodyImpl(props:{
   onControls:(handle:ReaderBodyHandle)=>void; onError:(message:string)=>void;
   onSpeechControls?:(anchor?:SpeechAnchor)=>void;
   ref:(handle:ReaderBodyHandle)=>void;
+};
+function ReaderBodyImpl(props:ReaderBodyProps&{
+  progressiveReader?:boolean;
+  initialProgress?:ReadingProgress;
+  progressWrites?:ReadingProgressWriteQueue;
+  onProgressUnmount?:(progress:ReadingProgress|undefined)=>void;
 }) {
+  const progressivePage=props.progressiveReader===true&&props.pageMode===true;
   const textCache=createSystemTextCache();
   const fontGeometry=createFontGeometryRevision([0,1,2,3,7,8,10,33,34,35,36,37]);
   const textEnvironment=createMemo(()=>{
@@ -111,6 +126,7 @@ function ReaderBodyImpl(props:{
     try{const text=await props.imported!.read(index);if(text===null)throw new Error("加载失败可重试");return text;}
     catch{importedReadFailed=true;throw new Error("加载失败可重试");}
   },async block=>{
+    if(progressivePage)return {rows:[],height:0,textLength:0};
     const width=props.width-28,size=props.fontSize,preset=props.preset;
     let lines:NativeBlockLayouts= new Map();
     if(hasCapability("text.layout")){
@@ -156,7 +172,7 @@ function ReaderBodyImpl(props:{
     if(document)void document.relayout().catch(error=>props.onError(String(error)));
   });
   createEffect(()=>{
-    if(imported||windowed())return;
+    if(progressivePage||imported||windowed())return;
     const blocks=props.blocks,width=props.width-28,size=props.fontSize,preset=props.preset;
     latestNativeLayouts=new Map();
     batch(()=>{setNativeReady(false);setNativeLayouts(new Map());});
@@ -172,7 +188,7 @@ function ReaderBodyImpl(props:{
   });
   const [prepared,setPrepared]=createSignal<{layout:ReturnType<typeof layoutContent>;entries:PositionedScrollEntry[];indices:ReadonlyMap<string,number>;complete:boolean;scope:ContentBlock[]}|undefined>();
   createEffect(()=>{
-    if(imported||windowed())return;
+    if(progressivePage||imported||windowed())return;
     if(!progressLoaded())return;
     const native=nativeLayouts(),source=props.blocks,width=props.width-28,size=props.fontSize,preset=props.preset,ratio=ratios(),complete=nativeReady(),viewportHeight=props.height;
     // Native-capable hosts can show their first shaped paragraphs without
@@ -217,14 +233,61 @@ function ReaderBodyImpl(props:{
   const layout=createMemo(()=>{importedRevision();return imported?.layout()??windowed()?.layout()??prepared()?.layout??{rows:[],height:0,textLength:0};});
 
   const [pageAnchor,setPageAnchor]=createSignal<PageAnchor>();
+  const [initialPagePosition,setInitialPagePosition]=createSignal<BookPosition>();
+  const [progressiveBook,setProgressiveBook]=createSignal<ProgressiveBook>();
+  const [bookRevision,setBookRevision]=createSignal(0);
+  const bookPosition=()=>pageAnchor()??initialPagePosition();
   const [pageDirection,setPageDirection]=createSignal<1|-1>(1);
   const [memoryPressure,setMemoryPressure]=createSignal(memoryPressureLevel());
   const [pageForeground,setPageForeground]=createSignal(lifecycle()==="active");
   const round=()=>getDisplayMetrics().shape==='round';
-  const paginateCached=createBookPaginator((text,slot)=>getOps().measureText(text,slot));
+  const measurePageText=(text:string,slot:number)=>getOps().measureText(text,slot);
+  const measureBatch=atlasWidthBatch(measurePageText);
+  const paginateCached=createBookPaginator(measurePageText);
   onCleanup(onMemoryTrim(5,level=>{setMemoryPressure(level);const document=windowed();if(document)document.trimMemory(documentAnchorAt(document.layout(),scroller.offset(),headerHeight()),level);if(level>0){layoutContent.trimMemory();paginateCached.trimMemory();}}));
   let previousFontGeometry=fontGeometry(),previousBookFonts=fonts();
+  createEffect(()=>{
+    if(!progressivePage)return;
+    const revision=fontGeometry(),resolveFont=fonts(),preset=props.preset;
+    const roles:TypographyRole[]=['title','subtitle','quote','code','link'];
+    const fontVersion=JSON.stringify([watchAppVersion,frameworkLock.revision,revision,getDisplayMetrics(),
+      [0,1,2,3,7,8,10,33,34,35,36,37].map(getFontMetrics),
+      preset&&[resolveFont(preset.body),...roles.map(role=>resolveFont(resolvedReaderStyle(preset,role)))]]);
+    const book=new ProgressiveBook(blocks(),{
+      width:props.width,height:props.height,round:round(),fontSize:props.fontSize,preset:props.preset,
+      ratios:ratios(),header:props.header?.map(entry=>entry.height),footer:props.footer?.map(entry=>entry.height),
+      unloaded:imported?index=>imported.text(index)===undefined:undefined,
+      measure:measurePageText,measureBatch,pageIndex:localPageIndex(kv,props.articleId,fontVersion),
+    },()=>setBookRevision(value=>value+1),reportImportedError);
+    setProgressiveBook(book);
+    onCleanup(()=>book.close());
+  });
+  const pageWarm=()=>props.active&&pageForeground()&&memoryPressure()===0;
+  createEffect(()=>{
+    const book=progressiveBook(),position=bookPosition(),direction=pageDirection(),warm=pageWarm();
+    bookRevision();
+    if(book&&position)book.focus(position,normalizedTextLength(),direction,warm);
+  });
+  createEffect(()=>{
+    const book=progressiveBook();
+    if(!book||!bookPosition()||!pageWarm()||playing())return;
+    const idle=delay(1500);
+    void idle.result.then(()=>book.setFarPreparation(true),()=>{});
+    onCleanup(()=>{idle.cancel();book.setFarPreparation(false);});
+  });
+  const failedPageLayout=()=>{bookRevision();return progressiveBook()?.layoutFailed===true;};
+  const pagePreview=createMemo(()=>{
+    const target=bookPosition();
+    if(target)return progressiveBook()?.preview(target,normalizedTextLength());
+  });
+  const totalBookPages=()=>{bookRevision();return progressiveBook()?.totalPages;};
+  const progressiveViewport=createMemo(()=>{
+    const book=progressiveBook(),position=bookPosition();
+    bookRevision();
+    if(book&&position)return book.viewport(position,normalizedTextLength(),pageWarm());
+  });
   const bookPages=createMemo(()=>{
+    if(progressivePage)return progressiveViewport()?.pages??[];
     if(!props.pageMode)return [];
     const revision=fontGeometry(),resolver=fonts();
     if(revision!==previousFontGeometry||resolver!==previousBookFonts){
@@ -233,8 +296,9 @@ function ReaderBodyImpl(props:{
     }
     return paginateCached(blocks(),{width:props.width,height:props.height,ratios:ratios(),round:round(),fontSize:props.fontSize,preset:props.preset,header:props.header?.map(entry=>entry.height),footer:props.footer?.map(entry=>entry.height),unloaded:imported?index=>imported.text(index)===undefined:undefined});
   });
-  const bookPageIndex=createMemo(()=>bookPageForAnchor(bookPages(),pageAnchor()??{section:'header',character:0,blockIndex:0,sourceStart:0,sectionOffset:0}));
+  const bookPageIndex=createMemo(()=>progressivePage?progressiveViewport()?.index??0:bookPageForAnchor(bookPages(),pageAnchor()??{section:'header',character:0,blockIndex:0,sourceStart:0,sectionOffset:0}));
   const bookPage=()=>bookPages()[bookPageIndex()];
+  const bookAtEnd=()=>progressivePage?progressiveViewport()?.atEnd===true:bookPageIndex()===bookPages().length-1;
   let lastBookAnchor:PageAnchor|undefined;
   createEffect(()=>{if(props.pageMode&&bookPage())lastBookAnchor=bookPage()!.anchor;});
   const [systemCarets,setSystemCarets]=createSignal<ReadonlyMap<ReaderRow,readonly number[]>>(new Map());
@@ -252,16 +316,40 @@ function ReaderBodyImpl(props:{
   const controller=new AutoScrollController(0,offset=>scroller.scrollTo(offset,{immediate:true}));
   const [playing,setPlayingState]=createSignal(false),[restored,setRestored]=createSignal(false),[feedback,setFeedback]=createSignal("");
   const localProgress=props.progressStore??new ReadingProgressStore({get:async key=>kv.get<string>(key)??null,set:async(key,value)=>{kv.set(key,value);}});
-  const store=new LifecycleReadingProgressStore<string>({
+  const versionedProgress=localProgress as typeof localProgress&{
+    loadVersioned?:(id:number)=>Promise<ReadingProgress>;
+    saveVersionedSnapshot?:(id:number,value:ReadingProgress,mode:ProgressSaveMode)=>Promise<boolean>;
+  };
+  const precise=new PreciseLifecycleReadingProgressStore<string>({
+    load:id=>isSyncV3Book(id)&&props.syncV3ReadingProgress?props.syncV3ReadingProgress.load(id):
+      versionedProgress.loadVersioned?versionedProgress.loadVersioned(Number(id)):localProgress.load(Number(id)),
+    saveSnapshot:async(id,value,mode,recoverForLegacy)=>{
+      if(isSyncV3Book(id)&&props.syncV3ReadingProgress){
+        if(mode==='anchor'&&!recoverForLegacy)return false;
+        // Sync v3 persists a progress ratio. Convert an old local anchor to
+        // that ratio when opening with the legacy reader.
+        if(props.syncV3ReadingProgress.saveSnapshotConfirmed)return props.syncV3ReadingProgress.saveSnapshotConfirmed(id,value);
+        await props.syncV3ReadingProgress.saveSnapshot(id,value);
+        const saved=await props.syncV3ReadingProgress.load(id);
+        return saved.updatedAt===value.updatedAt&&saved.progress===Math.round(value.progress*1_000_000)/1_000_000;
+      }
+      if(mode&&versionedProgress.saveVersionedSnapshot)return versionedProgress.saveVersionedSnapshot(Number(id),value,mode);
+      const local=localProgress as typeof localProgress & Partial<Pick<ReadingProgressStore,'saveSnapshot'>>;
+      if(local.saveSnapshot)await local.saveSnapshot(Number(id),value);
+      else await local.save(Number(id),value.offset,value.progress,value.textAnchor,value.importedAnchor);
+      return true;
+    },
+  },kv);
+  const legacy=legacyProgressWithPreciseRecovery<string>({
     load:id=>isSyncV3Book(id)&&props.syncV3ReadingProgress?props.syncV3ReadingProgress.load(id):localProgress.load(Number(id)),
     saveSnapshot:(id,value)=>{
       if(isSyncV3Book(id)&&props.syncV3ReadingProgress)return props.syncV3ReadingProgress.saveSnapshot(id,value);
       const local=localProgress as typeof localProgress & Partial<Pick<ReadingProgressStore,'saveSnapshot'>>;
       return local.saveSnapshot?local.saveSnapshot(Number(id),value):local.save(Number(id),value.offset,value.progress,value.textAnchor,value.importedAnchor);
     },
-  },kv);
-  const writes=new ReadingProgressWriteQueue();
-  let initialBookProgress:Awaited<ReturnType<typeof store.load>>|undefined;
+  },kv,props.articleId,()=>precise.load(props.articleId,true));
+  const writes=props.progressWrites??new ReadingProgressWriteQueue();
+  let initialBookProgress:ReadingProgress|undefined;
   const [lastManualScroll,setLastManualScroll]=createSignal(-Infinity);
   const [scrolling,setScrolling]=createSignal(false);
   let followingSpeech=false;
@@ -282,7 +370,23 @@ function ReaderBodyImpl(props:{
     if(!props.pageMode||!props.active||!restored()||!pageForeground()||memoryPressure()>0)return;
     return adjacentPageTextOptions(bookPages(),bookPageIndex(),blocks(),props.fontSize,props.preset,fonts(),textEnvironment(),pageDirection());
   },textCache);
-  const currentProgress=()=>{
+  let loadedStateVersion:string|undefined;
+  let lastPageProgress:ReadingProgress|undefined;
+  let movementSequence=0,pageMovement=0,lastPageProgressMovement=0,confirmedMovement=0;
+  const hasValidPage=()=>!!bookPage()&&bookPage()?.loading===undefined;
+  let observedScrollOffset=0;
+  createEffect(()=>{
+    if(props.progressiveReader&&!progressivePage&&restored())observedScrollOffset=untrack(scroller.offset);
+  });
+  const currentMovement=()=>{
+    if(progressivePage)return hasValidPage()?pageMovement:lastPageProgressMovement;
+    const offset=scroller.offset();
+    if(offset!==observedScrollOffset){observedScrollOffset=offset;pageMovement=++movementSequence;}
+    return pageMovement;
+  };
+  const saveMode=(movement=currentMovement()):ProgressSaveMode=>
+    movement>confirmedMovement?'movement':'anchor';
+  const legacyCurrentProgress=()=>{
     if(importedReadFailed)return;
     if(!restored()||disposed)return;
     const offset=scroller.offset();
@@ -303,8 +407,38 @@ function ReaderBodyImpl(props:{
     const textAnchor=documentAnchorAt(layout(),offset,headerHeight());
     return normalizeReadingProgress({offset,progress:Math.min(1,textAnchor.character/Math.max(1,normalizedTextLength())),updatedAt:Date.now(),textAnchor});
   };
+  const preciseCurrentProgress=()=>{
+    if(!restored()||disposed)return;
+    if(importedReadFailed)return progressivePage?lastPageProgress:undefined;
+    const offset=scroller.offset();
+    const page=props.pageMode?bookPage():undefined;
+    if(progressivePage&&(!page||page.loading!==undefined))return lastPageProgress;
+    if(page){
+      const start=page.anchor;
+      const section=start.section==='body'?{}:{section:start.section,sectionOffset:start.sectionOffset};
+      if(imported){
+        const importedAnchor={marker:imported.handle.marker,chunkIndex:start.blockIndex,charOffset:start.sourceStart,fraction:0,...section};
+        return normalizeReadingProgress({offset,progress:imported.progress(importedAnchor),updatedAt:Date.now(),importedAnchor,stateVersion:loadedStateVersion});
+      }
+      const media=progressivePage&&start.section==='body'&&!!blocks()[start.blockIndex]&&blocks()[start.blockIndex]!.type!=='text'?{mediaIndex:start.blockIndex}:{};
+      const textAnchor={character:start.character,fraction:0,...section,...media};
+      return normalizeReadingProgress({offset,progress:start.section==='footer'?1:start.character/Math.max(1,normalizedTextLength()),updatedAt:Date.now(),textAnchor,stateVersion:loadedStateVersion});
+    }
+    if(imported){
+      const importedAnchor=imported.anchor(offset,headerHeight());if(!importedAnchor)return;
+      return normalizeReadingProgress({offset,progress:imported.progress(importedAnchor),updatedAt:Date.now(),importedAnchor,stateVersion:loadedStateVersion});
+    }
+    const textAnchor=documentAnchorAt(layout(),offset,headerHeight());
+    return normalizeReadingProgress({offset,progress:Math.min(1,textAnchor.character/Math.max(1,normalizedTextLength())),updatedAt:Date.now(),textAnchor,stateVersion:loadedStateVersion});
+  };
+  const currentProgress=props.progressiveReader?preciseCurrentProgress:legacyCurrentProgress;
+  createEffect(()=>{
+    if(progressivePage&&bookPage()?.loading===undefined&&bookPage()){
+      const value=currentProgress();if(value){lastPageProgress=value;lastPageProgressMovement=pageMovement;}
+    }
+  });
   let lastSavedPage:PageAnchor|undefined;
-  const progressChanged=()=>{
+  const legacyProgressChanged=()=>{
     if(scroller.offset()!==lastOffset)return true;
     const page=props.pageMode?bookPage()?.anchor:undefined;
     if(page===lastSavedPage)return false;
@@ -312,14 +446,44 @@ function ReaderBodyImpl(props:{
     return page.section!==lastSavedPage.section||page.sectionOffset!==lastSavedPage.sectionOffset
       ||page.character!==lastSavedPage.character||page.blockIndex!==lastSavedPage.blockIndex||page.sourceStart!==lastSavedPage.sourceStart;
   };
-  const save=():Promise<void>=>{
-    if(!restored()||disposed||!progressChanged())return writes.flush();
+  const legacySave=():Promise<void>=>{
+    if(!restored()||disposed||!legacyProgressChanged())return writes.flush();
     const value=currentProgress();if(!value)return writes.flush();
     const {offset}=value;
     lastOffset=offset;lastSavedPage=props.pageMode?bookPage()?.anchor:undefined;lastSave=value.updatedAt;
-    const task=writes.enqueue(store.prepareSave(props.articleId,value));
+    const task=writes.enqueue(legacy.store.prepareSave(props.articleId,value));
     void task.catch(error=>{if(lastOffset===offset)lastOffset=-1;if(!disposed)props.onError(String(error));});return task;
   };
+  const preciseProgressChanged=()=>{
+    if(scroller.offset()!==lastOffset)return true;
+    const page=progressivePage?bookPage()?.anchor??lastBookAnchor:undefined;
+    if(page===lastSavedPage)return false;
+    if(!page||!lastSavedPage)return true;
+    return page.section!==lastSavedPage.section||page.sectionOffset!==lastSavedPage.sectionOffset
+      ||page.character!==lastSavedPage.character||page.blockIndex!==lastSavedPage.blockIndex||page.sourceStart!==lastSavedPage.sourceStart;
+  };
+  const preciseSave=():Promise<void>=>{
+    if(!restored()||disposed||!preciseProgressChanged())return writes.flush();
+    const value=currentProgress();if(!value)return writes.flush();
+    const {offset}=value;
+    const anchor=progressivePage?bookPage()?.anchor??lastBookAnchor:undefined;
+    lastOffset=offset;lastSavedPage=anchor;lastSave=value.updatedAt;
+    const movement=currentMovement(),mode=saveMode(movement);
+    const persist=precise.prepareSave(props.articleId,value,mode);
+    const task=writes.enqueue(async()=>{
+      const confirmed=await persist();
+      if(mode!=='movement')return;
+      if(confirmed)confirmedMovement=Math.max(confirmedMovement,movement);
+      else if(lastOffset===offset&&lastSavedPage===anchor)lastOffset=-1;
+    });
+    void task.catch(error=>{
+      if(lastOffset===offset&&lastSavedPage===anchor)lastOffset=-1;
+      if(!disposed)props.onError(String(error));
+    });
+    return task;
+  };
+  const progressChanged=props.progressiveReader?preciseProgressChanged:legacyProgressChanged;
+  const save=props.progressiveReader?preciseSave:legacySave;
   // After the last input the host can sleep. Arm one trailing save for a dirty
   // location that is still inside the normal progress-write throttle.
   let cancelProgressTimer:(()=>void)|undefined;
@@ -334,11 +498,14 @@ function ReaderBodyImpl(props:{
   };
   const removeCheckpoint=onLifecycleCheckpoint(()=>{
     const value=currentProgress();
-    if(value)store.checkpoint(props.articleId,value);
+    if(!value)return;
+    if(props.progressiveReader)precise.checkpoint(props.articleId,value,saveMode());
+    else legacy.store.checkpoint(props.articleId,value);
   });
   const setPlaying=(value:boolean,notify=true)=>{
     resetPageClock();
-    if(props.pageMode){controller.pause();setPlayingState(value&&bookPageIndex()<bookPages().length-1);}
+    if(!value)clearPendingTurn();
+    if(props.pageMode){controller.pause();setPlayingState(value&&!bookAtEnd());}
     else {
       if(value){const offset=scroller.offset();controller.setBounds(max());controller.setOffset(offset);controller.start();}
       else controller.pause();
@@ -351,31 +518,70 @@ function ReaderBodyImpl(props:{
       feedbackTimer=schedule(1500,()=>setFeedback(""));
     }
   };
-  const handle:ReaderBodyHandle={ready:restored,manualScroll,tap:()=>tap(),scroller,playing,setPlaying:value=>setPlaying(value),pause:()=>{if(playing())setPlaying(false);},reachedBottom:()=>restored()&&(props.pageMode?bookPageIndex()===bookPages().length-1:!!(imported||windowed()||prepared()?.complete)&&readerReachedBottom(headerHeight()+layout().height+footerHeight(),props.height,scroller.offset())),flushProgress:save};
+  const handle:ReaderBodyHandle={ready:()=>restored()&&(!progressivePage||!failedPageLayout()&&!!bookPage()&&bookPage()?.loading===undefined),manualScroll,tap:()=>tap(),scroller,playing,setPlaying:value=>setPlaying(value),pause:()=>{clearPendingTurn();if(playing())setPlaying(false);},reachedBottom:()=>restored()&&(props.pageMode?bookAtEnd()&&(!progressivePage||bookPage()?.loading===undefined):!!(imported||windowed()||prepared()?.complete)&&readerReachedBottom(headerHeight()+layout().height+footerHeight(),props.height,scroller.offset())),flushProgress:save};
   props.ref(handle);
-  let tapOrigin:PageAnchor|undefined;
+  let tapOrigin:PageAnchor|undefined,tapOriginMovement=0;
   const tap=(direction=0)=>{
-    if(!props.active||!restored())return;
+    if(!props.active||!restored()||progressivePage&&(!bookPage()||failedPageLayout()))return;
     if(tapTimer){
       tapTimer();tapTimer=undefined;
-      if(props.pageMode&&tapOrigin)setPageAnchor(tapOrigin);
+      clearPendingTurn();
+      if(props.pageMode&&tapOrigin){pageMovement=tapOriginMovement;setPageAnchor(tapOrigin);}
       tapOrigin=undefined;props.onControls(handle);return;
     }
     if(props.pageMode){
-      handle.pause();tapOrigin=bookPage()?.anchor;
+      if(playing())setPlaying(false);tapOrigin=bookPage()?.anchor;tapOriginMovement=pageMovement;
       if(direction)turnBookPage(direction,true,false);
     }
     tapTimer=schedule(300,()=>{tapTimer=undefined;tapOrigin=undefined;if(!props.active)return;if(props.pageMode)void save();else setPlaying(!playing());});
   };
+  let pendingTurn:{direction:1|-1;manual:boolean;persist:boolean;book:ProgressiveBook;origin:PageAnchor}|undefined;
+  function clearPendingTurn(){
+    pendingTurn?.book.cancelAdjacent();
+    pendingTurn=undefined;
+  }
   const turnBookPage=(direction:number,manual=true,persist=true):boolean=>{
+    const index=bookPageIndex();
+    if(progressivePage&&!bookPages()[index+direction]){
+      if(direction>0&&!bookAtEnd()||direction<0&&progressiveBook()?.hasPreviousWindow){
+        const book=progressiveBook(),origin=bookPage()?.anchor;
+        if(!book||!origin)return false;
+        const step=direction<0?-1:1;
+        pendingTurn={direction:step,manual,persist,book,origin};
+        book.requestAdjacent(step);setBookRevision(value=>value+1);
+        return true;
+      }
+      return false;
+    }
     const next=Math.max(0,Math.min(bookPages().length-1,bookPageIndex()+direction));
     if(next===bookPageIndex())return false;
     if(manual)manualScroll();
-    pageTurnAt=Date.now();batch(()=>{setPageDirection(direction<0?-1:1);setPageAnchor(bookPages()[next]!.anchor);});
+    const destination=bookPages()[next]!.anchor;
+    clearPendingTurn();
+    if(progressivePage)pageMovement=++movementSequence;
+    pageTurnAt=Date.now();batch(()=>{setPageDirection(direction<0?-1:1);setPageAnchor(destination);});
     // Persist source anchors after paint, without walking/positioning the continuous document on input.
     if(persist)lastSave=0;
     return true;
   };
+  createEffect(()=>{
+    const pages=bookPages(),index=bookPageIndex(),book=progressiveBook(),active=props.active&&pageForeground(),automatic=playing(),layoutFailed=failedPageLayout();
+    untrack(()=>{
+      const pending=pendingTurn;
+      if(layoutFailed){
+        if(automatic)setPlaying(false,false);else clearPendingTurn();
+        return;
+      }
+      if(!pending)return;
+      if(!active||book!==pending.book||pages[index]?.anchor!==pending.origin||!pending.manual&&!automatic){
+        clearPendingTurn();return;
+      }
+      if(pages[index+pending.direction]){
+        turnBookPage(pending.direction,pending.manual,pending.persist);
+        if(pending.manual&&!tapTimer)void save();
+      }
+    });
+  });
   const restoreContinuousAnchor=(start:PageAnchor)=>{
     const section=start.section==='body'?{}:{section:start.section,sectionOffset:start.sectionOffset};
     const target=imported?imported.offset({marker:imported.handle.marker,chunkIndex:start.blockIndex,charOffset:start.sourceStart,fraction:0,...section},headerHeight(),max()):offsetForDocumentAnchor(layout(),{character:start.character,fraction:0,...section},headerHeight(),max());
@@ -383,6 +589,7 @@ function ReaderBodyImpl(props:{
   };
   let previousPageMode=props.pageMode;
   createEffect(()=>{
+    if(progressivePage)return;
     const enabled=props.pageMode,ready=restored();
     untrack(()=>{
       if(previousPageMode!==enabled){setPlaying(false,false);if(!enabled&&lastBookAnchor)restoreContinuousAnchor(lastBookAnchor);}
@@ -445,7 +652,7 @@ function ReaderBodyImpl(props:{
     const ready=restored(),active=props.active,moving=scrolling(),automatic=playing(),width=props.width,height=props.height,size=props.fontSize,preset=props.preset;
     lastManualScroll(); // A new input cancels speculative preparation.
     // Only article readers expose a switch from continuous to paged reading.
-    if(!ready||!active||moving||automatic||props.pageMode!==false||windowed()||imported&&imported.handle.chunkCount>1||memoryPressure()>0)return;
+    if(props.progressiveReader||!ready||!active||moving||automatic||props.pageMode!==false||windowed()||imported&&imported.handle.chunkCount>1||memoryPressure()>0)return;
     const source=blocks();
     if(source.reduce((sum,block)=>sum+(block.type==='text'?block.text.length:0),0)>8192)return;
     const task=delay(1500);let preparation:ReturnType<typeof paginateCached.prepare>|undefined;
@@ -455,7 +662,7 @@ function ReaderBodyImpl(props:{
     }},()=>{});
     onCleanup(()=>{task.cancel();preparation?.cancel();});
   });
-  let pendingProgress:Awaited<ReturnType<typeof store.load>>|undefined;
+  let pendingProgress:ReadingProgress|undefined;
   let restoreTimer:ReturnType<typeof delay>|undefined;
   const canRestore=()=>!!prepared()&&(!(pendingProgress?.textAnchor||pendingProgress&&pendingProgress.progress>0)||prepared()!.complete);
   const restoreProgress=()=>{
@@ -477,8 +684,23 @@ function ReaderBodyImpl(props:{
   };
   createEffect(()=>{prepared();untrack(restoreProgress);});
   onMount(()=>{
-    void store.load(props.articleId).then(async progress=>{
+    const load=props.initialProgress?Promise.resolve(props.initialProgress):props.progressiveReader?precise.load(props.articleId):legacy.load();
+    void load.then(async progress=>{
       if(disposed)return;
+      loadedStateVersion=props.progressiveReader?progress.stateVersion:undefined;
+      if(progressivePage){
+        lastPageProgress=progress;
+        if(imported&&progress.importedAnchor?.marker!==imported.handle.marker)progress={...progress,importedAnchor:undefined};
+        if(imported&&!progress.importedAnchor&&progress.progress>0){
+          const target=importedByteTarget(imported.handle,progress.progress);
+          await imported.ensure(target.chunkIndex);
+          if(disposed)return;
+          progress={...progress,importedAnchor:{marker:imported.handle.marker,chunkIndex:target.chunkIndex,
+            charOffset:importedCharForByte(imported.text(target.chunkIndex)??'',target.byteOffset),fraction:0}};
+        }
+        setInitialPagePosition({progress});lastOffset=scroller.offset();setRestored(true);setPlaying(props.autoStart,false);
+        return;
+      }
       initialBookProgress=props.pageMode?progress:undefined;
       if(imported){
         const saved=progress.importedAnchor?.marker===imported.handle.marker?progress.importedAnchor:undefined;
@@ -497,7 +719,7 @@ function ReaderBodyImpl(props:{
         lastOffset=scroller.offset();setProgressLoaded(true);setRestored(true);setPlaying(props.autoStart,false);return;
       }
       pendingProgress=progress;setProgressLoaded(true);restoreProgress();
-    }).catch(error=>{if(!disposed){if(!importedReadFailed){setProgressLoaded(true);setRestored(true);}reportImportedError(error);}});
+    }).catch(error=>{if(!disposed){if(!importedReadFailed){if(progressivePage)setInitialPagePosition({progress:normalizeReadingProgress({})});setProgressLoaded(true);setRestored(true);}reportImportedError(error);}});
   });
   const windowViewport=createMemo(()=>{
     const document=imported??windowed();
@@ -540,7 +762,7 @@ function ReaderBodyImpl(props:{
     if(!seconds||!foreground||disposed)return;
     if(autoPages.tick(now,true,seconds)||timerElapsed){
       resetPageClock();
-      if(!turnBookPage(1,false)||bookPageIndex()===bookPages().length-1&&bookPage()?.loading===undefined)setPlaying(false);
+      if(!turnBookPage(1,false)||bookAtEnd()&&bookPage()?.loading===undefined)setPlaying(false);
       saveAfterMovement(now);
       if(!autoPageSeconds())return;
       autoPages.tick(now,true,seconds);
@@ -591,7 +813,7 @@ function ReaderBodyImpl(props:{
     void syncAwake();
     if(!foreground)void save();
   });
-  onCleanup(()=>{cancelProgressTimer?.();textCache.close();void awake.close();void save();disposed=true;restoreTimer?.cancel();imported?.close();windowed()?.close();for(const task of importedTasks)task.cancel();removeLifecycle();removeCheckpoint();controller.pause();scroller.stop();if(tapTimer)tapTimer();if(feedbackTimer)feedbackTimer();});
+  onCleanup(()=>{props.onProgressUnmount?.(currentProgress());cancelProgressTimer?.();textCache.close();void awake.close();void save();disposed=true;restoreTimer?.cancel();imported?.close();windowed()?.close();for(const task of importedTasks)task.cancel();removeLifecycle();removeCheckpoint();controller.pause();scroller.stop();if(tapTimer)tapTimer();if(feedbackTimer)feedbackTimer();});
   function makeEntry(initial:ReaderRow):PositionedScrollEntry {
     return {top:initial.top,key:readerRowKey(initial),data:initial,height:initial.height,retain:initial.kind==="text",onPress:initial.kind==="text"?tap:undefined,
       render:(current?:()=>ScrollEntry)=>{
@@ -620,14 +842,39 @@ function ReaderBodyImpl(props:{
     if(snapshot&&!imported&&!windowed())return snapshot;
     return readerWindowEntries(contentRows(layout()),makeEntry,imported??windowed()??props.blocks);
   });
-  return <View debugName="ReaderViewport" class="absolute left-[0] right-[0]" style={{insetT:props.top??40,height:props.height,bgColor:props.preset?readerColor(props.preset.background.colorArgb):"#000000"}}>
+  return <View debugName="ReaderViewport" accessibilityHint={totalBookPages()===undefined?undefined:`共 ${totalBookPages()} 页`} class="absolute left-[0] right-[0]" style={{insetT:props.top??40,height:props.height,bgColor:props.preset?readerColor(props.preset.background.colorArgb):"#000000"}}>
     {props.preset&&<ReaderBackground background={props.preset.background} snapshot={backgrounds()} width={props.width} height={props.height} active={props.active}/>}
     <Show when={props.pageMode} fallback={<>
     <ScrollEntries onOffsetChange={()=>saveAfterMovement(Date.now())} retainRows={0} minRows={Math.ceil((props.height+160)/Math.max(1,props.fontSize*(props.preset?.body.lineHeightEm??1.35)))+4} recycleKey={entry=>(entry.data as ReaderRow|undefined)?.kind==="text"?"reader-text":undefined} entryEquals={(a,b)=>!!a.data&&!!b.data&&a.key===b.key&&a.top===b.top&&a.height===b.height&&a.data===b.data&&a.onPress===b.onPress} onManualScroll={manualScroll} onScrollStateChange={moving=>{setScrolling(moving);props.onMoving?.(moving);if(moving&&!followingSpeech)manualScroll();}} controller={scroller} height={props.height} padding={14} verticalPadding={0} gap={0} inputActive={()=>props.active&&restored()} onLongPress={props.onSpeechControls?contact=>{if(tapTimer){tapTimer();tapTimer=undefined;}handle.pause();const anchor=pressedSpeechAnchor(layout(),blocks(),contact.startX-(props.touchOrigin?.left??0),contact.startY-(props.touchOrigin?.top??0)-(props.top??40),scroller.offset(),headerHeight(),props.width,(text,slot)=>getOps().measureText(text,slot),14,systemCarets());if(anchor?.contentBlockIndex!==undefined)appLogger.d("ReadAloudTouch",`${imported?"imported chunk":"content block"}=${anchor.contentBlockIndex} position=Offset(${contact.startX}, ${contact.startY-(props.top??40)}) offset=${anchor.contentCharOffset??null} text=<redacted>`);props.onSpeechControls?.(imported&&anchor?.contentBlockIndex!==undefined?{importedChunkIndex:anchor.contentBlockIndex,importedCharOffset:anchor.contentCharOffset??0}:anchor);}:undefined} entries={props.header??[]} footerEntries={footerReady()?props.footer??[]:[]} indexedEntries={indexedEntries()}/>
-    </>}><Show when={restored()?bookPage():undefined}>{page=><ReaderBookPage cache={textCache} page={page()} width={props.width} height={props.height} round={round()} active={props.active&&restored()} touchOrigin={props.touchOrigin} header={props.header??[]} footer={props.footer??[]} blocks={blocks()} preset={props.preset} fontSize={props.fontSize} fonts={fonts()} environment={textEnvironment()} highlight={props.highlight} highlightColor={props.highlightColor} offlineMedia={props.offlineMedia} baseUrl={props.baseUrl} onImageSize={(index,width,height)=>untrack(()=>{const block=blocks()[index];if(!block||block.type==="text")return;const ratio=width/height;if(Number.isFinite(ratio)&&ratio>0&&readerMediaRatio(block,ratios()[index])!==ratio)setRatios({...ratios(),[index]:ratio});})} onTap={direction=>tap(direction)} onMedia={props.onMedia} onLongPress={props.onSpeechControls?line=>{if(tapTimer){tapTimer();tapTimer=undefined;}handle.pause();const start=line?{blockIndex:line.row.blockIndex,sourceStart:line.row.sourceStart??0}:bookPage()!.anchor;props.onSpeechControls?.(imported?{importedChunkIndex:start.blockIndex,importedCharOffset:start.sourceStart}:{contentBlockIndex:start.blockIndex,contentCharOffset:start.sourceStart});}:undefined}/>}</Show></Show>
+    </>}><Show when={restored()&&!failedPageLayout()?bookPage():undefined} fallback={progressivePage?<View class="absolute inset-0 items-center justify-center">
+      <Show when={failedPageLayout()} fallback={<>
+        <Show when={pagePreview()}>{excerpt=><Text class="text-sm text-[#f5f5f5] text-center" style={{width:Math.floor(props.width*.62),height:Math.floor(props.height*.45)}}>{excerpt()}</Text>}</Show>
+        <Text class="text-sm text-[#b6b6b6]">正在排版…</Text>
+      </>}><View onPress={()=>progressiveBook()?.retry()} focusable accessibilityRole="button" class="h-[48] items-center justify-center">
+        <Text class="text-sm text-[#f5f5f5]">排版失败，点此重试</Text>
+      </View></Show>
+    </View>:undefined}>{page=><ReaderBookPage cache={textCache} page={page()} width={props.width} height={props.height} round={round()} active={props.active&&restored()} touchOrigin={props.touchOrigin} header={props.header??[]} footer={props.footer??[]} blocks={blocks()} preset={props.preset} fontSize={props.fontSize} fonts={fonts()} environment={textEnvironment()} highlight={props.highlight} highlightColor={props.highlightColor} offlineMedia={props.offlineMedia} baseUrl={props.baseUrl} onImageSize={(index,width,height)=>untrack(()=>{const block=blocks()[index];if(!block||block.type==="text")return;const ratio=width/height;if(Number.isFinite(ratio)&&ratio>0&&readerMediaRatio(block,ratios()[index])!==ratio)setRatios({...ratios(),[index]:ratio});})} onTap={direction=>tap(direction)} onMedia={props.onMedia} onLongPress={props.onSpeechControls?line=>{if(tapTimer){tapTimer();tapTimer=undefined;}handle.pause();const start=line?{blockIndex:line.row.blockIndex,sourceStart:line.row.sourceStart??0}:bookPage()!.anchor;props.onSpeechControls?.(imported?{importedChunkIndex:start.blockIndex,importedCharOffset:start.sourceStart}:{contentBlockIndex:start.blockIndex,contentCharOffset:start.sourceStart});}:undefined}/>}</Show></Show>
 
     <View class="absolute h-[18] items-center justify-center" style={{insetL:(props.width-Math.min(160,props.width-24))/2,width:Math.min(160,props.width-24),...(props.pageMode?{insetT:props.height/2-9}:{insetB:0}),opacity:feedback()?1:0}}><Text class="text-xs text-[#45d6a7]">{feedback()}</Text></View>
   </View>;
 }
 
-export function ReaderBody(props:Parameters<typeof ReaderBodyImpl>[0]) {return traceServiceWork("reader.ReaderBody",()=>ReaderBodyImpl(props));}
+export const progressiveReaderKey='watchrss.reader.progressive-pagination.enabled';
+
+export function ReaderBody(props:ReaderBodyProps) {
+  return traceServiceWork("reader.ReaderBody",()=>{
+    if(!props.progressivePagination||kv.get<boolean>(progressiveReaderKey)!==true)return ReaderBodyImpl(props);
+
+    // Freeze the mode for each child. Its cleanup samples the source anchor
+    // before the next mode mounts, and its owned geometry dies with the child.
+    const mode=createMemo(()=>({pageMode:props.pageMode,id:props.articleId}));
+    const writes=new ReadingProgressWriteQueue();
+    let position:{id:string;progress:ReadingProgress}|undefined;
+    return <Show when={mode()} keyed>{current=>{
+      const {id,pageMode}=current;
+      return <ReaderBodyImpl {...props} articleId={id} pageMode={pageMode} progressiveReader
+        initialProgress={position?.id===id?position.progress:undefined} progressWrites={writes}
+        onProgressUnmount={progress=>{if(progress)position={id,progress};}}/>;
+    }}</Show>;
+  });
+}

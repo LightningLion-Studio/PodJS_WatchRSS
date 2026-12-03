@@ -17,7 +17,7 @@ ops.measureText=(text:string)=>width(text);
 ops.wrapText=(text:string,_slot:number,max:number)=>{const breaks:number[]=[];let row="",offset=0;for(const c of text){if(row&&width(row+c)>max){breaks.push(offset);row=c;}else row+=c;offset+=c.length;}return breaks;};
 ops.getLayout=()=>({x:0,y:40,w:233,h:193});
 ops.getProp=()=>0;
-const heldImages:any[]=[];
+const heldImages:any[]=[],heldPageTicks:any[]=[];
 const kv=new Map<string,string>(),events:any[]=[],serviceCounts:Record<string,number>={};
 const {PROP}=await import("@test/spec");
 const propNames=Object.fromEntries(Object.entries(PROP).map(([key,value])=>[value,key]));
@@ -51,27 +51,161 @@ const metrics={logicalWidth:233,logicalHeight:233,physicalWidth:466,physicalHeig
   else if(method==="runtime.delay")value=null;
  else if(method==="text.layout"){const lines=[];for(let start=0;start<args.text.length;start+=12){const end=Math.min(start+12,args.text.length);lines.push({start,end,visibleEnd:end});}value={lines:lines.length?lines:[{start:0,end:0,visibleEnd:0}]};}
   else {events.push({t:"service.result",id,ok:false,error:{code:"mock-unavailable",message:"Unsupported fixture service"}});return;}
-  (method==="image.decode"&&process.env.LATE_IMAGE?heldImages:events).push({t:"service.result",id,ok:true,value});
+  (method==="runtime.delay"&&args.milliseconds===5000&&process.env.MOVEMENT_CHECKPOINT?heldPageTicks:
+  method==="image.decode"&&process.env.LATE_IMAGE?heldImages:events).push({t:"service.result",id,ok:true,value});
  },
 };
 // Dynamic imports ensure global host state exists before SDK initialization.
 const {render}=await import("@pocketjs/framework");
 const {setStyleResolver}=await import("@pocketjs/framework/renderer");
 const {installAppLogger}=await import('../../src/logs/app-logger.ts');installAppLogger({i:console.log,w:console.log,d:console.log,e:console.log} as any);
-const {ReaderBody}=await import("../../src/ui/ReaderBody.tsx");
+const {ReaderBody,progressiveReaderKey}=await import("../../src/ui/ReaderBody.tsx");
 const {parseContent}=await import("../../src/reader/content.ts");
-const blocks=parseContent('<img src="https://example.com/body.png"><p>'+('测试正文'.repeat(400))+'</p>');
+const movementMode=process.env.MOVEMENT_CHECKPOINT==='1';
+const rejectedMovement=process.env.MOVEMENT_REJECTED==='1';
+const rollbackMode=process.env.ROLLBACK_CHECKPOINT==='1';
+const rejectedRollback=process.env.ROLLBACK_REJECTED==='1';
+const scrollSaveMode=process.env.SCROLL_PROGRESS_SAVE==='1';
+const progressMode=process.env.PROGRESSIVE_MODE==='1'||movementMode||scrollSaveMode;
+const articleId=scrollSaveMode?'1':movementMode||rollbackMode?'sync3:fixture:1':'image-repro';
+let retryWrite:(()=>void)|undefined;
+const longText='山行野路远，江水向东流。'.repeat(10000);
+const blocks=progressMode?[{type:'text' as const,style:'body' as const,text:longText}]:parseContent('<img src="https://example.com/body.png"><p>'+('测试正文'.repeat(400))+'</p>');
 const offlineMedia=process.env.LOCAL==='1'?{'https://example.com/body.png':'fixture/source-0'}:undefined;
 const {createSignal,createEffect}=await import("solid-js");
 const offsets:number[]=[];
 const [readerActive,setReaderActive]=createSignal(true),[keepAwake,setKeepAwake]=createSignal(false);
+const [readerFontSize,setReaderFontSize]=createSignal(16);
+const [pageMode,setPageMode]=createSignal(!scrollSaveMode&&(process.env.PAGE_MODE==='1'||progressMode));
+if(progressMode)kv.set(progressiveReaderKey,'true');
+type Progress=import('../../src/reader/types').ReadingProgress;
+const saved:Progress[]=[];
+const start={offset:0,progress:.85,updatedAt:100,textAnchor:{character:Math.round(longText.length*.85),fraction:0}};
+const sqlProgress=scrollSaveMode?await (async()=>{
+ const {Database}=await import('bun:sqlite');
+ const {SqlReadingProgressStore}=await import('../../src/reader/sql-progress.ts');
+ const {ReadingProgressStore}=await import('../../src/reader/progress.ts');
+ const sql=new Database(':memory:');
+ sql.exec(`CREATE TABLE articles(id INTEGER PRIMARY KEY,content TEXT,reading_progress REAL);
+  CREATE TABLE article_sync_content(item_id INTEGER,content_bytes INTEGER,body_hash TEXT);
+  CREATE TABLE article_reading_state(article_id INTEGER PRIMARY KEY,progress REAL,changed_at INTEGER,position_bytes INTEGER,position_hash TEXT,state_json TEXT);
+  INSERT INTO articles VALUES (1,'',0);
+  INSERT INTO article_reading_state VALUES (1,.85,100,0,'',NULL);`);
+ sql.query('UPDATE article_reading_state SET state_json=? WHERE article_id=1').run(JSON.stringify(start));
+ const store=new SqlReadingProgressStore({
+  query:async(q,params=[])=>sql.query(q).all(...params as any[]) as Record<string,unknown>[],
+  execute:async(q,params=[])=>{sql.query(q).run(...params as any[]);},
+  transaction:async statements=>{sql.transaction(()=>statements.forEach(s=>sql.query(s.sql).run(...(s.params??[]) as any[])))();},
+  transactionChanges:async statements=>sql.transaction(()=>statements.map(s=>sql.query(s.sql).run(...(s.params??[]) as any[]).changes))(),
+ },new ReadingProgressStore({get:async()=>null,set:async()=>{}}));
+ return store;
+})():undefined;
+const checkpointKey='watchrss.reader.checkpoint.'+articleId;
+if(rollbackMode)kv.set(checkpointKey,JSON.stringify({version:1,mode:'anchor',value:{
+ offset:0,progress:.25,updatedAt:200,textAnchor:{character:256,fraction:0},
+}}));
+const assert=(ok:unknown,message:string)=>{if(!ok)throw new Error(message);};
 let handle:any;const errors:string[]=[];
-const stop=render(()=>{setStyleResolver(()=>0);return ReaderBody({pageMode:process.env.PAGE_MODE==='1',articleId:"image-repro",text:"测试正文",blocks,width:233,height:193,fontSize:16,lineHeight:24,offlineMedia,get active(){return readerActive();},get keepAwake(){return keepAwake();},autoStart:false,speed:1,
-progressStore:{load:async()=>({offset:0,progress:0,updatedAt:0}),save:async()=>{}},onMedia(){},onControls(){},onError:e=>errors.push(e),ref:v=>{handle=v;createEffect(()=>{offsets.push(v.scroller.offset());});}});},{ops});
+const stop=render(()=>{setStyleResolver(()=>0);return ReaderBody({get pageMode(){return pageMode();},progressivePagination:progressMode||rollbackMode,articleId,text:progressMode?longText:"测试正文",blocks,width:233,height:193,get fontSize(){return readerFontSize();},lineHeight:24,offlineMedia,get active(){return readerActive();},get keepAwake(){return keepAwake();},autoStart:false,speed:1,
+syncV3ReadingProgress:movementMode||rollbackMode?{
+ load:async()=>rollbackMode?{offset:0,progress:.125,updatedAt:100}:start,
+ saveSnapshot:async()=>{throw Error('checkpoint must use confirmed writes');},
+ saveSnapshotConfirmed:async(_id,value)=>{
+  saved.push(value);
+  if(rollbackMode){
+   assert(kv.has(checkpointKey),'checkpoint was cleared before the ratio was durable');
+   await new Promise<void>(resolve=>{retryWrite=resolve;});
+   return !rejectedRollback;
+  }
+  if(rejectedMovement)return false;
+  await new Promise<void>(resolve=>{retryWrite=resolve;});
+  return true;
+ },
+}:undefined,
+progressStore:sqlProgress??{load:async()=>progressMode?start:{offset:0,progress:0,updatedAt:0},save:async(offset,position,fraction,textAnchor)=>{saved.push({offset:position,progress:fraction,updatedAt:0,textAnchor});}},onMedia(){},onControls(){},onError:e=>errors.push(e),ref:v=>{handle=v;createEffect(()=>{offsets.push(v.scroller.offset());});}});},{ops});
 const frame=(globalThis as any).frame;
 for(let i=0;i<500;i++){clockMs=i*17;frame(0,undefined);for(let n=0;n<12;n++)await Promise.resolve();}
 const {releaseRetainedRemoteImages,remoteImageResourceCounts}=await import("../../src/ui/RemoteImage.tsx");
-const assert=(ok:unknown,message:string)=>{if(!ok)throw new Error(message);};
+if(scrollSaveMode){
+ assert(handle.ready(),'continuous reader did not restore');
+ const before=handle.scroller.offset(),target=before-170;
+ handle.scroller.scrollTo(target,{immediate:true});
+ const offset=handle.scroller.offset();
+ assert(offset!==before&&offset>0,'continuous reader did not move');
+ await handle.flushProgress();
+ const reopened=await sqlProgress!.loadVersioned(1);
+ assert(reopened.offset===offset&&reopened.textAnchor&&reopened.textAnchor.character<start.textAnchor.character,
+  'versioned reopen lost the continuous source anchor: '+JSON.stringify(reopened));
+ assert(!errors.length,'continuous reader reported errors: '+errors.join(','));
+ stop();releaseRetainedRemoteImages();
+ process.exit(0);
+}
+if(rollbackMode){
+ assert(saved.length===1&&saved[0]?.progress===.25,'legacy reader did not convert the anchor to Sync v3 progress');
+ assert(kv.has(checkpointKey),'legacy reader removed the checkpoint while the write was pending');
+ retryWrite!();
+ for(let i=0;i<40;i++){clockMs+=17;frame(0,undefined);for(let n=0;n<12;n++)await Promise.resolve();}
+ assert(kv.has(checkpointKey)===rejectedRollback,rejectedRollback?
+  'unconfirmed recovery cleared the checkpoint':'confirmed recovery did not clear the checkpoint');
+ stop();releaseRetainedRemoteImages();
+ process.exit(0);
+}
+if(movementMode){
+ const tick=async()=>{clockMs+=17;frame(0,undefined);for(let n=0;n<12;n++)await Promise.resolve();};
+ assert(handle.ready(),"movement fixture must restore before turning");
+ handle.setPlaying(true);
+ for(let i=0;i<50&&!heldPageTicks.length;i++)await tick();
+ assert(heldPageTicks.length===1,"expected one armed page timer");
+ events.push(heldPageTicks.shift());await tick();handle.pause();
+ for(let i=0;i<100&&!saved.length;i++)await tick();
+ assert(saved.length===1&&(rejectedMovement||retryWrite),"expected one attempted Sync v3 movement");
+ handle.pause();
+ events.push({t:"lifecycle",state:"background"});await tick();
+ const key="watchrss.reader.checkpoint."+articleId;
+ const checkpoint=JSON.parse(kv.get(key)??"null");
+ assert(checkpoint?.mode==="movement","in-flight movement was downgraded to a local anchor: "+JSON.stringify(checkpoint));
+ assert(checkpoint.value.textAnchor.character>start.textAnchor.character,"checkpoint lost the page turn");
+ assert(checkpoint.value.textAnchor.character===saved[0]?.textAnchor?.character,"checkpoint must cover the actual in-flight write");
+ const {PreciseLifecycleReadingProgressStore}=await import("../../src/reader/precise-lifecycle-progress.ts");
+ const restoredWrites:Progress[]=[];
+ const recovery=new PreciseLifecycleReadingProgressStore<string>({load:async()=>start,saveSnapshot:async(_id,value,mode)=>{
+  if(mode==="anchor")return false;
+  restoredWrites.push(value);
+  return true;
+ }},{get:k=>JSON.parse(kv.get(k)??"null"),set:(k,v)=>{kv.set(k,JSON.stringify(v));},delete:k=>{kv.delete(k);}});
+ const resumed=await recovery.load(articleId);
+ assert(restoredWrites.length===1&&resumed.textAnchor?.character===checkpoint.value.textAnchor.character,"recovery did not publish the movement");
+ retryWrite?.();
+ stop();releaseRetainedRemoteImages();
+ process.exit(0);
+}
+if(progressMode){
+ assert(handle.ready(),"progressive reader must restore its source page");
+ const paged=handle;
+ await paged.flushProgress();
+ const pageAnchor=saved.at(-1)?.textAnchor?.character;
+ assert(pageAnchor!==undefined&&pageAnchor<=start.textAnchor.character&&pageAnchor>=start.textAnchor.character-350,"page mode did not open at the saved anchor: "+pageAnchor);
+ assert(!serviceCounts['text.layout.batch']&&!serviceCounts['text.layout'],"page mode requested scroll geometry");
+ const pump=async()=>{for(let i=0;i<500;i++){clockMs+=17;frame(0,undefined);for(let n=0;n<12;n++)await Promise.resolve();}};
+ setReaderFontSize(17);
+ assert(!paged.ready(),"font reflow must invalidate old page geometry");
+ setPageMode(false);await pump();
+ assert(handle!==paged&&handle.ready(),"scroll mode did not mount its own restored reader");
+ handle.scroller.scrollTo(handle.scroller.offset()+80,{immediate:true});await pump();
+ await handle.flushProgress();
+ const moved=saved.at(-1)?.textAnchor?.character;
+ assert(moved!==undefined&&moved>=pageAnchor!,"continuous movement lost the source anchor: "+moved);
+ const continuous=handle;
+ setPageMode(true);await pump();
+ assert(handle!==continuous&&handle.ready(),"page mode did not remount after scrolling");
+ await handle.flushProgress();
+ const reopened=saved.at(-1)?.textAnchor?.character;
+ assert(reopened!==undefined&&reopened<=moved!&&reopened>=moved!-350,"page mode did not reopen around the handoff anchor: "+reopened);
+ assert(!errors.length,"reader reported errors: "+errors.join(';'));
+ stop();releaseRetainedRemoteImages();
+ console.log(JSON.stringify({pageAnchor,moved,reopened}));
+ process.exit(0);
+}
 if(process.env.DISCRETE_PAGING){
  const bound=Math.floor((193-16)/Math.SQRT2),live=[...bindings].filter(([,texture])=>texture>0&&textures.has(texture)),rect=styles.get(live[0]?.[0]);
  assert(live.length>0,"discrete page has no image");

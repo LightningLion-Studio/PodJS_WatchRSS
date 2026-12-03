@@ -69,6 +69,7 @@ export interface AppServices {
   syncV3ReadingProgress?: {
     load(id:string):Promise<import('../reader/types').ReadingProgress>;
     saveSnapshot(id:string,value:import('../reader/types').ReadingProgress):Promise<void>;
+    saveSnapshotConfirmed?(id:string,value:import('../reader/types').ReadingProgress):Promise<boolean>;
   };
   readingProgress?: Pick<import("../reader/progress.ts").ReadingProgressStore,"load"|"save">;
   retryOfflineMedia?(id:string):Promise<{available:Record<string,string>;failed:number}>;

@@ -27,7 +27,7 @@ import { measuredLines, watchTitleLines } from "../reader/measured-text.ts";
 import { getOps } from "@pocketjs/framework/host";
 import { NoteInlineEditor, type NoteInlineEditorHandle } from "./NoteInlineEditor.tsx";
 import type { MemoFolder, MemoNote } from "../notes/types.ts";
-import type { MemoRepository } from "../notes/repository.ts";
+import type { MemoRepository, MemoSummary } from "../notes/repository.ts";
 import { noteMetadata } from "../notes/metadata.ts";
 import { noteEditorAnchor } from "../notes/editor-anchor.ts";
 import { ReaderBackground } from "./ReaderBackground.tsx";
@@ -44,7 +44,6 @@ import type { ReaderBackgroundSnapshot } from "../reader/background-assets.ts";
 export type NotesInput = ModalInput;
 interface BaseProps { repository: MemoRepository; height:number; width:number; onError?:(message:string)=>void }
 const fail = (props: BaseProps, error: unknown) => props.onError?.(error instanceof Error ? error.message : String(error));
-function preview(note: MemoNote): string { const lines=note.plainText.split("\n").map(v=>v.trim()).filter(Boolean); if(lines[0]===note.title.trim()) lines.shift(); return lines.join(" ").slice(0,120)||"暂无摘要"; }
 
 export interface NotesListScreenProps extends BaseProps {
   onOpenNote:(noteId:string)=>void; onCreateNote:()=>void; onOpenActions:(noteId:string)=>void;
@@ -53,7 +52,7 @@ export interface NotesListScreenProps extends BaseProps {
   ref?:(value:{scroller:Scroller})=>void;
 }
 export function NotesListScreen(props: NotesListScreenProps) {
-  const [notes,setNotes]=createSignal<MemoNote[]>([]), [loaded,setLoaded]=createSignal(false);
+  const [notes,setNotes]=createSignal<MemoSummary[]>([]), [loaded,setLoaded]=createSignal(false);
   const [download,setDownload]=createSignal(false);
   props.onBrowseReady?.(()=>!download());
   let scroller:Scroller|undefined;let roundStart=()=>0;
@@ -62,13 +61,13 @@ export function NotesListScreen(props: NotesListScreenProps) {
   const promptLines=["下载手机端可在","手机编辑和同步"];
   let readVersion=0,disposed=false;
   onCleanup(()=>{disposed=true;readVersion++;});
-  const load=async()=>{const version=++readVersion;try{const value=await props.repository.list();if(!disposed&&version===readVersion)setNotes(value);}catch(e){if(!disposed&&version===readVersion)fail(props,e);}finally{if(!disposed&&version===readVersion)setLoaded(true);}};
+  const load=async()=>{const version=++readVersion;try{const value=await props.repository.listSummaries();if(!disposed&&version===readVersion)setNotes(value);}catch(e){if(!disposed&&version===readVersion)fail(props,e);}finally{if(!disposed&&version===readVersion)setLoaded(true);}};
   onMount(()=>void load());
   createEffect(on(()=>props.refreshKey,()=>void load(),{defer:true}));
   const cardLayouts=createMemo(()=>notes().map(note=>{
     const textWidth=props.width-2*padding-24;
     const title=measuredLines(note.title||"未命名笔记",textWidth,text=>getOps().measureText(text,22),2);
-    const summary=measuredLines(preview(note),textWidth,text=>getOps().measureText(text,1),2);
+    const summary=measuredLines(note.plainText||"暂无摘要",textWidth,text=>getOps().measureText(text,1),2);
     return {note,title,summary,height:13+title.length*21+2+summary.length*19+14};
   }));
   const card=(layout:ReturnType<typeof cardLayouts>[number]):ScrollEntry=>({height:layout.height,render:()=> <View onPress={()=>props.onOpenNote(layout.note.noteId)} focusable accessibilityRole="button" accessibilityLabel={`备忘录：${layout.note.title||"未命名笔记"}`} accessibilityHint="长按打开操作" class={layout.note.pinned?"absolute inset-0 rounded-[16] bg-[#333333]":"absolute inset-0 rounded-[16] bg-[#1c1f21]"}>

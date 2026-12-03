@@ -564,7 +564,13 @@ test('shelf and reader consume an independent v2 carrier and discard it on libra
     const books=new WatchV3Books({api,store,context:ctx},host,memoryCache(),new WatchCloudCodec(snapshotCrypto,{require(){}}),
       auth.watchDeviceId,async()=>{},()=>{});
     expect((await books.directory(book,0,1))[0].title).toBe('Old chapter');
-    expect(await books.chapter('sync3:'+book+':1')).toMatchObject({content:'旧载体正文'});
+    const chapterId='sync3:'+book+':1';
+    expect(await books.chapter(chapterId)).toMatchObject({content:'旧载体正文'});
+    const progress={offset:0,progress:.25,updatedAt:1700000100000};
+    expect(await books.edit('sync3:'+book+':2',{progress})).toBeUndefined();
+    expect(await store.intent('book_progress',book)).toBeUndefined();
+    expect(await books.edit(chapterId,{progress})).toBe(true);
+    expect(await books.progress(chapterId)).toEqual(progress);
     expect(file).toEqual(raw);
     expect(requests).toHaveLength(3);
     books.close();

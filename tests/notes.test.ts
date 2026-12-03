@@ -195,3 +195,44 @@ test("real user vocabulary sample derives its numbered first three words on save
  console.log('USER-VOCAB PodJS merge title='+JSON.stringify(merged.title));
  expect(merged.title).toBe(sample.expected);expect(merged.markdown).toBe(sample.plainText+'\nremote tail');expect(merged.baseMarkdown).toBe(baseBody);
 });
+
+test("list summaries bound the body excerpt without changing full detail reads",async()=>{
+ const {repo}=repository();
+ await repo.initialize();
+ const markdown="山中备忘录。".repeat(3334).slice(0,20000);
+ const first=await repo.save({title:"长备忘录",markdown});
+ await repo.save({title:"新备忘录",markdown:"短正文"});
+ await repo.setPinned(first.noteId,true);
+ const [summary]=await repo.listSummaries();
+ expect(summary).toEqual({noteId:first.noteId,title:first.title,pinned:true,plainText:markdown.slice(0,120)});
+ expect((await repo.get(first.noteId))?.markdown).toBe(markdown);
+});
+
+test("summary ignores more than 512 characters of leading blank lines",async()=>{
+ const {repo}=repository();
+ await repo.initialize();
+ await repo.save({title:"标题",markdown:"标题\n"+"\n".repeat(800)+"正文甲\n"+"\n".repeat(800)+"正文乙"});
+ expect((await repo.listSummaries())[0]?.plainText).toBe("正文甲 正文乙");
+});
+
+test("bounded summaries preserve the legacy preview byte for byte, including NUL",async()=>{
+ const {repo}=repository();
+ await repo.initialize();
+ const bodies=[
+  "标题\nA&#0;B 结尾",
+  "标题\n第一段   保留\n第二段",
+  "标题\n"+("字"+" ".repeat(510)).repeat(7)+"重要正文",
+  "标题\n"+'甲'+'😀'.repeat(121),
+  "标题\n"+" ".repeat(1015)+"𠀀结尾",
+ ];
+ const expected=new Map<string,string>();
+ for(const markdown of bodies){
+  const note=await repo.save({title:"标题",markdown});
+  const lines=note.plainText.split("\n").map(line=>line.trim()).filter(Boolean);
+  if(lines[0]===note.title.trim())lines.shift();
+  expected.set(note.noteId,lines.join(" ").slice(0,120));
+ }
+ const summaries=await repo.listSummaries();
+ expect(summaries).toHaveLength(bodies.length);
+ for(const {noteId,plainText} of summaries)expect(plainText).toBe(expected.get(noteId)!);
+});
