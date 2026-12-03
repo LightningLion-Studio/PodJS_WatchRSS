@@ -56,4 +56,5 @@ export const BOOK_READING_SCHEMA=[
  // Old R46 windows are connection-local and cannot survive schema startup. Only
  // current versions need seeding; never label today's state with an older seq.
  `INSERT INTO sync_book_reading_history SELECT v.seq,v.book_id,v.chapter_index,r.state_json FROM sync_book_reading_versions v JOIN sync_book_reading r ON r.book_id=v.book_id AND r.chapter_index=v.chapter_index WHERE NOT EXISTS(SELECT 1 FROM sync_book_reading_history h WHERE h.seq=v.seq)`,
+ `DELETE FROM sync_book_reading WHERE is_read=0 AND progress<=0 AND clock<=0 AND COALESCE(favorite_saved,0)=0 AND COALESCE(favorite_clock,0)<=0 AND COALESCE(watchLater_saved,0)=0 AND COALESCE(watchLater_clock,0)<=0`,
 ];

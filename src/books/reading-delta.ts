@@ -38,7 +38,7 @@ export class BookReadingDelta {
   }catch(e){if(await libraryRevision(this.db)===revision)throw e;}}
   throw Error('book_reading_changed_repeatedly');
  }
- async entries(from:number,to:number):Promise<ReadingEntry[]>{return (await querySyncPages(this.db,'SELECT h.seq,h.state_json FROM sync_book_reading_history h WHERE h.seq>? AND h.seq<=? AND NOT EXISTS(SELECT 1 FROM sync_book_reading_history newer WHERE newer.book_id=h.book_id AND newer.chapter_index=h.chapter_index AND newer.seq>h.seq AND newer.seq<=?) ORDER BY h.seq',[from,to,to])).map(r=>({seq:Number(r.seq),state:JSON.parse(String(r.state_json))}));}
+ async entries(from:number,to:number):Promise<ReadingEntry[]>{return (await querySyncPages(this.db,'SELECT h.seq,h.state_json FROM sync_book_reading_history h WHERE h.seq>? AND h.seq<=? AND EXISTS(SELECT 1 FROM sync_book_reading_versions v WHERE v.book_id=h.book_id AND v.chapter_index=h.chapter_index) AND NOT EXISTS(SELECT 1 FROM sync_book_reading_history newer WHERE newer.book_id=h.book_id AND newer.chapter_index=h.chapter_index AND newer.seq>h.seq AND newer.seq<=?) ORDER BY h.seq',[from,to,to])).map(r=>({seq:Number(r.seq),state:JSON.parse(String(r.state_json))}));}
  async apply(request:JsonObject,session:object,afterAck?:AfterReadingAck,protect?:(reading:readonly BookReading[])=>Promise<void>,check?:SqlCancellationCheck,readingFence?:string):Promise<JsonObject>{
   const peer=String(request.deviceId),base={success:true,action:'syncBooks',version:1,phase:request.phase};
   if(request.phase==='readingSummary'){
