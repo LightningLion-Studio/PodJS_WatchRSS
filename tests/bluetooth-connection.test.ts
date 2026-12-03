@@ -76,3 +76,43 @@ test('production-shaped active page scope permits extra Bluetooth actions; IP st
  await f.start();await f.controller.retry();expect(policy.filterRequest({action:'pullDebugLog'})).toBeUndefined();
  f.controller.dispose();f.controller.dispose();expect(policy.filterRequest({action:'pullDebugLog'})?.success).toBe(false);
 });
+
+test('negotiated operation waits through probe and first B2 route, then handles final receipt and abort',async()=>{
+ const {updateTransferProgress,transferInterrupted}=await import('../src/sync/progress');
+ const f=fixture();await f.start();
+ const push=(sessionId:number,phase:string,terminal=false,action='syncLibrary',receiptId?:string)=>
+  updateTransferProgress({operationId:'operation',sessionId,action,phase,bytes:0,items:0,terminal,receiptId});
+ push(100,'probe');expect(f.controller.state).toMatchObject({status:'蓝牙已连接',busy:true});
+ expect(transferInterrupted(new Error('EOF'),'operation')).toBe(true);
+ expect(f.controller.state).toMatchObject({status:'正在重连',busy:true});
+ push(100,'handoff:2');push(101,'durableComplete',false,'syncLibraryBinary');
+ push(101,'routeReceived',true,'syncLibraryBinary','route-a');
+ push(102,'routeReceived',true,'syncLibraryBinary','route-a');
+ expect(f.controller.state.busy).toBe(true);
+ push(102,'routeReceived',true,'syncLibraryBinary','route-b');
+ expect(f.controller.state).toMatchObject({status:'蓝牙同步完成',busy:false});
+ updateTransferProgress({operationId:'next',sessionId:103,action:'syncLibrary',phase:'handoff:2',bytes:0,items:0});
+ updateTransferProgress({operationId:'next',sessionId:104,action:'syncLibraryBinary',phase:'cancelled',bytes:0,items:0,terminal:true});
+ expect(f.controller.state).toMatchObject({status:'同步已取消',busy:false});
+});
+
+test('an unanswered modern handoff stops waiting and ignores a late probe',async()=>{
+ const {watchOperationWait,updateTransferProgress}=await import('../src/sync/progress');
+ let expire!:()=>void,armed=0;
+ const f=fixture();await f.start();
+ const stop=watchOperationWait(ms=>{
+  expect(ms).toBe(120000);armed++;
+  return {result:new Promise<void>(resolve=>{expire=resolve;}),cancel:()=>{armed--;}};
+ });
+ const probe={operationId:'wait-window',sessionId:150,action:'syncLibrary',phase:'probe',bytes:0,items:0};
+ try{
+  updateTransferProgress(probe);
+  updateTransferProgress({...probe,phase:'ack'});
+  expect(armed).toBe(1);
+  expire();await Promise.resolve();
+  expect(f.controller.state).toMatchObject({busy:false,detail:'手机已断开，已确认进度保留'});
+  updateTransferProgress({...probe,sessionId:151,operationId:'between-probes',phase:'cancelled',terminal:true});
+  updateTransferProgress({...probe,sessionId:152});
+  expect(f.controller.state).toMatchObject({busy:false,status:'同步已取消'});
+ }finally{stop();f.controller.dispose();}
+});

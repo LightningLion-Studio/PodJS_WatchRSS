@@ -1,5 +1,6 @@
+import {isPhysicalTransferInterruption,libraryProgressSnapshot,operationDisconnectLimit,transferInterrupted,transferReconnecting} from './progress';
 import {ForegroundSyncController,type ForegroundListener,type ForegroundTimer} from './foreground.ts';
-import type {LibrarySessionOptions,LibrarySessionRepository,SessionActionResult} from './session.ts';
+import type {LibrarySessionOptions,LibrarySessionRepository,SessionActionResult,SessionTransferEvent} from './session.ts';
 import type {DisplayPowerState} from '@podjs/framework/services';
 export interface ApplicationSyncListener extends ForegroundListener {
  start(options:LibrarySessionOptions & {onListening?:()=>void;onPeer?:(peer:{remoteName:string|null;remoteAddress:string})=>void}):ReturnType<ForegroundListener['start']>;
@@ -22,8 +23,9 @@ export type ApplicationSyncState='initializing'|'idle'|'starting'|'listening'|'t
 /** Scalar snapshots only: subscribers cannot mutate a protocol request/response. */
 export type ApplicationSyncEvent = Readonly<
  | {type:'state';state:ApplicationSyncState}
- | {type:'error';message:string}
- | {type:'completed';action:string;success:boolean;message:string;count:number;received:number;applied:number}
+ | {type:'error';message:string;retrying?:boolean}
+ | {type:'completed';action:string;phase?:string;sessionId?:number;terminal?:boolean;pendingRoutes?:number;success:boolean;message:string;count:number;received:number;applied:number}
+ | ({type:'progress'}&SessionTransferEvent)
 >;
 export const didApplyLibrary=(result:SessionActionResult)=>result.libraryApplied&&(result.request.action==='syncBooks'?Number(result.response.applied)>0:result.request.action==='syncLibrary'&&result.request.phase!=='probe'&&Number((result.response.stats as Record<string,unknown>|undefined)?.applied)>0);
 const OWNER='rfcomm-bootstrap';
@@ -56,15 +58,29 @@ export class ApplicationForegroundSync {
   this.observers.add(observer);return ()=>{this.observers.delete(observer);};
  }
  private emit(event:ApplicationSyncEvent){if(this.disposed&&!(event.type==='state'&&event.state==='disposed'))return;Object.freeze(event);for(const observer of [...this.observers])try{observer(event);}catch{}}
+ private operationId?:string;
  private completed(result:SessionActionResult){
   const {request,response}=result,stats=response.stats;
-  this.emit({type:'completed',action:String(request.action??''),success:response.success===true,message:typeof response.message==='string'?response.message:'',count:Number(response.count)||0,received:Array.isArray(request.articles)?request.articles.length:0,applied:stats&&typeof stats==='object'&&!Array.isArray(stats)?Number((stats as Record<string,unknown>).applied)||0:0});
+  if(result.sessionId&&request.action==='syncSession')return;
+  if(!result.sessionId)this.modernSession=false;
+  this.emit({type:'completed',action:String(request.action??''),...(result.sessionId?{phase:String(request.phase??''),sessionId:result.sessionId}:{}),success:response.success===true,message:typeof response.message==='string'?response.message:'',count:Number(response.count)||0,received:Array.isArray(request.articles)?request.articles.length:0,applied:stats&&typeof stats==='object'&&!Array.isArray(stats)?Number((stats as Record<string,unknown>).applied)||0:0});
  }
  /** Permission scope for an active connection page; transport ownership stays here. */
  acquireConnectionPage():()=>void {return this.disposed?()=>{}:this.ports.acquireConnectionPage?.()??(()=>{});}
  get state(){return this.currentState;}
  private status(state:ApplicationSyncState){if(this.disposed&&state!=='disposed')return;this.currentState=state;try{this.ports.onState?.(state);}catch{}this.emit({type:'state',state});}
- private report(error:unknown){try{this.ports.onError?.(error);}catch{}this.emit({type:'error',message:error instanceof Error?error.message:String(error)});}
+ private report(error:unknown,retrying=false){try{this.ports.onError?.(error);}catch{}this.emit({type:'error',message:error instanceof Error?error.message:String(error),...(retrying?{retrying}: {})});}
+ private modernSession=false;
+ private listenerFailure(error:unknown,connected:boolean,operationId?:string){
+  if(!this.modernSession){this.status('failed');this.report(error);return;}
+  if(!connected&&/timeout|timed out|超时/i.test(String(error)))return;
+  if(connected&&operationId!==this.operationId&&isPhysicalTransferInterruption(error))return;
+  const retrying=connected&&transferInterrupted(error,operationId);
+  this.status(retrying?'starting':'failed');
+  if(!retrying){this.modernSession=false;transferReconnecting(String(error),false);}
+  this.report(error,retrying);
+  return operationDisconnectLimit(operationId);
+ }
  private enqueue(action:()=>Promise<unknown>):Promise<void>{this.resources=this.resources.then(action).then(()=>{},error=>{this.report(error);});return this.resources;}
  private keepScreen(active:boolean){if(this.disposed&&active||this.screenDesired===active)return;this.screenDesired=active;void this.enqueue(()=>this.ports.display.keepAwake(OWNER,active));}
  setMediaEnabled(enabled:boolean){if(this.disposed||this.mediaEnabled===enabled)return;this.mediaEnabled=enabled;if(this.controller)void this.enqueue(()=>this.ports.silence.setEnabled(enabled));}
@@ -94,8 +110,15 @@ export class ApplicationForegroundSync {
     delay:ms=>this.ports.delay(ms),keepScreenOn:active=>this.keepScreen(active),
     acquireMedia:owner=>{if(!this.disposed)void this.enqueue(()=>this.ports.silence.lease(owner,true));},
     releaseMedia:owner=>{void this.enqueue(()=>this.ports.silence.lease(owner,false));},
-    onError:error=>{this.status('failed');this.report(error);},
-   },{...options,onActionCompleted:result=>{options.onActionCompleted?.(result);this.completed(result);},onSessionClosed:results=>{options.onSessionClosed?.(results);if(results.some(didApplyLibrary))this.ports.onLibraryChanged?.();}});
+    onError:(error,connected,operationId)=>this.listenerFailure(error,connected??false,operationId),
+   },{...options,onTransferEvent:event=>{
+    options.onTransferEvent?.(event);
+    this.operationId=event.operationId;
+    const progress=libraryProgressSnapshot();
+    this.modernSession=progress.operationId===event.operationId
+     ?progress.phase!=='complete'&&progress.phase!=='error':!event.terminal;
+    this.emit({type:'progress',...event});
+   },onActionCompleted:result=>{options.onActionCompleted?.(result);this.completed(result);},onSessionClosed:results=>{options.onSessionClosed?.(results);const last=results.at(-1);if(last?.sessionId&&last.response.fatalSession===true&&last.response.retryable!==true)this.completed(last);if(results.some(didApplyLibrary))this.ports.onLibraryChanged?.();}});
    await this.enqueue(()=>this.ports.silence.setEnabled(this.mediaEnabled));if(this.disposed)return;
    this.status('idle');await this.refresh();
   }catch(error){this.status('failed');this.report(error);throw error;}
@@ -103,7 +126,7 @@ export class ApplicationForegroundSync {
  private apply(){if(this.disposed)return;this.controller?.update({resumed:this.active&&this.display?.resumed===true,interactive:this.display?.interactive===true,exclusive:this.exclusive,permission:this.radio.permission==='granted',enabled:this.radio.available&&this.radio.enabled});}
  async refresh(){
   if(this.disposed||!this.controller)return;const version=++this.refreshVersion;
-  try{const [display,radio]=await Promise.all([this.ports.display.state(),this.ports.radio.status()]);if(this.disposed||version!==this.refreshVersion)return;this.display=display;this.radio=radio;this.apply();}
+  try{const [display,radio]=await Promise.all([this.ports.display.state(),this.ports.radio.status()]);if(this.disposed||version!==this.refreshVersion)return;this.display=display;this.radio=radio;if(this.modernSession&&(!radio.available||!radio.enabled||radio.permission!=='granted')){this.modernSession=false;transferReconnecting(radio.permission!=='granted'?'缺少蓝牙权限':'蓝牙未开启',false);}this.apply();}
   catch(error){if(this.disposed||version!==this.refreshVersion)return;this.radio={available:false,permission:'required',enabled:false};this.apply();this.status('failed');this.report(error);}
  }
  dispose():Promise<void>{return this.disposeJob??=this.close();}

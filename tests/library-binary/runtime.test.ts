@@ -7,13 +7,15 @@ import {hash,utf8,type Envelope,type Row,type ObjectDescriptor,type Capability,t
 import {negotiate,s2Capability} from '../../src/sync/library-binary/routing';
 import {HostServiceError} from '@podjs/framework/services';
 import {localTransferIntakeFixture} from '../helpers/local-transfer-intake';
-async function ready(f:Awaited<ReturnType<typeof binaryRuntime>>){const s=f.session(),legacy=async(r:Row)=>{await s.connection.writeFrame(r);const reply=await s.connection.readFrame(3000);await s.connection.writeFrame({action:'ack',success:true,applied:true});return reply;};const probe=await legacy({action:'syncLibrary',phase:'probe',version:14,deviceId:'phone',supportedLibraryBinaryVersions:[2],supportsPersistentSession:true,requestPersistentSession:true,...(f.ports.guardedRuntime?{supportedGuardedLibraryVersions:[1]}:{})});await legacy({action:'syncAccount',version:1,deviceId:'phone',account:{userId:(await f.ports.account.read())!.userId}});return {s,probe,legacy};}
+const operationId='00000000-0000-0000-0000-000000000001';
+async function ready(f:Awaited<ReturnType<typeof binaryRuntime>>,modern=false){const s=f.session(),legacy=async(r:Row)=>{await s.connection.writeFrame(r);const reply=await s.connection.readFrame(3000);await s.connection.writeFrame({action:'ack',success:true,applied:true});return reply;};const probe=await legacy({action:'syncLibrary',phase:'probe',version:14,deviceId:'phone',supportedLibraryBinaryVersions:[2],supportsPersistentSession:true,requestPersistentSession:true,...(f.ports.guardedRuntime?{supportedGuardedLibraryVersions:[1]}:{}),...(modern?{syncOperationId:operationId}:{})});await legacy({action:'syncAccount',version:1,deviceId:'phone',account:{userId:(await f.ports.account.read())!.userId}});return {s,probe,legacy};}
 function request(phase:Envelope['phase'],payload:Row,job:string|null=null,plan:string|null=null,epoch:number|null=null):Envelope{return {action:'syncLibraryBinary',version:2,type:'request',phase,jobId:job,planDigest:plan,epoch,requestId:nonce(),requestDigest:requestDigest(job,plan,phase,payload),payload};}
 export {ready,request};
-for(const mode of ['ordinary','rollback','guarded','guarded-stale','guarded-corrupt'] as const)test('B2 '+mode+' asset, durable receipt and protected terminal resume',async()=>{
+for(const mode of ['ordinary','rollback','guarded','guarded-stale','guarded-corrupt','operation-pause','operation-receipt'] as const)test('B2 '+mode+' asset, durable receipt and protected terminal resume',async()=>{
  const rollback=mode==='rollback',guarded=mode.startsWith('guarded');
  const watchDeviceId='22000000-0000-0000-0000-000000000000';
- let busy=true;const f=await binaryRuntime({userId:'11000000-0000-0000-0000-000000000000',watchId:watchDeviceId,fault:m=>{if(busy&&m.endsWith('.stage')){busy=false;throw Error('BUSY');}}});try{
+ const events:import('../../src/sync/session').SessionTransferEvent[]=[];
+ let busy=true;const f=await binaryRuntime({onTransferEvent:event=>events.push(event),userId:'11000000-0000-0000-0000-000000000000',watchId:watchDeviceId,fault:m=>{if(busy&&m.endsWith('.stage')){busy=false;throw Error('BUSY');}}});try{
   const guard=await localTransferIntakeFixture(f.db,(await f.ports.account.read())!,watchDeviceId);
   if(rollback)await guard.rollback();
   f.ports.intake=guard.intake;
@@ -27,7 +29,7 @@ for(const mode of ['ordinary','rollback','guarded','guarded-stale','guarded-corr
    f.ports.sessionTransaction=async(context,statements)=>{context.checkCancelled?.();await f.db.transaction(statements);return statements.map(()=>0);};
    f.ports.guardedTransaction=async(_channel,_epoch,statements)=>{await f.db.transaction(statements);return statements.map(()=>0);};
   }
-  const {s,probe}=await ready(f);expect(probe.libraryBinary).toBeDefined();const cap=probe.libraryBinary as unknown as Capability;
+  const {s,probe}=await ready(f,mode==='operation-pause'||mode==='operation-receipt');expect(probe.libraryBinary).toBeDefined();const cap=probe.libraryBinary as unknown as Capability;
   await s.connection.writeFrame({action:'syncLibraryBinary',version:2,type:'request',phase:'switch',requestId:nonce(),payload:{codec:'lb2',watchCapabilityDigest:capabilityDigest(cap)}});expect((await s.connection.readFrame(3000)).success).toBe(true);
   const io=new BinaryByteTransport(s.connection.detachStream()),call=async(r:Envelope,success=true)=>{await io.writeFrame(encodeFrame({kind:'control',envelope:r}));const a=decodeFrame(await io.readFrame());if(a.kind!=='control')throw Error('control expected');expect(a.envelope.success).toBe(success);return a.envelope;};
   const phoneCap=s2Capability(cap.kinds,cap.limits),selection=negotiate(phoneCap,cap)!,phoneSnapshot={snapshotId:'phone',manifestDigest:'a'.repeat(64),fromExclusive:0,toInclusive:0};
@@ -38,6 +40,36 @@ for(const mode of ['ordinary','rollback','guarded','guarded-stale','guarded-corr
   const hb=await call(request('missing',{afterObjectId:null,afterChunkIndex:null,limit:0},job,plan,epoch));expect(hb.result!.state).toBe('PLANNING');expect(f.stats().stageCalls).toBe(0);
   await call(request('manifestPage',{pageIndex:0,startIndex:0,previousPageDigest:'0'.repeat(64),pageDigest:pageDigest(plan,0,0,[d],'0'.repeat(64)),entries:[d]},job,plan,epoch));
   let seq=1;for(let i=0;i<2;i++){const digest=requestDigest(job,plan,'putChunk',{objectId:d.objectId,chunkIndex:i}),id=nonce();for(;;){await io.writeFrame(encodeFrame({kind:'data',streamId:1,objectSlot:0,epoch,txSeq:seq++,chunkIndex:i,requestId:id,requestDigest:digest,payload:bytes.slice(i*65536,(i+1)*65536)}));const ack=decodeFrame(await io.readFrame());if(ack.kind==='ack'){expect(ack.entries).toHaveLength(1);break;}expect(ack.kind).toBe('control');if(ack.kind==='control')expect(ack.envelope.error!.code).toBe('BUSY');}}
+
+  if(mode==='operation-pause'){
+   const pause=request('cancel',{reason:'OPERATION_PAUSE'},job,plan,epoch);
+   await io.writeFrame(encodeFrame({kind:'control',envelope:pause}));
+   await s.running;
+   expect(await f.db.query('SELECT * FROM library_binary_cancellations')).toEqual([]);
+   expect(await f.db.query("SELECT COUNT(*) AS count FROM library_binary_jobs WHERE state='CANCELLED'")).toEqual([{count:0}]);
+   expect(await f.db.query('SELECT receipt FROM library_binary_objects')).toEqual([{receipt:null}]);
+   const resumed=await ready(f,true);
+   await resumed.s.connection.writeFrame({action:'syncLibraryBinary',version:2,type:'request',phase:'switch',requestId:nonce(),payload:{codec:'lb2',watchCapabilityDigest:capabilityDigest(cap)}});
+   expect((await resumed.s.connection.readFrame(3000)).success).toBe(true);
+   const resumedIo=new BinaryByteTransport(resumed.s.connection.detachStream());
+   const send=async(r:Envelope)=>{
+    await resumedIo.writeFrame(encodeFrame({kind:'control',envelope:r}));
+    const response=decodeFrame(await resumedIo.readFrame());
+    if(response.kind!=='control'||!response.envelope.success)throw Error('expected B2 success');
+    return response.envelope;
+   };
+   const resumedOffer=request('prepare',{...offer.payload!,watchSnapshot});
+   const resumedOffered=await send(resumedOffer);
+   const resumeBindings=[{...bindings[0]!,intent:'resume'}] as Binding[];
+   await send(request('prepare',{step:'confirm',offerRequestId:resumedOffer.requestId,bindings:resumeBindings,
+    preparationDigest:preparationDigest(String(resumedOffered.result!.offerDigest),resumeBindings)}));
+   const resumedBegin=await send(request('begin',{...p,intent:'resume'} as unknown as Row,job,plan));
+   const missing=await send(request('missing',{afterObjectId:null,afterChunkIndex:null,limit:1},job,plan,resumedBegin.epoch));
+   expect(missing.result!.items).toMatchObject([{objectId:d.objectId,missingRanges:[],receipt:null}]);
+   await resumed.s.pair.close();
+   await resumed.s.running.catch(()=>{});
+   return;
+  }
 
   const applied=await call(request('apply',{objectId:d.objectId},job,plan,epoch),!rollback);
   if(rollback){
@@ -65,6 +97,18 @@ for(const mode of ['ordinary','rollback','guarded','guarded-stale','guarded-corr
   }
   const done=await call(request('complete',{objectCount:1,receiptsRoot:receiptsRoot([applied.result!.receipt as any]),ackToInclusive:0},job,plan,epoch));
   expect(done.result!.state).toBe('COMPLETE');
+  if(mode==='operation-receipt'){
+   expect(events.some(event=>event.phase==='durableComplete')).toBe(true);
+   expect(events.some(event=>event.terminal)).toBe(false);
+   const receipt=request('missing',{afterObjectId:null,afterChunkIndex:null,limit:0,operationReceipt:true},job,plan,epoch);
+   await call(receipt);await call(receipt);
+   const confirmed=events.filter(event=>event.phase==='routeReceived');
+   expect(confirmed).toHaveLength(2);
+   expect(confirmed[0]).toMatchObject({operationId,terminal:true});
+   expect(confirmed[0]?.receiptId).toBe(confirmed[1]?.receiptId);
+   await s.pair.close();await s.running;
+   return;
+  }
   if(mode==='ordinary')expect(terminalWriteStarted).toBe(true);
   await s.pair.close();await s.running;expect(f.stats().peak).toBe(65536);
   if(mode==='ordinary')expect(await f.db.query('SELECT revoked FROM library_binary_connections')).toEqual([{revoked:1}]);
@@ -96,8 +140,13 @@ test('off executes the complete v1 handshake with byte-identical baseline respon
  const {existsSync}=await import('node:fs'),{resolve}=await import('node:path'),{pathToFileURL}=await import('node:url');const base=process.env.B2_LEGACY_BASELINE_ROOT??resolve(import.meta.dir,'../../../PodJS_WatchRSS');if(!existsSync(resolve(base,'src/sync/session.ts')))throw Error('baseline checkout required');
  const Baseline=(await import(pathToFileURL(resolve(base,'src/sync/session.ts')).href)).LibrarySyncSession,{LibrarySyncSession}=await import('../../src/sync/session'),{encodeFrame:legacyEncode}=await import('../../src/sync/protocol');
  const f=await binaryRuntime({enabled:false});try{const input=[{action:'syncLibrary',phase:'probe',version:14,deviceId:'phone',supportedLibraryBinaryVersions:[2],supportsPersistentSession:true,requestPersistentSession:true},{action:'ack',success:true,applied:true},{action:'syncAccount',version:1,account:{userId:'b2-host'}},{action:'ack',success:true,applied:true},{action:'syncSession',phase:'complete'},{action:'ack',success:true,applied:true}];
-  async function run(Session:any,binary?:any){const queue=structuredClone(input),out:Uint8Array[]=[];const connection={readFrame:async()=>queue.shift()!,writeFrame:async(r:Row)=>{out.push(legacyEncode(r));},close:async()=>{}};await new Session(connection,{deviceId:async()=>'watch',configurePeer:()=>{}},{binary,now:()=>0,handleAction:async(r:Row)=>({success:true,action:r.action,version:1})}).run();return out;}
-  expect(await run(LibrarySyncSession,f.service)).toEqual(await run(Baseline));expect(await f.db.query("SELECT name FROM sqlite_master WHERE name LIKE 'library_binary_%'")).toEqual([]);
+  async function run(Session:any,binary?:any,frames=input){const queue=structuredClone(frames),out:Uint8Array[]=[];const connection={readFrame:async()=>queue.shift()!,writeFrame:async(r:Row)=>{out.push(legacyEncode(r));},close:async()=>{}};await new Session(connection,{deviceId:async()=>'watch',configurePeer:()=>{}},{binary,now:()=>0,handleAction:async(r:Row)=>({success:true,action:r.action,version:1})}).run();return out;}
+  const baseline=await run(Baseline);
+  expect(await run(LibrarySyncSession,f.service)).toEqual(baseline);
+  if(process.env.B2_LEGACY_BASELINE_ROOT){
+   const advertised={...input[0],syncOperationId:'00000000-0000-0000-0000-000000000001',supportsNotePartsV1:true,supportsLegacyChunkResumeV1:true};
+   expect(await run(Baseline,undefined,[advertised,...input.slice(1)])).toEqual(baseline);
+  }expect(await f.db.query("SELECT name FROM sqlite_master WHERE name LIKE 'library_binary_%'")).toEqual([]);
  }finally{await f.dispose();}
 });
 

@@ -1,3 +1,4 @@
+import {querySyncPages} from '../sync/sql-pages';
 import {cancellableSql} from '../core/sql-cancellation';
 import {initializeMemoSchema} from './schema';
 export {initializeMemoSchema} from './schema';
@@ -5,8 +6,8 @@ import {phoneNotePlainText} from './phone-text';
 import {trimNoteText} from './text';
 import {mergeNoteMarkdown} from './merge';
 import {noteConflictId} from './conflict-id';
-import {sha256Hex} from '@podjs/framework/crypto';
-import {decodeUtf8Chunk} from '@podjs/framework/bytes';
+import {sha256Hex,unhex} from '@podjs/framework/crypto';
+import {decodeUtf8Async,decodeUtf8Chunk} from '@podjs/framework/bytes';
 import {memoPlainText,memoTitle} from './text.ts';
 export {memoPlainText,memoTitle} from './text.ts';
 import type { SqlCancellationCheck, SqlDatabase, SqlParams } from "../core/types.ts";
@@ -36,6 +37,7 @@ function nextTime(now:number,...notes:(MemoNote|null)[]):number {
  if(prior>=Number.MAX_SAFE_INTEGER)throw Error('counter_exhausted');
  return Math.max(now,prior+1);
 }
+const resultTooLarge=(error:unknown)=>/Query exceeds 1000 rows|Query result too large|row too big/i.test(String(error));
 const NOTE_COLUMNS='note_id,folder_id,title,markdown,plain_text,content_hash,base_content_hash,base_markdown,pinned,created_at,updated_at,modified_by,deleted,deleted_at';
 const noteValues=(n:MemoNote)=>[n.noteId,n.folderId,n.title,n.markdown,n.plainText,n.contentHash,n.baseContentHash,n.baseMarkdown,n.pinned?1:0,n.createdAt,n.updatedAt,n.modifiedBy,n.deleted?1:0,n.deletedAt];
 const summaryLimit=120;
@@ -81,7 +83,16 @@ export class MemoRepository {
   private cloudSchema?:Promise<void>;
   constructor(private readonly db: SqlDatabase, private readonly deviceId: string, private readonly idFactory: () => string = defaultId, private readonly clock: () => number = Date.now) {}
   async initialize(): Promise<void> { await initializeMemoSchema(this.db); }
-  async list(): Promise<MemoNote[]> { return (await this.db.query(`SELECT * FROM memo_notes WHERE deleted=0 ORDER BY pinned DESC,updated_at DESC`)).map(note); }
+  async list(): Promise<MemoNote[]> {
+    try{return (await this.db.query('SELECT * FROM memo_notes WHERE deleted=0 ORDER BY pinned DESC,updated_at DESC')).map(note);}
+    catch(error){
+      if(!resultTooLarge(error))throw error;
+      // The list uses note identity and preview only. Details read one note.
+      const rows=await querySyncPages(this.db,"SELECT "+this.syncNoteColumns+
+        ",'' AS markdown,'' AS base_markdown,substr(plain_text,1,512) AS plain_text FROM memo_notes WHERE deleted=0 ORDER BY pinned DESC,updated_at DESC,note_id",[],32);
+      return rows.map(note);
+    }
+  }
   async listSummaries():Promise<MemoSummary[]> {
     // SQLite text functions stop at NUL. Slice UTF-8 bytes and use hex so
     // the SQL bridge preserves embedded zero bytes and only returns a prefix.
@@ -101,6 +112,51 @@ export class MemoRepository {
     return result;
   }
   async allIncludingDeleted(): Promise<MemoNote[]> { return (await this.db.query(`SELECT * FROM memo_notes ORDER BY updated_at DESC`)).map(note); }
+  private get syncNoteColumns() {
+    return NOTE_COLUMNS.split(',').filter(c => !['markdown','base_markdown','plain_text'].includes(c)).join(',');
+  }
+  async syncNotePage(after:string, limit:number):Promise<MemoNote[]> {
+    try{
+      return (await this.db.query('SELECT '+this.syncNoteColumns+" FROM memo_notes WHERE note_id>? ORDER BY note_id LIMIT ?",[after,limit]))
+        .map(row => note({...row,markdown:'',base_markdown:'',plain_text:''}));
+    }catch(error){
+      if(!resultTooLarge(error)||limit===1)throw error;
+      const half=Math.floor(limit/2),first=await this.syncNotePage(after,half);
+      if(first.length<half)return first;
+      return first.concat(await this.syncNotePage(first.at(-1)!.noteId,limit-half));
+    }
+  }
+  async syncNote(id:string):Promise<MemoNote|null> {
+    const columns=['markdown','base_markdown','plain_text'];
+    const select='SELECT '+this.syncNoteColumns+','+columns.map(c=>`length(CAST(${c} AS BLOB)) AS ${c}`).join(',')+' FROM memo_notes WHERE note_id=?';
+    const row=(await this.db.query(select,[id]))[0];
+    if(!row)return null;
+    const complete={...row};
+    for(const column of columns){
+      const size=Number(row[column]);
+      if(!Number.isSafeInteger(size)||size<0||size>16*1024*1024)throw Error('note_parts_limit');
+      const bytes=new Uint8Array(size);
+      // The Android host caps query results at 512 KiB and disallows returning
+      // raw blobs. Hex preserves byte boundaries, including embedded NULs.
+      for(let offset=0;offset<size;offset+=65536){
+        const length=Math.min(65536,size-offset);
+        const chunk=(await this.db.query(`SELECT hex(substr(CAST(${column} AS BLOB),?,?)) AS data FROM memo_notes WHERE note_id=?`,[offset+1,length,id]))[0];
+        const part=unhex(String(chunk?.data??'').toLowerCase());
+        if(part.length!==length)throw Error('note_source_changed');
+        bytes.set(part,offset);
+      }
+      complete[column]=await decodeUtf8Async(bytes);
+    }
+    if(JSON.stringify(row)!==JSON.stringify((await this.db.query(select,[id]))[0]))throw Error('note_source_changed');
+    return note(complete);
+  }
+  async noteTransferReceipt(key:string):Promise<number|undefined> {
+    const row=(await this.db.query('SELECT applied FROM note_transfer_receipts WHERE transfer_key=?',[key]))[0];
+    return row?Number(row.applied):undefined;
+  }
+  async recordNoteTransferReceipt(key:string,check?:SqlCancellationCheck):Promise<void> {
+    await cancellableSql(this.db,check).transaction([{sql:'INSERT OR IGNORE INTO note_transfer_receipts VALUES(?,0)',params:[key]}]);
+  }
   /** BLE and cloud share the same conflict-preserving transaction. */
   async merge(incoming: readonly MemoNote[], check?:SqlCancellationCheck): Promise<number> {
     let applied=0;
@@ -110,18 +166,26 @@ export class MemoRepository {
   /** Cloud import follows Phone NoteRepository.applyRemote, including durable conflicts.
    * Each transaction checks the exact read basis; a concurrent editor/link mutation
    * aborts the import so its restore receipt cannot advance. */
-  async applyRemote(remote:MemoNote,check?:SqlCancellationCheck):Promise<number> {
+  async applyRemote(remote:MemoNote,check?:SqlCancellationCheck,transferKey?:string):Promise<number> {
     await (this.cloudSchema??=this.db.transaction([
       {sql:'CREATE TABLE IF NOT EXISTS note_merge_conflicts(conflict_id TEXT PRIMARY KEY,note_id TEXT NOT NULL,base_markdown TEXT NOT NULL,local_markdown TEXT NOT NULL,remote_markdown TEXT NOT NULL,remote_device_id TEXT NOT NULL,created_at INTEGER NOT NULL)'},
       {sql:'CREATE TABLE IF NOT EXISTS note_merge_guard(id INTEGER PRIMARY KEY CHECK(id=1))'},
       {sql:'CREATE TABLE IF NOT EXISTS note_cloud_receipts(remote_hash TEXT PRIMARY KEY,note_id TEXT NOT NULL)'},
     ]).catch(error=>{this.cloudSchema=undefined;throw error;}));
     const remoteHash=sha256(JSON.stringify(remote));
-    if((await this.db.query('SELECT 1 FROM note_cloud_receipts WHERE remote_hash=?',[remoteHash])).length)return 0;
-    const row=(await this.db.query('SELECT * FROM memo_notes WHERE note_id=?',[remote.noteId]))[0],local=row?note(row):null;
+    if(transferKey){
+      const receipt=await this.noteTransferReceipt(transferKey);
+      if(receipt!==undefined)return receipt;
+    }
+    if((await this.db.query('SELECT 1 FROM note_cloud_receipts WHERE remote_hash=?',[remoteHash])).length){
+      if(transferKey)await cancellableSql(this.db,check).transaction([{sql:'INSERT OR IGNORE INTO note_transfer_receipts VALUES(?,0)',params:[transferKey]}]);
+      return 0;
+    }
+    const local=transferKey?await this.syncNote(remote.noteId):await this.readForMerge(remote.noteId);
     const finish=async(statements:{sql:string;params?:SqlParams}[],changed:number)=>{
       if(local)statements.unshift({sql:'INSERT INTO note_merge_guard(id) SELECT CASE WHEN EXISTS(SELECT 1 FROM memo_notes WHERE '+NOTE_COLUMNS.split(',').map(c=>c+' IS ?').join(' AND ')+') THEN 1 ELSE 0 END',params:noteValues(local)});
       statements.push({sql:'INSERT INTO note_cloud_receipts VALUES(?,?)',params:[remoteHash,remote.noteId]});
+      if(transferKey)statements.push({sql:'INSERT INTO note_transfer_receipts VALUES(?,?)',params:[transferKey,changed]});
       if(local)statements.push({sql:'DELETE FROM note_merge_guard WHERE id=1'});
       await cancellableSql(this.db,check).transaction(statements);return changed;
     };
@@ -156,13 +220,22 @@ export class MemoRepository {
     if(!conflict)statements.push({sql:(local?'INSERT OR REPLACE':'INSERT')+' INTO memo_notes('+NOTE_COLUMNS+') VALUES('+noteValues(value).map(()=>'?').join(',')+')',params:noteValues(value)});
     return finish(statements,1);
   }
-  async get(noteId: string): Promise<MemoNote | null> { const row=(await this.db.query(`SELECT * FROM memo_notes WHERE note_id=? AND deleted=0 LIMIT 1`,[noteId]))[0]; return row?note(row):null; }
+  private async readForMerge(id:string):Promise<MemoNote|null> {
+    try{
+      const row=(await this.db.query('SELECT * FROM memo_notes WHERE note_id=?',[id]))[0];
+      return row?note(row):null;
+    }catch(error){if(!resultTooLarge(error))throw error;return this.syncNote(id);}
+  }
+  async get(noteId:string):Promise<MemoNote|null> {
+    const value=await this.readForMerge(noteId);
+    return value&&!value.deleted?value:null;
+  }
   async listFolders(): Promise<MemoFolder[]> { return (await this.db.query(`SELECT * FROM memo_folders WHERE deleted=0 ORDER BY sort_order,name`)).map(folder); }
   async save(input: {noteId?:string;title?:string;markdown:string}): Promise<MemoNote> {
     // Like native dao.get, saving must include tombstones: an open draft restores
     // the same record with its metadata and sync baseline intact.
-    const row=input.noteId ? (await this.db.query(`SELECT * FROM memo_notes WHERE note_id=? LIMIT 1`,[input.noteId]))[0] : undefined;
-    const markdown=normalizeMarkdown(input.markdown), old=row ? note(row) : null;
+    const old=input.noteId ? await this.readForMerge(input.noteId) : null;
+    const markdown=normalizeMarkdown(input.markdown);
     if (input.noteId && !old) throw new Error("笔记不存在");
     if (old) await this.requireOpenable(old.noteId);
     if (!old && !markdown.trim() && !input.title?.trim()) throw new Error("新建备忘录不能为空");
@@ -179,5 +252,13 @@ export class MemoRepository {
   /** Sync v2 R2: a note this device cannot open is read-only; edits fail with
    * `note_unopenable` so the interface can explain why. */
   private async requireOpenable(noteId:string){ if(await noteUnopenable(this.db,noteId)) throw new Error("note_unopenable"); }
-  private async updateMeta(noteId:string,setSql:string,params:unknown[],now=this.clock(),includeDeleted=false): Promise<MemoNote> { const current=includeDeleted ? (await this.db.query(`SELECT * FROM memo_notes WHERE note_id=?`,[noteId]))[0] : await this.get(noteId); if(!current) throw new Error("笔记不存在"); await this.requireOpenable(noteId); const currentNote=includeDeleted?note(current as Record<string,unknown>):current as MemoNote; now=nextTime(now,currentNote); if(includeDeleted){setSql+=',deleted_at=?';params.push(now);} await this.db.execute(`UPDATE memo_notes SET ${setSql},updated_at=?,modified_by=? WHERE note_id=?`,[...params,now,this.deviceId,noteId]); return note((await this.db.query(`SELECT * FROM memo_notes WHERE note_id=?`,[noteId]))[0]); }
+  private async updateMeta(noteId:string,setSql:string,params:unknown[],now=this.clock(),includeDeleted=false): Promise<MemoNote> {
+    const current=await this.readForMerge(noteId);
+    if(!current||current.deleted&&!includeDeleted)throw new Error("笔记不存在");
+    await this.requireOpenable(noteId);
+    now=nextTime(now,current);
+    if(includeDeleted){setSql+=',deleted_at=?';params.push(now);}
+    await this.db.execute(`UPDATE memo_notes SET ${setSql},updated_at=?,modified_by=? WHERE note_id=?`,[...params,now,this.deviceId,noteId]);
+    return (await this.readForMerge(noteId))!;
+  }
 }

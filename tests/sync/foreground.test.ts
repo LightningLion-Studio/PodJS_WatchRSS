@@ -11,7 +11,7 @@ class Clock {
 }
 function fixture(){
  const clock=new Clock(),sessions:{options:Parameters<ForegroundListener['start']>[0];done:ReturnType<typeof deferred<SessionActionResult[]>>;stops:number}[]=[],screen:boolean[]=[],media:string[]=[],errors:unknown[]=[];
- const controller=new ForegroundSyncController({delay:clock.delay,createListener:()=>{const done=deferred<SessionActionResult[]>();let row:typeof sessions[number];return {start:async options=>{row={options,done,stops:0};sessions.push(row);return done.result;},stop:()=>{row.stops++;done.reject(new Error('stopped'));}};},keepScreenOn:v=>{screen.push(v);},acquireMedia:owner=>media.push('acquire:'+owner),releaseMedia:owner=>media.push('release:'+owner),onError:e=>errors.push(e)});
+ const controller=new ForegroundSyncController({delay:clock.delay,createListener:()=>{const done=deferred<SessionActionResult[]>();let row:typeof sessions[number];return {start:async options=>{row={options,done,stops:0};sessions.push(row);return done.result;},stop:()=>{row.stops++;done.reject(new Error('stopped'));}};},keepScreenOn:v=>{screen.push(v);},acquireMedia:owner=>media.push('acquire:'+owner),releaseMedia:owner=>media.push('release:'+owner),onError:e=>{errors.push(e);}});
  return {controller,clock,sessions,screen,media,errors,peer:(i:number)=>sessions[i]!.options.onPeer?.({remoteName:'phone',remoteAddress:'test'})};
 }
 test('all native foreground conditions gate listening and brief pauses preserve a listener',async()=>{
@@ -49,6 +49,6 @@ test('resume during stopping waits for old session cleanup before creating its r
 
 test('an unexpected listener factory failure does not spin an unbounded restart loop',async()=>{
  const clock=new Clock(),errors:unknown[]=[];let calls=0;
- const controller=new ForegroundSyncController({delay:clock.delay,createListener:()=>{calls++;throw new Error('factory failed');},keepScreenOn:()=>{},acquireMedia:()=>{},releaseMedia:()=>{},onError:e=>errors.push(e)});
+ const controller=new ForegroundSyncController({delay:clock.delay,createListener:()=>{calls++;throw new Error('factory failed');},keepScreenOn:()=>{},acquireMedia:()=>{},releaseMedia:()=>{},onError:e=>{errors.push(e);}});
  controller.update(enabled);await flush();expect(calls).toBe(1);expect(errors).toHaveLength(1);await expect(controller.dispose()).resolves.toBeUndefined();
 });

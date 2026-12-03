@@ -10,14 +10,14 @@ class Clock {
  delay=(ms:number)=>{const d=deferred<void>(),row={at:this.now+ms,cancelled:false,finish:()=>d.resolve()};this.timers.push(row);return {result:d.result,cancel:()=>{row.cancelled=true;d.reject(new Error('cancelled'));}};};
  async advance(ms:number){const end=this.now+ms;while(true){this.timers.sort((a,b)=>a.at-b.at);const next=this.timers.find(t=>!t.cancelled&&t.at<=end);if(!next)break;this.timers.splice(this.timers.indexOf(next),1);this.now=next.at;next.finish();await flush();}this.now=end;await flush();}
 }
-function fixture(){
+function fixture(options?:import("../../src/sync/session").LibrarySessionOptions){
  const clock=new Clock(),repository=deferred<LibrarySessionRepository>(),repo={} as LibrarySessionRepository;
  const sessions:{options:Parameters<ApplicationSyncListener['start']>[0];done:ReturnType<typeof deferred<SessionActionResult[]>>;stops:number}[]=[],resources:string[]=[],errors:unknown[]=[],states:string[]=[];
  let life='active',lifecycleHandler:((state:string)=>void)|undefined,displayHandler:((state:DisplayPowerState)=>void)|undefined,changes=0;
  let screen:DisplayPowerState={interactive:true,resumed:true,applied:false,windowKeepScreenOn:false,owners:[]};
  const radio={available:true,enabled:true,permission:'granted'};
  const ports:ApplicationForegroundPorts={repository:()=>repository.result,createListener:r=>{expect(r).toBe(repo);const done=deferred<SessionActionResult[]>();let row:typeof sessions[number];return {start:async options=>{row={options,done,stops:0};sessions.push(row);options.onListening?.();return done.result;},stop:()=>{row.stops++;done.reject(new Error('stopped'));}};},lifecycle:()=>life,onLifecycle:fn=>{lifecycleHandler=fn;return ()=>{lifecycleHandler=undefined;};},display:{state:async()=>screen,onChange:fn=>{displayHandler=fn;return ()=>{displayHandler=undefined;};},keepAwake:async(owner,on)=>{resources.push('screen:'+owner+':'+on);}},radio:{status:async()=>({...radio})},silence:{setEnabled:async on=>{resources.push('enabled:'+on);},lease:async(owner,on)=>{resources.push('lease:'+owner+':'+on);}},delay:clock.delay,onError:e=>errors.push(e),onState:s=>states.push(s),onLibraryChanged:()=>changes++};
- const runtime=new ApplicationForegroundSync(ports);
+ const runtime=new ApplicationForegroundSync(ports,options);
  return {clock,repository,repo,runtime,ports,sessions,resources,errors,states,changes:()=>changes,subscriptions:()=>Number(!!lifecycleHandler)+Number(!!displayHandler),lifecycle:(value:string)=>{life=value;screen={...screen,resumed:value==='active'};lifecycleHandler?.(value);},screen:(interactive:boolean)=>{screen={...screen,interactive};displayHandler?.(screen);},radio,peer:()=>sessions.at(-1)!.options.onPeer?.({remoteName:'phone',remoteAddress:'fixture'})};
 }
 test('application waits for its durable repository and stops idle listening after lifecycle grace',async()=>{
@@ -88,4 +88,27 @@ test('BLE v2 only confirmed actual library application notifies; probes and unch
   {request:{action:'syncLlmTokenUsage'},response:{stats:{applied:1}},libraryApplied:false},
  ])completed({...value,ack:null});expect(f.changes()).toBe(0);
  const applied:SessionActionResult={request:{action:'syncLibrary',phase:'manifest'},response:{stats:{applied:1}},libraryApplied:true,ack:{success:true,applied:true,phase:'applied',message:''}};completed(applied);expect(f.changes()).toBe(0);f.sessions[0]!.options.onSessionClosed?.([applied]);expect(f.changes()).toBe(1);await f.runtime.dispose();
+});
+
+test('an accepted socket without an operation ID cannot exhaust an earlier operation',async()=>{
+ const {libraryProgressSnapshot,updateTransferProgress,updateLibraryProgress}=await import('../../src/sync/progress');
+ const f=fixture({onTransferEvent:updateTransferProgress}),operationId='unidentified-socket';
+ f.repository.resolve(f.repo);await f.runtime.ready;
+ const breakLink=async(id?:string,sessionId=1000)=>{
+  f.peer();
+  if(id)f.sessions.at(-1)!.options.onTransferEvent?.({operationId:id,sessionId,action:'syncLibrary',phase:'probe',bytes:0,items:0});
+  f.sessions.at(-1)!.done.reject(Error('EOF'));await flush();await f.clock.advance(500);
+ };
+ try{
+  await breakLink(operationId);
+  await breakLink();
+  await breakLink();
+  expect(libraryProgressSnapshot()).toMatchObject({operationId,stage:'reconnecting'});
+  await breakLink(operationId,1001);
+  expect(f.runtime.state).not.toBe('failed');
+  await breakLink(operationId,1002);
+  expect(libraryProgressSnapshot().message).toBe('10 秒内同步连接断开 3 次');
+  const count=f.sessions.length;await f.clock.advance(1000);
+  expect(f.sessions).toHaveLength(count);
+ }finally{await f.runtime.dispose();updateLibraryProgress({phase:'cursor'});updateLibraryProgress({phase:'complete'});}
 });

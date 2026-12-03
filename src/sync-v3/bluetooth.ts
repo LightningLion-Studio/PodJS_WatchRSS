@@ -5,6 +5,7 @@ import {cid, crc32, manifestIndex, maxRecordSize, readHeader} from './wrc3';
 export const bluetoothCapability = {version: 3, framing: 'WRB3', maxChunkWireBytes: maxRecordSize} as const;
 export const enum FrameType { Control = 1, Chunk = 2, Ack = 3 }
 const frameHeader = 16;
+const maxControlBytes = 4096;
 type Auth = {keyVersion: number; sessionId: string; selfDeviceId: string; peerDeviceId: string; selfNonce: string; peerNonce: string};
 export async function btProof(ctx: Context, auth: Auth) {
   if (![auth.sessionId, auth.selfNonce, auth.peerNonce].every(id => hexId.test(id)) ||
@@ -27,10 +28,10 @@ export function encodeFrame(frame: Frame) {
   decodeHeader(header);
   return concat(header, frame.payload);
 }
-export function decodeHeader(header: Uint8Array) {
+export function decodeHeader(header: Uint8Array, strictControl = false) {
   if (header.length !== frameHeader || view(header).getUint32(0) !== 0x57524233 || header[5] > 1) throw Error('invalid_wrb3');
   const type = header[4], data = view(header), size = data.getUint32(8);
-  if (!(type === FrameType.Control && size <= 262144 || type === FrameType.Chunk && size >= 116 &&
+  if (!(type === FrameType.Control && size <= (strictControl ? maxControlBytes : 262144) || type === FrameType.Chunk && size >= 116 &&
       size <= 36 + maxRecordSize || type === FrameType.Ack && size === 16)) throw Error('invalid_wrb3');
   return {type, flags: header[5], streamId: data.getUint16(6), size, crc: data.getUint32(12)};
 }
@@ -55,11 +56,11 @@ async function readExact(io: FrameIO, size: number, deadline: number, eofAllowed
   }
   return data;
 }
-async function receive(io: FrameIO, eofAllowed = false) {
+async function receive(io: FrameIO, eofAllowed = false, strictControl = false) {
   const deadline = Date.now() + 120_000;
   const bytes = await readExact(io, frameHeader, deadline, eofAllowed);
   if (!bytes) return null;
-  const header = decodeHeader(bytes);
+  const header = decodeHeader(bytes, strictControl);
   const payload = (await readExact(io, header.size, deadline))!;
   return {...header, payload, crcValid: crc32(payload) === header.crc};
 }
@@ -80,13 +81,13 @@ export async function haveChunks(cache: BlockCache, blobId: string, count: numbe
   return b64url(bitmap);
 }
 function controlPayload(frame: Awaited<ReturnType<typeof receive>>) {
-  if (!frame?.crcValid || frame.type !== FrameType.Control || frame.payload.length > 4096) throw Error('invalid_wrb3');
+  if (!frame?.crcValid || frame.type !== FrameType.Control || frame.payload.length > maxControlBytes) throw Error('invalid_wrb3');
   return JSON.parse(text(frame.payload));
 }
 
-export async function receiveWrb3(io: FrameIO, ctx: Context, watchDeviceId: string, cache: BlockCache) {
+export async function receiveWrb3(io: FrameIO, ctx: Context, watchDeviceId: string, cache: BlockCache, progress?: (bytes:number,items:number)=>void, strictControl = false) {
   try {
-    const first = await receive(io);
+    const first = await receive(io, false, strictControl);
     const hello = controlPayload(first);
     if (hello.action !== 'AUTH_HELLO' || hello.accountId !== ctx.accountId ||
         !Number.isInteger(hello.keyVersion) || !hexId.test(hello.sessionId) || !hexId.test(hello.nonce)) {
@@ -98,7 +99,7 @@ export async function receiveWrb3(io: FrameIO, ctx: Context, watchDeviceId: stri
     const watchProof = await btProof(ctx, auth);
     await control(io, first!.streamId, {action: 'AUTH_HELLO', accountId: ctx.accountId, deviceId: watchDeviceId,
       keyVersion: auth.keyVersion, sessionId: auth.sessionId, nonce: watchNonce});
-    const phone = controlPayload(await receive(io));
+    const phone = controlPayload(await receive(io, false, strictControl));
     const expected = await btProof(ctx, {...auth, selfDeviceId: auth.peerDeviceId, peerDeviceId: auth.selfDeviceId,
       selfNonce: auth.peerNonce, peerNonce: auth.selfNonce});
     if (phone.action !== 'AUTH_PROOF' || typeof phone.proof !== 'string' ||
@@ -106,14 +107,23 @@ export async function receiveWrb3(io: FrameIO, ctx: Context, watchDeviceId: stri
     await control(io, first!.streamId, {action: 'AUTH_PROOF', proof: b64url(watchProof)});
     const transfers = new Map<number, {blobId: string; count: number; range: [number, number]; transferId?: number; acked: Set<number>}>();
     for (;;) {
-      const frame = await receive(io, true);
-      if (!frame) return;
+      const frame = await receive(io, true, strictControl);
+      if (!frame) {
+        if (strictControl && transfers.size) throw Error('incomplete_wrb3');
+        return;
+      }
       if (frame.type === FrameType.Control) {
         const request = controlPayload(frame);
         if (request.action !== 'v3.haveChunks' || (!transfers.has(frame.streamId) && transfers.size >= 4)) throw Error('invalid_wrb3');
         const {blobId, chunkCount, wantRange} = request;
         const presentBitmap = await haveChunks(cache, blobId, chunkCount, wantRange);
-        transfers.set(frame.streamId, {blobId, count: chunkCount, range: wantRange, acked: new Set()});
+        if(strictControl){
+          const bitmap=unb64url(presentBitmap);
+          let missing=false;
+          for(let index=wantRange[0];index<=wantRange[1];index++)if(!(bitmap[index>>>3]! & (1<<(index&7)))){missing=true;break;}
+          if(!missing)transfers.delete(frame.streamId);
+          else transfers.set(frame.streamId, {blobId, count: chunkCount, range: wantRange, acked: new Set()});
+        }else transfers.set(frame.streamId, {blobId, count: chunkCount, range: wantRange, acked: new Set()});
         await control(io, frame.streamId, {action: 'v3.haveChunksAck', presentBitmap});
         continue;
       }
@@ -142,6 +152,7 @@ export async function receiveWrb3(io: FrameIO, ctx: Context, watchDeviceId: stri
       } else ack[8] = 4;
       ackView.setUint32(12, transfer?.acked.size ?? 0);
       await send(io, {type: FrameType.Ack, flags: frame.flags, streamId: frame.streamId, payload: ack});
+      if (!ack[8]) progress?.(wire.length, 1);
       if (frame.flags & 1 && !ack[8]) transfers.delete(frame.streamId);
     }
   } finally { await io.close(); }

@@ -9,9 +9,9 @@ export function bindWrb3(open: () => Promise<{context: Context; deviceId: string
   const registered: Receiver = async () => {
     const session = await open();
     if (!session || receiver !== registered) return undefined;
-    return async stream => {
+    return async (stream, progress, strictControl) => {
       if (receiver !== registered) throw Error('client_bt_auth_failed');
-      await receiveWrb3(stream, session.context, session.deviceId, session.cache);
+      await receiveWrb3(stream, session.context, session.deviceId, session.cache, progress, strictControl);
     };
   };
   receiver = registered;

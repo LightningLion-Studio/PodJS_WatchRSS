@@ -97,3 +97,20 @@ test('legacy package pulls tolerate malformed and null metadata and respect dele
   }
  }finally{f.sql.close();}
 });
+
+test('legacy book queries missing indices for one package revision and replays installed status',async()=>{
+ const f=await setup();try{
+  await f.action.apply({...f.request('manifest'),books:[{...f.state,contentAvailable:true}]});
+  const {dataBase64,chunkIndex,chunkCount,...descriptor}=f.body(0);
+  const status={...descriptor,phase:'missingChunks'};
+  await f.action.apply(f.body(0));
+  const cold=new BookSyncActions(f.db,f.store);
+  expect((await cold.apply(status)).missing).toEqual(Array.from({length:chunkCount-1},(_,i)=>i+1));
+  expect((await cold.apply({...status,packageSha256:'1'.repeat(64)})).missing).toHaveLength(chunkCount);
+  for(let i=1;i<chunkCount;i++)await cold.apply(f.body(i));
+  expect((await cold.apply(status)).missing).toEqual([]);
+  const version=await cold.apply({...f.request('packageInfo'),bookId:f.state.bookId,fingerprint:f.state.fingerprint});
+  expect(version.packageSha256).toBe(descriptor.packageSha256);
+  await expect(cold.apply({...f.request('pull'),bookId:f.state.bookId,chunkIndex:0,packageSha256:'1'.repeat(64),byteCount:version.byteCount})).rejects.toThrow('book_request_invalid');
+ }finally{f.sql.close();}
+});

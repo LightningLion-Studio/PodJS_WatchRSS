@@ -83,3 +83,24 @@ test('asset-only manifests retain raw preset payloads and real preset updates le
  expect(store.exportManifest().presets.find(p=>p.id===changed.id)).toEqual(changed);
  expect(store.load().records[0]).toEqual(seeded.records[1]);expect(store.load().selection).toEqual(seeded.selection);
 });
+
+test('reader rejects incorrect count and nonfinal chunk length before staging', async () => {
+ const {resources,data}=files();
+ const bytes=new Uint8Array(CHUNK+1);
+ await expect(resources.push(push(bytes.subarray(0,CHUNK),0,3,bytes))).rejects.toThrow('资源分块序号异常');
+ await expect(resources.push(push(bytes.subarray(0,CHUNK-1),0,2,bytes))).rejects.toThrow('资源分块长度异常');
+ expect(data.size).toBe(0);
+});
+
+test('reader queries an exact resource version and returns the durable prefix',async()=>{
+ const {resources,port}=files();
+ const bytes=new Uint8Array(CHUNK+11);
+ const first=push(bytes.subarray(0,CHUNK),0,2,bytes);
+ await resources.push(first);
+ const restarted=new ReaderResources(port);
+ expect(await restarted.missingChunks(first)).toMatchObject({nextIndex:1});
+ expect(await restarted.missingChunks({...first,sha256:'e'.repeat(64)})).toMatchObject({nextIndex:0});
+ await restarted.push(push(bytes.subarray(CHUNK),1,2,bytes));
+ expect(await restarted.missingChunks(first)).toMatchObject({nextIndex:2});
+ await expect(restarted.pull({...first,chunkIndex:1,verifyVersion:true,sha256:'e'.repeat(64)})).rejects.toThrow('资源版本已变化');
+});

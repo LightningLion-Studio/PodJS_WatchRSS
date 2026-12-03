@@ -5,8 +5,10 @@ import {utf8Encode} from '../cloud/types';
 /** Normalize existing local rows before UI/export, without a remote download. */
 export async function normalizeStoredNoteConflicts(db:Pick<SqlDatabase,'query'|'transaction'>){
  if(!(await db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='note_merge_conflicts'")).length)return;
- const rows=await db.query('SELECT * FROM note_merge_conflicts');
  const columns=['note_id','base_markdown','local_markdown','remote_markdown','remote_device_id'];
+ const equal=columns.map(c=>`peer.${c} IS candidate.${c}`).join(' AND ');
+ const rows=await db.query(`SELECT candidate.* FROM note_merge_conflicts candidate WHERE EXISTS(
+  SELECT 1 FROM note_merge_conflicts peer WHERE peer.conflict_id!=candidate.conflict_id AND ${equal})`);
  const groups=new Map<string,typeof rows>();
  for(const row of rows){const k=JSON.stringify(columns.map(c=>row[c]));groups.set(k,[...(groups.get(k)||[]),row]);}
  const statements:{sql:string;params?:SqlParams}[]=[];

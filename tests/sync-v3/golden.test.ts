@@ -293,3 +293,12 @@ test('TV-20 compressed bytes isolate key and nonce', async () => {
   await describe(alternate, expected.alternate);
   expect(text((await openRecord(ctx, alternate)).plain)).toBe(input.plainUtf8);
 });
+
+test('WRB3 rejects a control payload of 4097 bytes from its header alone', () => {
+  const valid = encodeFrame({type: FrameType.Control, flags: 0, streamId: 0, payload: new Uint8Array(4096)});
+  expect(decodeHeader(valid.subarray(0, 16)).size).toBe(4096);
+  const header = valid.slice(0, 16);
+  new DataView(header.buffer).setUint32(8, 4097);
+  expect(decodeHeader(header).size).toBe(4097);
+  expect(() => decodeHeader(header, true)).toThrow('invalid_wrb3');
+});

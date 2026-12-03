@@ -30,8 +30,9 @@ function mergeMarkdown(base:string,local:string,remote:string,rejectTouchingInse
   a.start===a.end&&a.start>=b.start&&a.start<=b.end||
   b.start===b.end&&b.start>=a.start&&b.start<=a.end
  )return null;
- for(const h of [a,b].sort((a,b)=>b.start-a.start))source.splice(h.start,h.end-h.start,...h.replacement);
- return source.join('\n');
+ const [first,second]=a.start<=b.start?[a,b]:[b,a];
+ return source.slice(0,first.start).concat(first.replacement,source.slice(first.end,second.start),
+  second.replacement,source.slice(second.end)).join('\n');
 }
 
 function compareInsertions(a: string[], b: string[]): number {

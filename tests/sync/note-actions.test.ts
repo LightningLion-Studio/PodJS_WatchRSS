@@ -3,7 +3,7 @@ import {Database} from 'bun:sqlite';
 import {MemoRepository} from '../../src/notes/index.ts';
 import {createApplicationActionHandler} from '../../src/sync/application-actions.ts';
 import {parseSyncedNotes} from '../../src/sync/note-actions.ts';
-function fixture(){const raw=new Database(':memory:');const db={query:async(sql:string,p:readonly unknown[]=[])=>raw.query(sql).all(...p as any[]) as Record<string,unknown>[],execute:async(sql:string,p:readonly unknown[]=[])=>{raw.query(sql).run(...p as any[]);},transaction:async(s:{sql:string;params?:readonly unknown[]}[])=>{raw.transaction(()=>{for(const x of s)raw.query(x.sql).run(...(x.params??[]) as any[]);})();}};const repo=new MemoRepository(db,'watch');let changed=0;const handle=createApplicationActionHandler({notes:repo,deviceId:async()=>'watch-id',notesChanged:()=>{changed++;}});return {raw,repo,handle,changes:()=>changed};}
+function fixture(limit=false){const raw=new Database(':memory:');const db={query:async(sql:string,p:readonly unknown[]=[])=>{const rows=raw.query(sql).all(...p as any[]) as Record<string,unknown>[];if(limit&&JSON.stringify(rows).length>512*1024)throw Error("Query result too large; use paging");return rows;},execute:async(sql:string,p:readonly unknown[]=[])=>{raw.query(sql).run(...p as any[]);},transaction:async(s:{sql:string;params?:readonly unknown[]}[])=>{raw.transaction(()=>{for(const x of s)raw.query(x.sql).run(...(x.params??[]) as any[]);})();}};const repo=new MemoRepository(db,'watch');let changed=0;const handle=createApplicationActionHandler({notes:repo,deviceId:async()=>'watch-id',notesChanged:()=>{changed++;}});return {raw,db,repo,handle,changes:()=>changed};}
 const remote=(more:Record<string,unknown>={})=>({noteId:'a',markdown:'# phone',contentHash:'same',baseContentHash:'same',updatedAt:100,...more});
 test('NA-04 BLE preserves divergent saved bodies and applies newer same-body tombstones',async()=>{
  const f=fixture();try{
@@ -58,4 +58,138 @@ test('FIX1 rollback v1 note and tombstone go into the keyed inbox',async()=>{
   const {entry}=await guard.store.legacyChoiceEntry(pending!.inboxKeys[0]!);
   expect(Object.values(JSON.parse(entry.body))).toEqual(expect.arrayContaining([expect.objectContaining(live),expect.objectContaining(deleted)]));
  }finally{f.sql.close();}
+});
+
+test('long Markdown and ancestor resume by encoded bytes and replay a durable object receipt',async()=>{
+ const {NoteParts}=await import('../../src/sync/note-parts');
+ const {createHash}=await import('node:crypto');
+ const f=fixture(true),files=new Map<string,Uint8Array>();
+ const sha=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
+ const port:import('../../src/sync/reader-resources').ReaderResourceFiles={
+  stat:async path=>({file:files.has(path),size:files.get(path)?.length??0}),
+  read:async(path,offset,length)=>files.get(path)!.slice(offset,offset+length),
+  write:async(path,data)=>{files.set(path,data.slice());},
+  append:async(path,data,offset)=>{
+   const prior=files.get(path)!;
+   expect(offset).toBe(prior.length);
+   const bytes=new Uint8Array(offset+data.length);
+   bytes.set(prior);bytes.set(data,offset);files.set(path,bytes);
+  },
+  remove:async path=>{files.delete(path);},
+  truncate:async(path,size)=>{files.set(path,files.get(path)!.slice(0,size));},
+  hash:async path=>({size:files.get(path)!.length,sha256:sha(files.get(path)!)}),
+  digest:async data=>sha(data),
+  commit:async()=>{throw Error('unexpected commit');},
+ };
+ try{
+  const payload={...remote(),markdown:'手表🙂\n'.repeat(170000)+'\u0000',baseMarkdown:'原稿🙂\n'.repeat(100000)};
+  const bytes=Buffer.from(JSON.stringify(payload)), sha256=sha(bytes),chunkBytes=256*1024;
+  expect(bytes.length).toBeGreaterThan(2*1024*1024);
+  let transfer=new NoteParts(f.repo,port);
+  const base={version:1,action:'syncNotes',deviceId:'phone',supportsNotePartsV1:true};
+  const obj={noteId:'a',sha256,totalBytes:bytes.length};
+  const call=(phase:string,extra:Record<string,unknown>={})=>transfer.apply({...base,phase,...extra},'account','watch');
+  const put=(index:number)=>{
+   const part=bytes.subarray(index*chunkBytes,(index+1)*chunkBytes);
+   return call('notePut',{...obj,chunkIndex:index,chunkSha256:sha(part),data:part.toString('base64')});
+  };
+  expect((await call('noteStatus',obj)).nextIndex).toBe(0);
+  await put(0);await put(1);
+  await expect(call('noteApply',obj)).rejects.toThrow('note_parts_incomplete');
+  expect(await f.repo.syncNote('a')).toBeNull();
+  transfer=new NoteParts(new MemoRepository(f.db,'watch'),port);
+  expect((await call('noteStatus',obj)).nextIndex).toBe(2);
+  for(let i=2;i<Math.ceil(bytes.length/chunkBytes);i++)await put(i);
+  const receipt=await call('noteApply',obj);
+  expect(receipt).toMatchObject({committed:true,applied:1,sha256});
+  expect(await call('noteApply',obj)).toEqual(receipt);
+  expect(f.raw.query('SELECT count(*) AS n FROM note_transfer_receipts').get()).toEqual({n:1});
+  const page=await call('notePage',{after:''}),state=(page.noteManifest as Record<string,unknown>[])[0]!;
+  const info=await call('noteInfo',{noteId:'a',stateHash:state.stateHash});
+  const object={noteId:'a',sha256:info.sha256,totalBytes:info.totalBytes};
+  const parts:Buffer[]=[];
+  for(let index=0;index<Math.ceil(Number(info.totalBytes)/chunkBytes);index++){
+   const part=await call('notePull',{...object,chunkIndex:index});
+   expect(Buffer.byteLength(JSON.stringify(part))).toBeLessThan(512*1024);
+   parts.push(Buffer.from(String(part.data),'base64'));
+  }
+  const decoded=JSON.parse(Buffer.concat(parts).toString());
+  expect(decoded.markdown).toBe(payload.markdown);
+  expect(decoded.baseMarkdown).toBe(payload.baseMarkdown);
+  expect((await f.repo.get('a'))?.markdown).toBe(payload.markdown);
+  expect((await f.repo.list())[0]?.plainText.startsWith('手表🙂')).toBe(true);
+  const saved=await f.repo.save({noteId:'a',title:'重新保存',markdown:payload.markdown+'尾'});
+  expect(saved.markdown).toBe(payload.markdown+'尾');
+  expect(saved.baseMarkdown).toBe(payload.baseMarkdown);
+  const folder=await f.repo.createFolder('长备忘录');
+  expect((await f.repo.setPinned('a',true)).pinned).toBe(true);
+  expect((await f.repo.move('a',folder.folderId)).folderId).toBe(folder.folderId);
+
+
+  await call('notesComplete'); // Drop staged bytes before the first receipt.
+  const received=await call('noteReceived',object);
+  expect(received).toMatchObject({committed:true});
+  expect(await call('noteReceived',{...object,sha256:'f'.repeat(64)})).toMatchObject({committed:false,offerMissing:true});
+  await call('notesComplete');
+  transfer=new NoteParts(new MemoRepository(f.db,'watch'),port);
+  expect(await call('noteReceived',object)).toEqual(received);
+  expect(f.raw.query('SELECT count(*) AS n FROM note_transfer_receipts').get()).toEqual({n:3});
+  expect((await f.repo.delete('a')).deleted).toBe(true);
+  expect(await f.repo.get('a')).toBeNull();
+ }finally{f.raw.close();}
+});
+
+
+test('new note phases require an advertised peer capability and preserve the legacy path',async()=>{
+ const {LibrarySyncSession}=await import('../../src/sync/session');
+ const f=fixture();
+ try{
+  const repository={deviceId:async()=>'watch-id'} as import('../../src/sync/session.ts').LibrarySessionRepository;
+  for(const supported of [false,true]){
+   const notePhase={action:'syncNotes',version:1,phase:'notePage',supportsNotePartsV1:true,after:'',deviceId:'phone'};
+   const ack={action:'ack',success:true,applied:true};
+   const incoming=[{action:'syncLibrary',version:14,phase:'probe',supportsNotePartsV1:supported,
+    supportsPersistentSession:true,requestPersistentSession:true,deviceId:'phone'},ack,notePhase,ack,{action:'syncSession',phase:'complete'},ack];
+   const replies:Record<string,unknown>[]=[];
+   const handle=Object.assign(async()=>({success:true,action:'syncNotes',phase:'notePage',noteManifest:[]}),{capabilities:{supportsNotePartsV1:true}});
+   await new LibrarySyncSession({readFrame:async()=>incoming.shift()!,writeFrame:async r=>{replies.push(r);},close:async()=>{}},
+    repository,{handleAction:handle}).run();
+   expect(replies[0]?.supportsNotePartsV1).toBe(supported?true:undefined);
+   expect(replies[1]?.success).toBe(supported);
+  }
+ }finally{f.raw.close();}
+});
+
+test('segmented notes reject a changed account generation before staging or applying',async()=>{
+ const {createApplicationActionHandler}=await import('../../src/sync/application-actions');
+ const {WatchAccountStore}=await import('../../src/account/store');
+ let userId='original';
+ const account=new WatchAccountStore({get:key=>key==='state_json'?JSON.stringify({userId,backendBaseUrl:'https://fixture.invalid',watchDeviceToken:'test'}):null,set:()=>{},remove:()=>{}});
+ const f=fixture();
+ let calls=0;
+ const noteParts={apply:async()=>{calls++;return {success:true};}};
+ const handler=createApplicationActionHandler({notes:f.repo,deviceId:async()=>'watch',notesChanged:()=>{},
+  noteParts:noteParts as unknown as import('../../src/sync/note-parts').NoteParts,
+  accountStore:account,accountBindingHash:()=> 'a'.repeat(64),
+  notePartsAccount:{store:account,intake:async(_account,_device,apply)=>apply(async()=>{})}});
+ const context={session:{}};
+ const request={action:'syncNotes',phase:'noteStatus',supportsNotePartsV1:true};
+ try{
+  expect(await handler.accountBinding!(context)).toMatchObject({bound:true});
+  userId='new-owner';account.invalidate();
+  expect(await handler(request,undefined,context)).toMatchObject({success:false,message:'AUTH_REVOKED'});
+  expect(calls).toBe(0);
+
+  const fresh={session:{}};
+  await handler.accountBinding!(fresh);
+  expect(await handler(request,undefined,fresh)).toEqual({success:true});
+  account.invalidate();
+  expect(await handler({...request,phase:'noteApply'},undefined,fresh)).toMatchObject({success:false,message:'AUTH_REVOKED'});
+  expect(calls).toBe(1);
+  const withAccount=account.withLibraryAccount.bind(account);
+  account.withLibraryAccount=(expected,apply)=>withAccount(expected,async()=>{account.invalidate();return apply();});
+  const crossingLock={session:{}};await handler.accountBinding!(crossingLock);
+  expect(await handler(request,undefined,crossingLock)).toMatchObject({success:false,message:'AUTH_REVOKED'});
+  expect(calls).toBe(1);
+ }finally{f.raw.close();}
 });

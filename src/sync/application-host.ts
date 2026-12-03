@@ -1,3 +1,4 @@
+import {NoteParts} from './note-parts';
 import {openWrb3} from '../sync-v3/bluetooth-binding';
 import {LocalBodyClaims} from '../sync-v2/local-body-claims';
 import {syncHistory} from '../debug/sync-diagnostics-host';
@@ -14,7 +15,7 @@ import {VerifiedChunkStore} from '@podjs/framework/verified-chunk-store';
 import {watchBookSyncAction,watchLegacyTransferIntake,watchLocalTransferIntake} from '../sync-v2/local-transfer-intake';
 import {SYNC_V2_PRODUCT} from '../sync-v2/gate';
 import {secureCallsite} from '../cloud/secure-callsite';
-import {updateLibraryProgress,updateLibraryBytes} from './progress.ts';
+import {watchOperationWait,updateLibraryProgress,updateLibraryBytes,updateTransferProgress,transferInterrupted} from './progress.ts';
 import {foregroundRequestFilter,BluetoothActionPolicy} from './action-policy.ts';
 import {loggedSyncSilence} from '../logs/sync-media.ts';
 import {appLogger} from '../logs/app-logger.ts';
@@ -49,6 +50,7 @@ import {hostIpCrypto} from './ip-crypto-host.ts';
 import {requestPairingPage,setPairingRequestForeground} from '../ui/pairing-request.ts';
 export function startApplicationForegroundSync(){
  let disposed=false,ip:IpSyncController|undefined;
+ const stopOperationWait=watchOperationWait(delay);
  setPairingRequestForeground(lifecycle()==='active');
  const loggedSilence=loggedSyncSilence(silencePlayback);
  const storage={get:(key:string)=>kv.get<string>(key),set:(key:string,value:string)=>kv.set(key,value)};
@@ -61,6 +63,37 @@ export function startApplicationForegroundSync(){
  // With Sync v2 enabled, B2 and C-v1 require guarded peer negotiation.
  const allowLocalLibraryExtensions=()=>!disposed&&lifecycle()==='active'&&hasCapability('data.files.resumable');
  const resume=new ResumeApplicationService({assetHost:<T>(method:string,args:Record<string,unknown>)=>method==='file.read'?fileChunks.readBytes(String(args.path),Number(args.offset),Number(args.maxBytes)) as Promise<T>:hostOperation<T>(method,args).result,store:new ResumeStore(db),chunks:new VerifiedChunkStore(<T>(method:string,args:Record<string,unknown>)=>hostOperation<T>(method,args).result,hasByteBridge()?<T>(method:string,args:Record<string,unknown>,bytes:Uint8Array)=>byteHostOperation<T>(method,args,bytes).result:undefined),account:summaryAccountStore,repository:getLibrarySyncRepository,
+  scopedWork:check=>{
+   const run=async<T>(operation:{result:Promise<T>;cancel(reason?:string):void})=>{
+    const off=check.onCancel?.(()=>operation.cancel('user_back'));
+    try{const result=await operation.result;check();return result;}
+    finally{off?.();}
+   };
+   const host=<T>(method:string,args:Record<string,unknown>)=>{check();return run(hostOperation<T>(method,args));};
+   const bytes=<T>(method:string,args:Record<string,unknown>,data?:Uint8Array)=>{check();return run(byteHostOperation<T>(method,args,data));};
+   const read=async(path:string,offset:number,maxBytes:number)=>{
+    const args={path,offset,maxBytes};
+    if(hasByteBridge())return bytes<{bytes:Uint8Array;size:number}>('file.read',args);
+    const response=await host<{dataBase64:string;size:number}>('file.read',args);
+    return {bytes:base64ToBytes(response.dataBase64),size:response.size};
+   };
+   return {
+    chunks:new VerifiedChunkStore(host,hasByteBridge()?bytes:undefined),
+    assetHost:<T>(method:string,args:Record<string,unknown>)=>method==='file.read'
+     ?read(String(args.path),Number(args.offset),Number(args.maxBytes)) as Promise<T>:host<T>(method,args),
+    transactionChanges:commitGuardedLibrarySession,
+    randomId:async()=>Array.from(base64ToBytes((await host<{bytesBase64:string}>('crypto.random',{bytes:16})).bytesBase64),b=>b.toString(16).padStart(2,'0')).join(''),
+    readFile:async(path,size)=>{
+     const result=new Uint8Array(size);
+     for(let at=0;at<size;){
+      const part=await read(path,at,Math.min(65536,size-at));
+      if(part.size!==size||!part.bytes.length||at+part.bytes.length>size)throw Error('LOCAL_IO');
+      result.set(part.bytes,at);at+=part.bytes.length;
+     }
+     return result;
+    },
+   };
+  },
   intake,localPermission:()=>!SYNC_V2_PRODUCT.syncV2&&allowLocalLibraryExtensions()&&hasCapability('runtime.timer'),
   randomId:async()=>Array.from(base64ToBytes((await hostOperation<{bytesBase64:string}>('crypto.random',{bytes:16}).result).bytesBase64),b=>b.toString(16).padStart(2,'0')).join(''),
   readFile:async(path,size)=>{const result=new Uint8Array(size);for(let at=0;at<size;){const part=await fileChunks.readBytes(path,at,Math.min(65536,size-at)),bytes=part.bytes;if(part.size!==size||!bytes.length||at+bytes.length>size)throw Error('LOCAL_IO');result.set(bytes,at);at+=bytes.length;}return result;},changed:notifyLibraryChanged,
@@ -94,7 +127,7 @@ export function startApplicationForegroundSync(){
    return async()=>{stopped=true;holdCloud();timer?.cancel();await renewal?.catch(()=>{});await claims.release(owner).catch(()=>{});};
   },sessionTransaction:(context,statements)=>commitGuardedLibrarySession(statements,Object.assign(()=>context.checkCancelled?.(),{onCancel:context.onCancel}))}:{}),guardedTransaction:commitGuardedLibraryTransfer,durableTransaction:commitDurableLibraryTransfer,byteBridge:hasByteBridge,store:new BinaryStore(db,commitDurableLibraryTransfer),chunks:binaryChunks,files:binaryFiles,bookExcluded:(kind,limit)=>logConsole.warn('B2 freeze excluded '+kind+' ('+limit+')'),bookWork:advance=>bookFileWork(fileChunks,hostOperation,advance),library:{repository:getLibrarySyncRepository,files:fileChunks},account:summaryAccountStore,deviceId:async()=>(await getLibrarySyncRepository()).deviceId(),randomId:async()=>Array.from(base64ToBytes((await hostOperation<{bytesBase64:string}>('crypto.random',{bytes:16}).result).bytesBase64),b=>b.toString(16).padStart(2,'0')).join(''),now:()=>binaryElapsed,sampleClock:async()=>{const r=await binaryChunks.runtime();if(!r)throw Error('LOCAL_IO');binaryElapsed=Math.max(binaryElapsed,r.elapsedMillis);},sleep:delay,localPermission:allowLocalLibraryExtensions,changed:kind=>kind==='noteAsset'?notifyNotesChanged():notifyLibraryChanged('remote')});
  const bluetoothPolicy=new BluetoothActionPolicy(()=>binary.canSwitch());
- const handleAction=createApplicationActionHandler({legacyIntake,domainVectors:{open:async(peer,profile)=>(await getDomainVectorStore()).open(peer,profile)},books:{apply:applyBooks},requestPairingPage:session=>!disposed&&lifecycle()==='active'?requestPairingPage(session):false,previewReader:request=>handleReaderPreview(request,readerPreviewSession,requestReaderPreviewOpen),readerSync:hasCapability('data.files.chunks')&&hasCapability('crypto.basic')?new ReaderSyncActions(new ReaderPresetStore(),new ReaderResources(hostReaderResourceFiles),notifyReaderPresetsChanged,()=>{readerPreviewSession.refreshResourceTransfer();}):undefined,readTokenUsage:getTokenUsageForSync,readTokenUsagePage:getTokenUsagePageForSync,readSavedLinks:getSavedLinksForSync,readDebugLog:maxChars=>hostAppLogger.pull(maxChars),clearLibrary:context=>clearWatchLibrary({check:context?.checkCancelled,onCancel:context?.onCancel}),notes:memoRepository,deviceId,notesChanged:notifyNotesChanged,accountStore:summaryAccountStore,accountStateRoot:async()=>(await getDomainVectorStore()).accountStateRoot(await readAccountDomainState(await summaryAccountStore.read(),value=>hashJavaText(value,hostArticleBodyCodec))),accountBindingHash:hostArticleBodyCodec.sha256,accountTelemetry,noteAssets:new NoteAssetReceiver({...fileChunks,write:(path,data)=>fileChunks.writeBytes(path,base64ToBytes(data)),append:(path,data,offset)=>fileChunks.appendBytes(path,base64ToBytes(data),offset)},noteAssetFiles)});
+ const handleAction=createApplicationActionHandler({legacyIntake,notePartsAccount:{store:summaryAccountStore,intake},domainVectors:{open:async(peer,profile)=>(await getDomainVectorStore()).open(peer,profile)},books:{apply:applyBooks},requestPairingPage:session=>!disposed&&lifecycle()==='active'?requestPairingPage(session):false,previewReader:request=>handleReaderPreview(request,readerPreviewSession,requestReaderPreviewOpen),readerSync:hasCapability('data.files.chunks')&&hasCapability('crypto.basic')?new ReaderSyncActions(new ReaderPresetStore(),new ReaderResources(hostReaderResourceFiles),notifyReaderPresetsChanged,()=>{readerPreviewSession.refreshResourceTransfer();}):undefined,readTokenUsage:getTokenUsageForSync,readTokenUsagePage:getTokenUsagePageForSync,readSavedLinks:getSavedLinksForSync,readDebugLog:maxChars=>hostAppLogger.pull(maxChars),clearLibrary:context=>clearWatchLibrary({check:context?.checkCancelled,onCancel:context?.onCancel}),notes:memoRepository,noteParts:hasCapability('data.files.chunks')&&hasCapability('crypto.basic')?new NoteParts(memoRepository,hostReaderResourceFiles):undefined,deviceId,notesChanged:notifyNotesChanged,accountStore:summaryAccountStore,accountStateRoot:async()=>(await getDomainVectorStore()).accountStateRoot(await readAccountDomainState(await summaryAccountStore.read(),value=>hashJavaText(value,hostArticleBodyCodec))),accountBindingHash:hostArticleBodyCodec.sha256,accountTelemetry,noteAssets:new NoteAssetReceiver({...fileChunks,write:(path,data)=>fileChunks.writeBytes(path,base64ToBytes(data)),append:(path,data,offset)=>fileChunks.appendBytes(path,base64ToBytes(data),offset)},noteAssetFiles)});
  const diagnosticBookTitle=async(id:string)=>{const row=(await db.query('SELECT state_json FROM sync_books WHERE book_id=?',[id]))[0];return row?JSON.parse(String(row.state_json)).title:null;};
  const watchCapabilities=buildWatchMediaCapabilities(getDisplayMetrics());
  diagnostics.state('bluetooth','starting');
@@ -105,12 +138,12 @@ export function startApplicationForegroundSync(){
   ip=new IpSyncController({repository,canOffer:hasCapability('net.discovery')?async descriptor=>canOfferIpRoutes(descriptor,await discovery.networkSnapshot()):undefined,acquireDescriptor:hasCapability('net.discovery')?()=>acquireIpDescriptor(discovery,delay):undefined,discover:hasCapability('net.discovery')?port=>{
    const operation=discovery.mdns({serviceType:'_watchrss-sync._tcp.',namePrefix:'WatchRSS-',expectedPort:port,windowMs:1500});
    return {cancel:()=>operation.cancel(),result:operation.result.then(({endpoints})=>endpoints.map(endpoint=>({endpointId:'mdns-'+endpoint.address,address:endpoint.address,family:'ipv4',transportKind:'wifiLan' as const,priority:300})))};
-  }:undefined,sockets:webSockets,streams:byteStreams,crypto:hostIpCrypto,delay,mediaLease:async active=>{await displayPower.keepAwake('ip-sync',active);return loggedSilence.lease('ip-sync',active);},onError:error=>{diagnostics.failure('ip');logConsole.warn('WatchRSS IP sync: <redacted>');},onRoute:route=>{diagnostics.state('ip',route?route.endpoint.transportKind:'closed');logConsole.info('WatchRSS IP route: '+(route?route.endpoint.transportKind:'closed'));}},{history:syncHistory,diagnosticBookTitle,resume,onStatus:updateLibraryProgress,onTransferProgress:updateLibraryBytes,filterRequest:foregroundRequestFilter,handleAction,watchCapabilities,acquireSession:()=>localTransferActivity.acquire(),onSessionClosed:results=>{if(results.some(didApplyLibrary))notifyLibraryChanged();},onActionCompleted:result=>{diagnostics.action(String(result.request.action??''),result.response.success===true);if(!disposed)completeRemoteInput(result);}});
+  }:undefined,sockets:webSockets,streams:byteStreams,crypto:hostIpCrypto,delay,mediaLease:async active=>{await displayPower.keepAwake('ip-sync',active);return loggedSilence.lease('ip-sync',active);},onOperationError:transferInterrupted,onError:error=>{diagnostics.failure('ip');logConsole.warn('WatchRSS IP sync: <redacted>');},onRoute:route=>{diagnostics.state('ip',route?route.endpoint.transportKind:'closed');logConsole.info('WatchRSS IP route: '+(route?route.endpoint.transportKind:'closed'));}},{history:syncHistory,diagnosticBookTitle,resume,onStatus:updateLibraryProgress,onTransferProgress:updateLibraryBytes,onTransferEvent:updateTransferProgress,filterRequest:foregroundRequestFilter,handleAction,watchCapabilities,acquireSession:()=>localTransferActivity.acquire(),onSessionClosed:results=>{if(results.some(didApplyLibrary))notifyLibraryChanged();},onActionCompleted:result=>{diagnostics.action(String(result.request.action??''),result.response.success===true);if(!disposed)completeRemoteInput(result);}});
   ip.setActive(lifecycle()==='active');return ip;
  });void ipReady.catch(error=>logConsole.warn('WatchRSS IP initialization: <redacted>'));
  const bluetooth=new ApplicationForegroundSync({acquireConnectionPage:()=>bluetoothPolicy.acquireConnectionPage(),repository:getLibrarySyncRepository,createListener:createRfcommLibraryListener,lifecycle,onLifecycle:onLifecycleChange,display:displayPower,radio:rfcomm,silence:loggedSilence,delay,
   onLibraryChanged:notifyLibraryChanged,onState:state=>{diagnostics.state('bluetooth',state);logConsole.info('WatchRSS foreground sync: '+state);},onError:error=>{diagnostics.failure('bluetooth');logConsole.warn('WatchRSS foreground sync: <redacted>');},
- },{history:syncHistory,diagnosticBookTitle,binary,resume,wrb3:openWrb3,onStatus:updateLibraryProgress,onTransferProgress:updateLibraryBytes,filterRequest:bluetoothPolicy.filterRequest,handleAction,watchCapabilities,acquireSession:()=>localTransferActivity.acquire(),onSessionClosed:results=>{if(results.some(didApplyLibrary))notifyLibraryChanged();},onActionCompleted:result=>{diagnostics.action(String(result.request.action??''),result.response.success===true);if(!disposed)completeRemoteInput(result);},offerIpEndpoint:async descriptor=>(await ipReady)?.offer(descriptor)??false});
+ },{history:syncHistory,diagnosticBookTitle,binary,resume,wrb3:openWrb3,onStatus:updateLibraryProgress,onTransferProgress:updateLibraryBytes,onTransferEvent:updateTransferProgress,filterRequest:bluetoothPolicy.filterRequest,handleAction,watchCapabilities,acquireSession:()=>localTransferActivity.acquire(),onSessionClosed:results=>{if(results.some(didApplyLibrary))notifyLibraryChanged();},onActionCompleted:result=>{diagnostics.action(String(result.request.action??''),result.response.success===true);if(!disposed)completeRemoteInput(result);},offerIpEndpoint:async (descriptor,operationId)=>(await ipReady)?.offer(descriptor,operationId)??false});
  const ready=Promise.all([bluetooth.ready,ipReady]);void ready.catch(()=>{});
  let closing:Promise<void>|undefined;
  return {ready,createDebugBluetooth:()=>{debugGate.require();return new DebugBluetoothSession(debugGate,{acquire:()=>bluetooth.acquireExclusive(),listener:()=>{let inner:ReturnType<typeof createRfcommLibraryListener>|undefined,stopped=false;return {start:async options=>{const repository=await getLibrarySyncRepository();if(stopped)throw Error('Bluetooth sync cancelled');inner=createRfcommLibraryListener(repository);return inner.start({...options,history:syncHistory,diagnosticBookTitle,binary,resume,handleAction,watchCapabilities,acquireSession:()=>localTransferActivity.acquire(),onSessionClosed:results=>{if(results.some(didApplyLibrary))notifyLibraryChanged();}});},stop:()=>{stopped=true;inner?.stop();}};},keepAwake:active=>displayPower.keepAwake('debug-bt-sync',active)});},bluetooth:{acquireConnectionPage:()=>bluetooth.acquireConnectionPage(),get state(){return bluetooth.state;},subscribe:(observer:Parameters<ApplicationForegroundSync['subscribe']>[0])=>bluetooth.subscribe(observer),refresh:()=>bluetooth.refresh()},setMediaEnabled:(enabled:boolean)=>bluetooth.setMediaEnabled(enabled),refresh:()=>{ip?.refresh();return bluetooth.refresh();},dispose:()=>closing??=(async()=>{disposed=true;setPairingRequestForeground(false);clearRemoteInput();stopNetwork();stopLifecycle();await ipReady.catch(()=>{});await Promise.all([ip?.dispose(),bluetooth.dispose(),disposeReaderPreview()]);})()};

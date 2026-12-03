@@ -11,7 +11,7 @@ export interface ForegroundSyncPorts {
  keepScreenOn(active:boolean):void;
  acquireMedia(owner:string):void;
  releaseMedia(owner:string):void;
- onError?(error:unknown):void;
+ onError?(error:unknown,connected?:boolean,operationId?:string):boolean|void;
 }
 const OWNER='rfcomm-bootstrap';
 const empty:ForegroundSyncFacts={resumed:false,interactive:false,exclusive:false,permission:false,enabled:false};
@@ -31,7 +31,7 @@ export class ForegroundSyncController {
  }
  private eligible(){const f=this.facts;return f.resumed&&f.interactive&&!f.exclusive&&f.permission&&f.enabled;}
  private ensure(){if(this.job||this.disposed)return;const job=this.loop();this.job=job;void job.then(()=>{if(this.job===job)this.job=undefined;if(this.desired&&!this.disposed)this.ensure();},error=>{if(this.job===job)this.job=undefined;this.desired=false;this.report(error);});}
- private report(error:unknown){try{this.ports.onError?.(error);}catch{}}
+ private report(error:unknown,connected?:boolean,operationId?:string){try{return this.ports.onError?.(error,connected,operationId);}catch{}}
  private scheduleStop(){
   if(this.transferring||this.stopTimer||this.disposed)return;
   const timer=this.ports.delay(2500);this.stopTimer=timer;
@@ -54,12 +54,12 @@ export class ForegroundSyncController {
  private release(){if(!this.mediaOwned)return;this.mediaOwned=false;this.ports.releaseMedia(OWNER);}
  private async loop(){
   while(this.desired&&!this.disposed){
-   this.transfer(false);this.listenerStopped=false;const listener=this.ports.createListener();this.listener=listener;let failure:unknown;
-   try{await listener.start({...this.options,onPeer:()=>{if(this.disposed)return;this.acquire();this.transfer(true);}});}
+   this.transfer(false);this.listenerStopped=false;const listener=this.ports.createListener();this.listener=listener;let failure:unknown,connected=false,operationId:string|undefined;
+   try{await listener.start({...this.options,onTransferEvent:event=>{operationId=event.operationId;this.options.onTransferEvent?.(event);},onPeer:()=>{if(this.disposed)return;connected=true;this.acquire();this.transfer(true);}});}
    catch(error){failure=error;}
    finally{if(this.listener===listener)this.listener=undefined;this.transfer(false);if(!this.disposed)this.releaseLater();}
    if(failure&&!this.listenerStopped&&this.desired&&!this.disposed){
-    if((failure as {routeHandoff?:boolean}).routeHandoff!==true)this.report(failure);if((failure as {stopAutomaticRecovery?:boolean}).stopAutomaticRecovery===true){this.desired=false;return;}const timer=this.ports.delay(500);this.retryTimer=timer;
+    const stop=(failure as {routeHandoff?:boolean}).routeHandoff!==true&&this.report(failure,connected,operationId)===true;if(stop||(failure as {stopAutomaticRecovery?:boolean}).stopAutomaticRecovery===true){this.desired=false;return;}const timer=this.ports.delay(500);this.retryTimer=timer;
     try{await timer.result;}catch{}finally{if(this.retryTimer===timer)this.retryTimer=undefined;}
    }
    if(!this.eligible())this.scheduleStop();

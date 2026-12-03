@@ -41,8 +41,29 @@ export class BookSyncActions {
    requireThat(Array.isArray(request.states)&&request.states.length<=100&&integer(request.after));for(const state of request.states as unknown[])validateBookReading(state);await protectReading(request.states as BookReading[]);let snapshot=this.pages.get(session);if(!snapshot)await this.store.captureReading(cancel);const applied=await this.store.mergeReadingBatch(request.states as BookReading[],{check:cancel});if(!snapshot){snapshot=await this.store.readingStates(false);this.pages.set(session,snapshot);}const after=request.after as number;requireThat(after<=snapshot.length);const states=snapshot.slice(after,after+100),nextAfter=after+states.length;return {...base,states,nextAfter,hasMore:nextAfter<snapshot.length,applied};
   }
   const id=request.bookId;requireThat(typeof id==='string'&&hex.test(id));
+  if(request.phase==='packageInfo'){
+   const info=await this.store.package(id as string),state=await readStoredBookState(db,id);
+   requireThat(info&&state&&!state.deleted&&state.fingerprint===request.fingerprint);
+   const actual=await this.store.ports.files.hash(info!.path);
+   requireThat(actual.size===info!.size&&actual.sha256===info!.sha256);
+   return {...base,bookId:id,fingerprint:state!.fingerprint,packageSha256:info!.sha256,byteCount:info!.size};
+  }
+  if(request.phase==='missingChunks'){
+   const size=request.byteCount,sha=request.packageSha256,fingerprint=request.fingerprint;
+   requireThat(integer(size,1,BOOK_MAX_PACKAGE_BYTES)&&typeof sha==='string'&&hex.test(sha)&&typeof fingerprint==='string'&&hex.test(fingerprint));
+   const state=await readStoredBookState(db,id);
+   requireThat(state&&!state.deleted&&state.fingerprint===fingerprint);
+   const count=Math.ceil(Number(size)/BOOK_CHUNK_SIZE);
+   const installed=await this.store.package(id as string);
+   if(installed?.sha256===sha&&installed?.size===size)return {...base,bookId:id,packageSha256:sha,byteCount:size,missing:[]};
+   const rows=await querySyncPages(db,'SELECT chunk_index FROM sync_book_parts WHERE book_id=? AND package_sha256=? AND fingerprint=? AND byte_count=? AND chunk_count=? ORDER BY chunk_index',[id,sha,fingerprint,size,count]);
+   const have=new Set(rows.map(row=>Number(row.chunk_index)));
+   const missing=Array.from({length:count},(_,index)=>index).filter(index=>!have.has(index));
+   // Finalization can be interrupted after the last part was stored.
+   return {...base,bookId:id,packageSha256:sha,byteCount:size,missing:missing.length?missing:[count-1]};
+  }
   if(request.phase==='pull'){
-   const info=await this.store.package(id as string);requireThat(info&&integer(request.chunkIndex,0,Math.ceil(info!.size/BOOK_CHUNK_SIZE)-1));const index=request.chunkIndex as number;const state=(await db.query('SELECT fingerprint FROM sync_books WHERE book_id=?',[id]))[0];requireThat(state&&!(await readStoredBookState(db,id))?.deleted);
+   const info=await this.store.package(id as string);requireThat(info&&integer(request.chunkIndex,0,Math.ceil(info!.size/BOOK_CHUNK_SIZE)-1));if(request.packageSha256!==undefined)requireThat(request.packageSha256===info!.sha256&&request.byteCount===info!.size);const index=request.chunkIndex as number;const state=(await db.query('SELECT fingerprint FROM sync_books WHERE book_id=?',[id]))[0];requireThat(state&&!(await readStoredBookState(db,id))?.deleted);
    if(index===0){const actual=await this.store.ports.files.hash(info!.path);requireThat(actual.size===info!.size&&actual.sha256===info!.sha256);}const part=await this.store.ports.files.read(info!.path,index*BOOK_CHUNK_SIZE,Math.min(BOOK_CHUNK_SIZE,info!.size-index*BOOK_CHUNK_SIZE));requireThat(part.size===info!.size&&part.bytes.length===Math.min(BOOK_CHUNK_SIZE,info!.size-index*BOOK_CHUNK_SIZE));return {...base,phase:'body',bookId:id,fingerprint:state!.fingerprint,packageSha256:info!.sha256,byteCount:info!.size,chunkIndex:index,chunkCount:Math.ceil(info!.size/BOOK_CHUNK_SIZE),dataBase64:bytesToBase64(part.bytes)};
   }
   requireThat(request.phase==='body'&&typeof request.packageSha256==='string'&&hex.test(request.packageSha256)&&typeof request.fingerprint==='string'&&hex.test(request.fingerprint)&&integer(request.byteCount,1,BOOK_MAX_PACKAGE_BYTES)&&integer(request.chunkCount,1)&&request.chunkCount===Math.ceil(Number(request.byteCount)/BOOK_CHUNK_SIZE)&&integer(request.chunkIndex,0,Number(request.chunkCount)-1)&&typeof request.dataBase64==='string'&&request.dataBase64.length<=87384);

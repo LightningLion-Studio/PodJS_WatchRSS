@@ -45,7 +45,7 @@ export interface BinaryPorts {
  applied?(kind:ObjectDescriptor['kind']):void;
  reserve(job:Job,objects:readonly ObjectDescriptor[]):Promise<void>;
  now():number;sampleClock?():Promise<void>;
- recovery?:RecoveryRules;
+ operationV1?:boolean;recovery?:RecoveryRules;progress?:(phase:string,bytes:number,items:number,receiptId?:string)=>void;
  diagnostic?(error:unknown):void;
 }
 const nativeObject=(o:ObjectDescriptor):VerifiedObject=>({id:o.objectId,size:o.size,sha256:o.sha256,chunkHashes:o.chunkHashes});
@@ -96,6 +96,7 @@ export class LibraryBinaryConnection {
  private lastLocalUnit=0;
  private networkAt:number;
  private normalClose=false;
+ private awaitingOperationReceipt=false;
  private readonly settled=new Map<string,'COMPLETE'|'CANCELLED'>();
  private sourceWork?:Promise<void>;
  private preparedSource?:BinarySourcePlan;
@@ -145,7 +146,7 @@ export class LibraryBinaryConnection {
      if(settled){
       for(const {pending,disposition} of settled){
        const d=this.sourceDescriptions.get(this.send.job.jobId)?.[pending.objectSlot];if(!d)fail('OBJECT_CONFLICT');
-       if(disposition===1)this.ports.recovery?.confirm('STAGED','watchToPhone:'+d.objectId+':'+pending.chunkIndex);
+       if(disposition===1)this.confirm('STAGED','watchToPhone:'+d.objectId+':'+pending.chunkIndex);
       }
       this.backoff.reset();this.wakeData();
      }
@@ -210,9 +211,18 @@ export class LibraryBinaryConnection {
      try{await this.io.native!.bind([{requestId:r.requestId,requestDigest:r.requestDigest}]);}
      catch(error){const conflict=resumeError(error);await this.write(this.reply(r,null,r.epoch,conflict));throw conflict;}
     }
+    if(r.phase==='missing'&&r.payload!.operationReceipt===true){await this.receiveOperationReceipt(r);continue;}
     if(r.phase==='missing'&&r.payload!.limit===0){
      if(this.incomingHeartbeatBusy)fail('FLOW_CONTROL_VIOLATION');this.incomingHeartbeatBusy=true;
      void this.answerHeartbeat(r).catch(e=>this.close(e)).finally(()=>{this.incomingHeartbeatBusy=false;});continue;
+    }
+    if(r.phase==='cancel'&&r.payload!.reason==='OPERATION_PAUSE'){
+     if(!this.ports.operationV1)fail('CAPABILITY_MISMATCH');
+     const active=[this.receive?.job,this.send?.job].find(job=>job?.jobId===r.jobId);
+     if(!active||active.planDigest!==r.planDigest||active.epoch!==r.epoch)fail('STALE_EPOCH');
+     if(active===this.receive?.job)this.checkReceiveBinding(r);
+     await this.close(new ResumeError('USER_CANCELLED'));
+     continue;
     }
     if(r.phase==='cancel'&&r.payload!.reason==='USER_CANCEL'){
      const j=this.receive?.job;
@@ -240,7 +250,7 @@ export class LibraryBinaryConnection {
     for(const event of durable){
      const o=receive.index?.at(Math.floor(event/256)),chunk=event%256;
      if(o&&o.chunkHashes[chunk]){
-      this.ports.recovery?.confirm('STAGED','phoneToWatch:'+o.objectId+':'+chunk);
+      this.confirm('STAGED','phoneToWatch:'+o.objectId+':'+chunk);
       affected.add(o);
      }
     }
@@ -258,6 +268,19 @@ export class LibraryBinaryConnection {
   // The Android host rejects a cancelled delay when the round enters its terminal drain.
   if(!this.stopped&&!this.normalClose)return this.close(error);
  });}
+ private async receiveOperationReceipt(r:Envelope){
+  if(!this.ports.operationV1)fail('CAPABILITY_MISMATCH');
+  const job=await this.ports.authorize(async()=>{
+   const jobs=await Promise.all(this.bindings.map(b=>this.ports.store.job(this.scope,b.jobId)));
+   const job=jobs.find(j=>j?.jobId===r.jobId);
+   if(!job||job.planDigest!==r.planDigest||job.epoch!==r.epoch||job.connectionId!==this.ports.connectionId)fail('STALE_EPOCH');
+   if(jobs.some(j=>j?.state!=='COMPLETE'))fail('BUSINESS_REJECTED');
+   return job;
+  });
+  this.normalClose=true;
+  this.ports.progress?.('routeReceived',0,0,D('wrss.library-binary.v2/operation-route',this.bindings.flatMap(b=>[b.direction,...b.selection.kinds.map(k=>k.kind).sort()])));
+  await this.write(this.reply(r,{state:job.state,nextManifestPage:job.nextPage,expiresAtMillis:job.expiresAt,completion:job.completion,items:[],next:null,done:true},job.epoch));
+ }
  private async answerHeartbeat(r:Envelope){
   try{
    this.check();
@@ -328,13 +351,20 @@ export class LibraryBinaryConnection {
   if(finalState==='CANCELLED')this.settled.set(r.jobId!,'CANCELLED');
   if(finalState)await this.finishIfTerminal(true);
  }
+ private confirm(kind:'STAGED'|'APPLIED'|'COMPLETE',key:string){
+  const fresh=this.ports.recovery?.confirm(kind,key)??true;
+  if(fresh)this.ports.progress?.(kind==='STAGED'?'receiving':'applied',0,1);
+  return fresh;
+ }
  private finishIfTerminal(allowCancelled=false){
   if(!this.bindings.length||!this.bindings.every(b=>this.settled.has(b.jobId)))return;
-  if(this.stopped||this.cancelling||this.normalClose)return;
+  if(this.stopped||this.cancelling||this.normalClose||this.awaitingOperationReceipt)return;
   const cancelled=this.bindings.some(b=>this.settled.get(b.jobId)==='CANCELLED');
   if(cancelled&&!allowCancelled)return;
-  this.normalClose=true;
+  this.awaitingOperationReceipt=!!this.ports.operationV1&&!cancelled;
+  this.normalClose=!this.awaitingOperationReceipt;
   if(cancelled)return this.close();
+  this.ports.progress?.('durableComplete',0,0);
   // Let the phone persist its completion and drain its writer before it closes RFCOMM.
   this.heartbeatTimer?.cancel();
   const timer=this.ports.sleep(30000);
@@ -454,7 +484,7 @@ export class LibraryBinaryConnection {
     check();
     await this.ports.store.commitChunks(j,peer,group.map(chunk=>this.chunkRequest(j,chunk)));
     check();this.workUnit();
-    for(const {object,header,disposition} of group)if(disposition===1)this.ports.recovery?.confirm('STAGED','phoneToWatch:'+object.objectId+':'+header.chunkIndex);
+    for(const {object,header,disposition} of group)if(disposition===1)this.confirm('STAGED','phoneToWatch:'+object.objectId+':'+header.chunkIndex);
    })),
    ack:(ack,started)=>writeReply(ack,started),
    negative:(header,error,started)=>{
@@ -520,7 +550,7 @@ export class LibraryBinaryConnection {
     result=await this.ports.store.complete(j,r,this.ports.phoneDeviceId,p,this.guardedCommit(stamp,j)) as unknown as Row;if(released){
     let clean=true;
     try{await this.ports.cleanupCompleted?.(j);}catch(e){clean=false;this.ports.diagnostic?.(e);}
-    if(clean)await this.ports.store.db.transaction([this.ports.store.guard(j),{sql:'DELETE FROM library_binary_peaks WHERE scope=? AND job_id=?',params:[j.scope,j.jobId]}]);}this.ports.recovery?.confirm('COMPLETE','phoneToWatch:'+j.description.objectsRoot);break;
+    if(clean)await this.ports.store.db.transaction([this.ports.store.guard(j),{sql:'DELETE FROM library_binary_peaks WHERE scope=? AND job_id=?',params:[j.scope,j.jobId]}]);}this.confirm('COMPLETE','phoneToWatch:'+j.description.objectsRoot);break;
    }
    case 'cancel':result=await this.ports.store.cancel(j,r,this.ports.phoneDeviceId,this.guardedCommit(stamp,j)??(this.io.native?this.ports.durableTransaction:undefined));if(j.lease&&j.state!=='COMPLETE'){await this.ports.chunks.revokeWrites(j.lease as unknown as ObjectLease);for(const id of this.activeReceive){const o=await this.ports.store.object(j,id);await this.ports.chunks.release(j.lease as unknown as ObjectLease,nativeObject(o.descriptor),false);this.workUnit();}this.activeReceive.clear();}break;
    default:fail();
@@ -728,7 +758,7 @@ export class LibraryBinaryConnection {
   else await apply();
   this.check();
   const saved=await this.ports.store.object(j,o.descriptor.objectId);if(!saved.receipt)fail('RECEIPT_CONFLICT');
-  this.ports.recovery?.confirm('APPLIED','phoneToWatch:'+o.descriptor.objectId);
+  this.confirm('APPLIED','phoneToWatch:'+o.descriptor.objectId);
   this.ports.applied?.(o.descriptor.kind);
   await this.cleanupApplied(j,o.descriptor);
   return {state:'APPLIED',receipt:saved.receipt};
@@ -780,7 +810,7 @@ export class LibraryBinaryConnection {
     for(const entry of result.staged){
      const [slot,index]=entry.split(':').map(Number);
      const d=source.objects[slot!];if(!d||d.chunkHashes[index!]===undefined)fail('INVALID_FRAME');
-     this.ports.recovery?.confirm('STAGED','watchToPhone:'+d.objectId+':'+index);
+     this.confirm('STAGED','watchToPhone:'+d.objectId+':'+index);
     }
     if(result.error)throw new ResumeError(result.error);
    }catch(error){
@@ -905,7 +935,7 @@ export class LibraryBinaryConnection {
     const entry=observed.get(d.objectId);if(!entry)fail('RECEIPT_CONFLICT');return entry;
    }));
    for(const d of active){
-    const result=(await this.request('apply',b.jobId,plan,epoch,{objectId:d.objectId})).result!,receipt=result.receipt as unknown as AppliedReceipt;this.validateReceipt(receipt,b.jobId,plan,d.objectId);this.ports.recovery?.confirm('APPLIED','watchToPhone:'+d.objectId);await this.ports.store.touch(local);applied.set(d.objectId,receipt);
+    const result=(await this.request('apply',b.jobId,plan,epoch,{objectId:d.objectId})).result!,receipt=result.receipt as unknown as AppliedReceipt;this.validateReceipt(receipt,b.jobId,plan,d.objectId);this.confirm('APPLIED','watchToPhone:'+d.objectId);await this.ports.store.touch(local);applied.set(d.objectId,receipt);
    }
   }
   const root=receiptsRoot(source.objects.map(d=>applied.get(d.objectId)!));const done=(await this.request('complete',b.jobId,plan,epoch,{objectCount:p.objectCount,receiptsRoot:root,ackToInclusive:p.watchSnapshot.toInclusive})).result as unknown as Completion;if(done.receiptsRoot!==root)fail('RECEIPT_CONFLICT');await this.acceptCompletion(local,done);
@@ -934,5 +964,5 @@ export class LibraryBinaryConnection {
   }
  }
  private validateReceipt(r:AppliedReceipt,job:string,plan:string,id:string){exact(r,['jobId','planDigest','objectId','applyRequestId','applyRequestDigest','receiverDeviceId','resultDigest','outcome']);if(r.jobId!==job||r.planDigest!==plan||r.objectId!==id||r.receiverDeviceId!==this.ports.phoneDeviceId||!['merged','retainedLocal','alreadyPresent'].includes(r.outcome)||r.resultDigest!==D('wrss.library-binary.v2/applied',[r.jobId,r.planDigest,r.objectId,hex(r.applyRequestId,32),hex(r.applyRequestDigest),r.receiverDeviceId,r.outcome]))fail('RECEIPT_CONFLICT');}
- private async acceptCompletion(j:Job,c:Completion){if(!c||c.state!=='COMPLETE'||c.objectCount!==j.description.objectCount||c.ackToInclusive!==j.description.watchSnapshot.toInclusive||c.completionDigest!==completion(j.jobId,j.planDigest,c.objectCount,c.receiptsRoot,c.ackToInclusive).completionDigest)fail('RECEIPT_CONFLICT');await this.ports.authorize(()=>this.ports.store.exclusive(async()=>{const latest=await this.ports.store.job(j.scope,j.jobId);if(!latest||latest.connectionId!==this.ports.connectionId||latest.epoch!==j.epoch)fail('STALE_EPOCH');const stamp=await this.guardedStamp(latest);await (this.guardedCommit(stamp)??(statements=>this.ports.store.db.transaction(statements)))([this.ports.store.guard(j),{sql:"UPDATE library_binary_jobs SET state='COMPLETE',completion=? WHERE scope=? AND job_id=?",params:[JSON.stringify(c),j.scope,j.jobId]},{sql:'INSERT OR REPLACE INTO library_binary_peer_ack VALUES(?,?,?)',params:[j.scope,j.jobId,JSON.stringify(c)]},{sql:'DELETE FROM library_binary_reservations WHERE scope=? AND job_id=?',params:[j.scope,j.jobId]}]);}));this.settled.set(j.jobId,'COMPLETE');this.ports.recovery?.confirm('COMPLETE','watchToPhone:'+j.description.objectsRoot);}
+ private async acceptCompletion(j:Job,c:Completion){if(!c||c.state!=='COMPLETE'||c.objectCount!==j.description.objectCount||c.ackToInclusive!==j.description.watchSnapshot.toInclusive||c.completionDigest!==completion(j.jobId,j.planDigest,c.objectCount,c.receiptsRoot,c.ackToInclusive).completionDigest)fail('RECEIPT_CONFLICT');await this.ports.authorize(()=>this.ports.store.exclusive(async()=>{const latest=await this.ports.store.job(j.scope,j.jobId);if(!latest||latest.connectionId!==this.ports.connectionId||latest.epoch!==j.epoch)fail('STALE_EPOCH');const stamp=await this.guardedStamp(latest);await (this.guardedCommit(stamp)??(statements=>this.ports.store.db.transaction(statements)))([this.ports.store.guard(j),{sql:"UPDATE library_binary_jobs SET state='COMPLETE',completion=? WHERE scope=? AND job_id=?",params:[JSON.stringify(c),j.scope,j.jobId]},{sql:'INSERT OR REPLACE INTO library_binary_peer_ack VALUES(?,?,?)',params:[j.scope,j.jobId,JSON.stringify(c)]},{sql:'DELETE FROM library_binary_reservations WHERE scope=? AND job_id=?',params:[j.scope,j.jobId]}]);}));this.settled.set(j.jobId,'COMPLETE');this.confirm('COMPLETE','watchToPhone:'+j.description.objectsRoot);}
 }

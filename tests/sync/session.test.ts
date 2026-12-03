@@ -194,3 +194,87 @@ for(const rollback of [false,true])test('FIX2 v1 applied ACK is fenced by rollba
   expect(result[0]?.libraryApplied).toBe(!rollback);expect(rows).toMatchObject(rollback?[]:[{last_remote_seq_applied:3}]);
  }finally{f.sql.close();}
 });
+
+test('negotiated probe release does not complete an operation, while abort publishes a terminal event', async()=>{
+ const ack={action:'ack',success:true,applied:true};
+ const id='00000000-0000-0000-0000-000000000001';
+ for(const phase of ['complete','abort']){
+  const events:import('../../src/sync/session').SessionTransferEvent[]=[];
+  const frames=[{action:'syncLibrary',phase:'probe',version:14,deviceId:'phone',syncOperationId:id,
+    requestPersistentSession:true,supportsPersistentSession:true},ack,{action:'syncSession',phase},...(phase==='complete'?[ack]:[])];
+  const repository={deviceId:async()=>'watch'} as LibrarySessionRepository;
+  await new LibrarySyncSession({readFrame:async()=>{const frame=frames.shift();if(!frame)throw Error('EOF');return frame;},writeFrame:async()=>{},close:async()=>{}},
+   repository,{onTransferEvent:event=>events.push(event)}).run();
+  expect(events[0]).toMatchObject({operationId:id,phase:'probe',terminal:false});
+  expect(events.filter(event=>event.terminal).map(event=>event.phase)).toEqual(phase==='abort'?['cancelled']:[]);
+ }
+});
+
+test('a negotiated B2 pause ends the operation with cancellation',async()=>{
+ const operationId='00000000-0000-0000-0000-000000000001';
+ const events:import('../../src/sync/session').SessionTransferEvent[]=[];
+ const repository={deviceId:async()=>'watch'} as LibrarySessionRepository;
+ await new LibrarySyncSession({
+  readFrame:async()=>({action:'syncLibraryBinary',phase:'switch'}),writeFrame:async()=>{},close:async()=>{},
+ },repository,{
+  initialOperationId:operationId,onTransferEvent:event=>events.push(event),
+  binary:{probe:async()=>({}),accountConfirmed:async()=>{},run:async()=>{
+   throw Object.assign(new Error('USER_CANCELLED'),{code:'USER_CANCELLED'});
+  }},
+ }).run();
+ expect(events.at(-1)).toMatchObject({operationId,action:'syncLibraryBinary',phase:'cancelled',terminal:true});
+});
+
+test('the legacy resume close gives IP ownership back without closing its transport',async()=>{
+ const repository={deviceId:async()=>'watch'} as LibrarySessionRepository;
+ for(const negotiated of [false,true]){
+  const closes:(string|undefined)[]=[];
+  await new LibrarySyncSession({
+   readFrame:async()=>({action:'syncLibraryResume',version:1}),writeFrame:async()=>{},
+   close:async reason=>{closes.push(reason);},
+  },repository,{
+   initialOperationId:negotiated?'00000000-0000-0000-0000-000000000002':undefined,
+   resume:{probe:async()=>({}),accountConfirmed:async()=>{},run:async(_,connection)=>connection.close()},
+  }).run();
+  expect(closes).toEqual([negotiated?'transfer':undefined]);
+ }
+});
+
+test('the B2 handoff retains its route count when the session-control ACK is lost',async()=>{
+ const op='00000000-0000-0000-0000-000000000003';
+ const events:import('../../src/sync/session').SessionTransferEvent[]=[];
+ const frames=[
+  {action:'syncLibrary',phase:'probe',version:14,deviceId:'phone',syncOperationId:op,supportsPersistentSession:true,requestPersistentSession:true},
+  {action:'ack',success:true,applied:true},
+  {action:'syncSession',phase:'complete',operationResult:'applied',pendingBinaryRoutes:2},
+ ];
+ await new LibrarySyncSession({
+  readFrame:async()=>{const frame=frames.shift();if(!frame)throw Error('EOF');return frame;},
+  writeFrame:async()=>{},close:async()=>{},
+ },{deviceId:async()=>'watch'} as LibrarySessionRepository,{onTransferEvent:event=>events.push(event)}).run();
+ expect(events.at(-1)).toMatchObject({operationId:op,phase:'handoff:2',terminal:false});
+});
+
+test('an oversized manifest ends the identified operation and releases its probe watchdog',async()=>{
+ const {libraryProgressSnapshot,updateTransferProgress,watchOperationWait,updateLibraryProgress}=await import('../../src/sync/progress');
+ updateLibraryProgress({phase:'cursor'});updateLibraryProgress({phase:'complete'});
+ const operationId='11111111-1111-1111-1111-111111111111';
+ const frames=[
+  {version:14,action:'syncLibrary',phase:'probe',deviceId:'phone',syncOperationId:operationId,requestPersistentSession:true,supportsPersistentSession:true},
+  {version:14,action:'ack',success:true,applied:true},
+  {version:14,action:'syncLibrary',phase:'manifest',deviceId:'phone',manifestBatchCount:513},
+ ];
+ let activeTimers=0,phaseAtResponse:string|undefined;
+ const stop=watchOperationWait(()=>{activeTimers++;return {result:new Promise<void>(()=>{}),cancel:()=>{activeTimers--;}};});
+ try{
+  const results=await new LibrarySyncSession({
+   readFrame:async()=>{const frame=frames.shift();if(!frame)throw Error('EOF');return frame;},
+   writeFrame:async frame=>{if(frame.fatalSession)phaseAtResponse=libraryProgressSnapshot().phase;},close:async()=>{},
+  },{deviceId:async()=>'watch'} as LibrarySessionRepository,{onTransferEvent:updateTransferProgress}).run();
+  expect(results.at(-1)?.response.fatalSession).toBe(true);
+  expect(phaseAtResponse).toBe('error');
+  expect(results.at(-1)?.sessionId).toBeNumber();
+  expect(libraryProgressSnapshot()).toMatchObject({operationId,stage:'failed',phase:'error'});
+  expect(activeTimers).toBe(0);
+ }finally{stop();}
+});

@@ -28,7 +28,12 @@ export class BluetoothConnectionController {
  private stops:(()=>void)[]=[];
  constructor(private ports:BluetoothConnectionPorts,private options:BluetoothConnectionOptions,private changed:(state:BluetoothConnectionState)=>void){
   this.stops.push(subscribeLibraryProgress(progress=>{
-   if(!this.active||!this.awaiting||progress.phase==='request')return;
+   if(!this.active||(!this.awaiting&&!progress.operationId)||progress.phase==='request')return;
+   if(progress.operationId){
+    this.awaiting=progress.phase!=='complete'&&progress.phase!=='error';
+    this.set({status:libraryProgressText(progress),detail:libraryProgressDetail(progress),busy:this.awaiting});
+    return;
+   }
    if(progress.phase==='error')this.fail(libraryProgressDetail(progress),'资料库同步失败');
    else this.set({status:libraryProgressText(progress),detail:libraryProgressDetail(progress),busy:progress.phase!=='complete'});
   }));
@@ -68,11 +73,13 @@ export class BluetoothConnectionController {
  }
  private event(event:ApplicationSyncEvent){
   if(!this.active||!this.awaiting||this.disposed)return;
-  if(event.type==='error'){this.fail(event.message||'连接失败');return;}
+  if(event.type==='error'){if(!event.retrying)this.fail(event.message||'连接失败');return;}
   if(event.type==='state'){
    if(event.state==='disposed')this.fail('蓝牙连接服务已关闭');
    return; // Automatic listener restart must not erase a completed result.
   }
+  if(event.type==='progress')return;
+  if(event.sessionId&&event.success)return;
   if(!event.success){this.fail(event.message||'连接失败');return;}
   if(event.action==='remoteInput')return; // URL handoff comes from the shared inbox.
   this.awaiting=false;this.version++;

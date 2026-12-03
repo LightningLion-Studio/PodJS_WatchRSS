@@ -156,9 +156,19 @@ export class BinaryApplicationService implements BinarySessionPort {
   const e=error as Error&{code?:string;b2Handled?:boolean;stopAutomaticRecovery?:boolean};if(e?.b2Handled)return e;
   const n=context?this.sessions.get(context.session):undefined;if(!n&&!this.reconnected)return error;
   if(e instanceof ResumeError&&['SOURCE_CHANGED','NOT_FOUND','EXPIRED'].includes(e.code)&&n?.running){this.recovery.detach(n.connectionId);return Object.assign(e,{b2Handled:true,stopAutomaticRecovery:false,routeHandoff:true});}
+  if(context?.operationId?.()){
+   if(n?.running)this.recovery.detach(n.connectionId);
+   this.reconnected=false;
+   return error;
+  }
   const cause=e?.message;const io=['EOF','closed','reset','SocketTimeout','Truncated sync stream','Sync frame read timed out'].includes(cause)||e?.code==='host_error'&&/timed out|[Ss]ocket closed|Connection reset/.test(cause??'');
   let retry=false;
-  if(io){if(n?.running){this.reconnected=true;retry=this.recovery.ioFailure(n.connectionId,this.ports.now(),cause==='SocketTimeout'?'SocketTimeout':'EOF');}else if(this.reconnected)retry=this.recovery.recoveryRoundFailed();}
+  if(io){
+   if(n?.running){
+    this.reconnected=true;
+    retry=this.recovery.ioFailure(n.connectionId,this.ports.now(),cause==='SocketTimeout'?'SocketTimeout':'EOF');
+   }else if(this.reconnected)retry=this.recovery.recoveryRoundFailed();
+  }
   else{this.recovery.stop();this.reconnected=false;}
   const result=e instanceof Error?e:Error('LOCAL_IO');Object.assign(result,{b2Handled:true,stopAutomaticRecovery:!retry});if(!retry&&io)result.message='同步多次中断且没有进展，请稍后重试';return result;
  }
@@ -206,7 +216,7 @@ export class BinaryApplicationService implements BinarySessionPort {
   });}
   catch(error){await stream.close();throw error;}
   let releaseClaims:(()=>Promise<void>)|undefined;
-  owner=new LibraryBinaryConnection({store:this.ports.store,chunks:this.ports.chunks,capability:n.capability,accountScope,phoneDeviceId:n.peer,watchDeviceId:watch,connectionId,authorize,check,sleep:this.ports.sleep,now:this.ports.now,sampleClock:this.ports.sampleClock,randomId:this.ports.randomId,recovery:this.recovery,
+  owner=new LibraryBinaryConnection({store:this.ports.store,chunks:this.ports.chunks,capability:n.capability,accountScope,phoneDeviceId:n.peer,watchDeviceId:watch,connectionId,authorize,check,sleep:this.ports.sleep,now:this.ports.now,sampleClock:this.ports.sampleClock,randomId:this.ports.randomId,recovery:this.recovery,operationV1:!!context.operationId?.(),progress:context.progress,
    protectNoteAsset:protectAsset?(job,object,stage,apply)=>{
     let file:ReturnType<typeof stage>|undefined;
     const body={size:object.size,sha256:object.sha256,read:async(offset:number,length:number)=>{
@@ -232,7 +242,7 @@ export class BinaryApplicationService implements BinarySessionPort {
     }
     if(j.lease&&!j.description.selection.kinds.some(k=>k.kind.startsWith('book')))for(const d of objects){check();await this.ports.chunks.status(j.lease as unknown as ObjectLease,{id:d.objectId,size:d.size,sha256:d.sha256,chunkHashes:d.chunkHashes});owner.workUnit();}},supportsRange:async()=>false,applied:this.ports.changed,
   },gate,new BinaryByteTransport(stream,this.ports.now,undefined,native));
-  this.recovery.accountReady(connectionId,this.reconnected);const off=context.onCancel?.(()=>{void owner.cancel().catch(()=>{});});const accountOff=this.ports.account.subscribe(()=>{void this.ports.account.read().then(current=>{if(!current||current.userId!==account.userId||current.backendBaseUrl!==account.backendBaseUrl)void owner.close(new ResumeError('AUTH_REVOKED'));},()=>owner.close(new ResumeError('AUTH_REVOKED')));});
+  this.recovery.accountReady(connectionId,this.reconnected);const off=context.onCancel?.(()=>{void (context.operationId?.()?owner.close(Error('同步已取消')):owner.cancel()).catch(()=>{});});const accountOff=this.ports.account.subscribe(()=>{void this.ports.account.read().then(current=>{if(!current||current.userId!==account.userId||current.backendBaseUrl!==account.backendBaseUrl)void owner.close(new ResumeError('AUTH_REVOKED'));},()=>owner.close(new ResumeError('AUTH_REVOKED')));});
   try{await owner.run();this.recovery.detach(connectionId);this.reconnected=false;}
   catch(e){throw this.failed(e,context);}
 

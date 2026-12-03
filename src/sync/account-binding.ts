@@ -1,9 +1,8 @@
 import {stringToUtf8} from '@podjs/framework/bytes';
-import type {WatchAccountStore} from '../account/store.ts';
 import type {JsonObject} from './protocol.ts';
 
 /** Read-only identity hint for a connected phone. Never return the secure account object. */
-export async function watchAccountBinding(store:Pick<WatchAccountStore,'read'>,
+export async function watchAccountBinding(store:{read():Promise<{userId:string}|null>},
  sha256:(bytes:Uint8Array)=>string|Promise<string>):Promise<JsonObject>{
  const account=await store.read();
  if(!account)return {bound:false};

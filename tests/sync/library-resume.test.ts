@@ -412,3 +412,112 @@ for(const reset of [false,true])test(reset?'B2 redelivers all 4200 objects after
   expect(phoneLibrary).toEqual(delivered);
  }finally{f.sql.close();}
 },120000);
+
+test('resume closes a silent request before its job or no-progress deadline',async()=>{
+ const f=await fixture();try{
+  const c=f.connect({timeouts:{requestMs:50,idleMs:2000,jobMs:3000}}),job=nonce();
+  await c.phone.prepare('create',[{direction:'watchToPhone',jobId:job,intent:'create',selection:vectors.selection as Selection}]);
+  const first=envelope(await c.pair.phone.readFrame(1000));expect(first.phase).toBe('begin');
+  await c.running;
+  expect(String(c.errors[0])).toContain('library_resume_request_timeout');
+ }finally{f.sql.close();}
+});
+
+test('resume ignores BUSY replies for its durable progress deadline',async()=>{
+ const f=await fixture();try{
+  const c=f.connect({timeouts:{requestMs:500,idleMs:150,jobMs:3000}}),job=nonce();
+  await c.phone.prepare('create',[{direction:'watchToPhone',jobId:job,intent:'create',selection:vectors.selection as Selection}]);
+  let replies=0;
+  for(;;){
+   let next:Row;
+   try{next=await c.pair.phone.readFrame(1000);}catch{break;}
+   const {payload,...head}=envelope(next);expect(head.phase).toBe('begin');
+   await c.pair.phone.writeFrame({...head,type:'response',success:false,result:null,error:{...new ResumeError('BUSY').wire(),retryAfterMillis:5}});
+   replies++;
+  }
+  await c.running;
+  expect(replies).toBeGreaterThan(1);
+  expect(String(c.errors[0])).toContain('library_resume_no_progress_timeout');
+ }finally{f.sql.close();}
+});
+
+test('resume job deadline closes the stream and preserves staged bytes for reconnect',async()=>{
+ const f=await fixture();try{
+  let c=f.connect({timeouts:{requestMs:250,idleMs:2000,jobMs:600}});
+  await c.phone.prepare();await c.phone.begin();await c.phone.manifest();
+  expect((await c.phone.put(0)).success).toBe(true);
+  await c.running;expect(String(c.errors[0])).toContain('library_resume_job_timeout');
+  c=f.connect();await c.phone.prepare('resume');await c.phone.begin('resume');
+  const item=((await c.phone.missing()).result!.items as Row[]).find(o=>o.objectId===bodyObject.objectId);
+  expect(item?.missingRanges).toEqual([[1,bodyObject.chunkHashes.length]]);
+  await c.pair.close();await c.running;
+ }finally{f.sql.close();}
+});
+
+test('resume allows a slow transfer while new chunks arrive within the idle window',async()=>{
+ const f=await fixture();try{
+  const c=f.connect({timeouts:{requestMs:500,idleMs:250,jobMs:5000}});
+  await c.phone.prepare();await c.phone.begin();await c.phone.manifest();
+  const count=bodyObject.chunkHashes.length;
+  for(let i=0;i<count;i++){
+   await Bun.sleep(100);
+   expect((await c.phone.put(i)).success).toBe(true);
+  }
+  expect((await c.phone.apply()).success).toBe(true);
+  await c.pair.close();await c.running;
+  expect(c.errors.map(String).join()).not.toContain('timeout');
+ }finally{f.sql.close();}
+});
+
+test('resume closes an inbound request at its own deadline and keeps earlier chunks',async()=>{
+ const f=await fixture();try{
+  let c=f.connect({timeouts:{requestMs:150,idleMs:2000,jobMs:3000}});
+  await c.phone.prepare();await c.phone.begin();await c.phone.manifest();
+  expect((await c.phone.put(0)).success).toBe(true);
+  const authorize=c.ports.authorize;
+  c.ports.authorize=async run=>{await Bun.sleep(220);return authorize(run);};
+  await expect(c.phone.missing()).rejects.toThrow();
+  await c.running;expect(String(c.errors[0])).toContain('library_resume_inbound_request_timeout');
+  c=f.connect();await c.phone.prepare('resume');await c.phone.begin('resume');
+  const item=((await c.phone.missing()).result!.items as Row[]).find(o=>o.objectId===bodyObject.objectId);
+  expect(item?.missingRanges).toEqual([[1,bodyObject.chunkHashes.length]]);
+  await c.pair.close();await c.running;
+ }finally{f.sql.close();}
+});
+
+test('an inbound apply deadline cancels host work without consuming the durable parts',async()=>{
+ const f=await fixture();try{
+  let c=f.connect({timeouts:{requestMs:150,idleMs:2000,jobMs:3000}});
+  await c.phone.prepare();await c.phone.begin();await c.phone.manifest();
+  for(let index=0;index<bodyObject.chunkHashes.length;index++)await c.phone.put(index);
+  let cancelled=0;
+  c.ports.transactionChanges=(_statements,check)=>new Promise((_,reject)=>{
+   check.onCancel?.(()=>{cancelled++;reject(Error('host_cancelled'));});
+  });
+  await expect(c.phone.apply()).rejects.toThrow();
+  await c.running;
+  expect(cancelled).toBe(1);
+  expect(String(c.errors[0])).toContain('library_resume_inbound_request_timeout');
+  c=f.connect();await c.phone.prepare('resume');await c.phone.begin('resume');
+  const item=((await c.phone.missing()).result!.items as Row[]).find(o=>o.objectId===bodyObject.objectId);
+  expect(item).toMatchObject({missingRanges:[],receipt:null});
+  expect((await c.phone.apply()).success).toBe(true);
+  await c.pair.close();await c.running;
+ }finally{f.sql.close();}
+});
+
+test('legacy resume revokes its connection record before releasing the transport',async()=>{
+ const f=await fixture();
+ try{
+  const c=f.connect(),events:string[]=[];
+  c.ports.enforceDeadlines=false;
+  const revoke=f.store.revokeConnection.bind(f.store);
+  f.store.revokeConnection=async id=>{events.push('revoke');await revoke(id);};
+  c.pair.watch.close=async()=>{events.push('close');await c.pair.close();};
+  await c.phone.prepare();
+  await c.server.close();
+  await c.running;
+  expect(events).toEqual(['revoke','close']);
+  expect(c.errors).toEqual([]);
+ }finally{f.sql.close();}
+});

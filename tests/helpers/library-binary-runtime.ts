@@ -8,7 +8,7 @@ import {randomBytes,createHash} from 'node:crypto';
 import type {SqlDatabase} from '../../src/core/types';
 import {BinaryApplicationService,type BinaryApplicationPorts} from '../../src/sync/library-binary/host';
 import {BinaryStore} from '../../src/sync/library-binary/store';
-import {type LibrarySessionRepository} from '../../src/sync/session';
+import {type LibrarySessionRepository,type SessionTransferEvent} from '../../src/sync/session';
 import {StreamFrameConnection,type SyncByteStream} from '../../src/sync/stream';
 import {VerifiedChunkStore,type VerifiedObject} from '@podjs/framework/verified-chunk-store';
 import {WatchAccountStore} from '../../src/account/store';
@@ -26,7 +26,7 @@ class Bytes {
 export function bytePair(){const a=new Bytes(),b=new Bytes();const close=async()=>{a.close();b.close();};const stream=(input:Bytes,output:Bytes):SyncByteStream=>({read:async max=>input.read(max),write:async bytes=>{if(output.closed)throw Error('closed');output.push(bytes);},close});return {phone:stream(a,b),watch:stream(b,a),close};}
 /** Host runtime for product TS, with real fsync files and the same SQLite DB for
  * receipts/business rows. This replaces Android service ports, never B2 logic. */
-export async function binaryRuntime(options:{enabled?:boolean;maxObjects?:number;fileRefs?:boolean;usableBytes?:number;userId?:string;watchId?:string;fault?:(method:string,args:Row)=>void|Promise<void>;readFault?:()=>void}={}){
+export async function binaryRuntime(options:{enabled?:boolean;maxObjects?:number;fileRefs?:boolean;usableBytes?:number;userId?:string;watchId?:string;fault?:(method:string,args:Row)=>void|Promise<void>;readFault?:()=>void;onTransferEvent?:(event:SessionTransferEvent)=>void}={}){
  const root=await mkdtemp(join(tmpdir(),'wrss-b2-runtime-'));const sql=new Database(join(root,'business.sqlite'));sql.exec('PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL');
  const nativeSql=new Database(join(root,'native.sqlite'));
  nativeSql.exec('PRAGMA synchronous=FULL; CREATE TABLE requests(scope TEXT NOT NULL,id TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(scope,id))');
@@ -124,7 +124,7 @@ export async function binaryRuntime(options:{enabled?:boolean;maxObjects?:number
    })());
    streams.dropFile=(_id,reference)=>operation((()=>{refs.delete(reference);})());
   }
-  const owner=new RfcommLibraryListener(repository,{radio,streams}),connection=new StreamFrameConnection(pair.phone),running=owner.start({binary:service,filterRequest:new BluetoothActionPolicy(()=>service.canSwitch()).filterRequest,capabilities:options.fileRefs?{supportsBookSyncV1:true,supportsBookReadingDeltaV1:true}:undefined,handleAction:async(r,_,context)=>{
+  const owner=new RfcommLibraryListener(repository,{radio,streams}),connection=new StreamFrameConnection(pair.phone),running=owner.start({binary:service,onTransferEvent:options.onTransferEvent,filterRequest:new BluetoothActionPolicy(()=>service.canSwitch()).filterRequest,capabilities:options.fileRefs?{supportsBookSyncV1:true,supportsBookReadingDeltaV1:true}:undefined,handleAction:async(r,_,context)=>{
    if(options.fileRefs&&r.action==='syncBooks'&&ports.library)return (await ports.library.repository()).syncBooks(r,context!.session,context!.afterAppliedAck);
    return {success:true,action:r.action,version:1};
   },now:()=>0});void running.catch(()=>{});return {pair,connection,owner,running};

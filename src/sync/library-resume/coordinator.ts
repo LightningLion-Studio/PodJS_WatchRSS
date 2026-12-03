@@ -4,6 +4,7 @@ import {frameBytes} from '../wire-frame-size';
 import {ResumeStore,validateGraph,type Job,type ReceiptBoundary} from './store';
 import {D,offerDigest,preparationDigest,selectionDigest,requestDigest,planDigest,descriptor,pageDigest,objectsRoot,receiptsRoot,completion} from './digests';
 import {ACTION,VERSION,CHUNK_BYTES,RETENTION,HARD_LIMITS,LIMIT_KEYS,resumeError,ResumeError,fail,exact,row,capability,binding,envelope,hex,utf8,hash,b64,strictJson,sorted,type Row,type Capability,type Selection,type Snapshot,type ObjectDescriptor,type BeginPayload,type Binding,type Envelope,type AppliedReceipt,type Completion} from './wire';
+import type {SqlCancellationCheck} from '../../core/types';
 import type {SyncFrameConnection} from '../session';
 
 export interface ResumeSourcePlan {objects:readonly ObjectDescriptor[];truncated?:boolean;read(object:ObjectDescriptor,index:number):Promise<Uint8Array>}
@@ -22,9 +23,17 @@ export interface ResumePorts {
  supportsRange?(p:BeginPayload):Promise<boolean>;
  applied?():void;
  diagnostic?(error:unknown):void;
+ progress?(phase:string,bytes:number,items:number):void;
+ enforceDeadlines?:boolean;
+ initialElapsedMs?:number;
+ stopWork?():void;
+ transactionChanges?(statements:ReceiptBoundary['before'],check:SqlCancellationCheck):Promise<number[]>;
+ timeouts?:{requestMs:number;idleMs:number;jobMs:number};
 }
 const nativeObject=(o:ObjectDescriptor):VerifiedObject=>({id:o.objectId,size:o.size,sha256:o.sha256,chunkHashes:o.chunkHashes});
 const sameSnapshot=(a:Snapshot,b:Snapshot)=>a.snapshotId===b.snapshotId&&a.manifestDigest===b.manifestDigest&&a.fromExclusive===b.fromExclusive&&a.toInclusive===b.toInclusive;
+const defaultTimeouts={requestMs:120000,idleMs:180000,jobMs:3600000};
+type Timer=ReturnType<ResumePorts['sleep']>;
 const terminal=(j:Job)=>j.state==='COMPLETE'||j.state==='CANCELLED';
 type Offer={request:Envelope;payload:Row;watchSnapshot:Snapshot;digest:string;result:Row};
 /** A single reader dispatches both requests and responses. Source pumps never
@@ -44,23 +53,99 @@ export class LibraryResumeConnection {
  private readonly sourceDescriptions=new Map<string,readonly ObjectDescriptor[]>();
  private stopped=false;
  private closeReason:unknown;
+ private jobTimer?:Timer;
+ private progressTimer?:Timer;
+ private readonly waits=new Set<Timer>();
+ private stopWaiting!:()=>void;
+ private readonly stoppedSignal=new Promise<void>(resolve=>{this.stopWaiting=resolve;});
+ private closeWork?:Promise<void>;
+ private readonly seenProgress=new Set<string>();
+ private readonly cancellations=new Set<()=>void>();
+ private readonly commitCheck:SqlCancellationCheck=Object.assign(()=>this.check(),{onCancel:(cancel:()=>void)=>{
+  if(this.stopped){cancel();return ()=>{};}
+  this.cancellations.add(cancel);return ()=>{this.cancellations.delete(cancel);};
+ }});
+ private get timeouts(){return this.ports.timeouts??defaultTimeouts;}
+ private timer(ms:number,reason:string){
+  if(this.ports.enforceDeadlines===false)return undefined;
+  const timer=this.ports.sleep(Math.max(0,ms));
+  void timer.result.then(()=>this.close(Error(reason)),()=>{}).catch(()=>{});
+  return timer;
+ }
+ private progress(key?:string,bytes=0){
+  if(this.stopped)return;
+  if(key){if(this.seenProgress.has(key))return;this.seenProgress.add(key);this.ports.progress?.('applied',bytes,1);}
+  this.progressTimer?.cancel();
+  this.progressTimer=this.timer(this.timeouts.idleMs-(key?0:this.ports.initialElapsedMs??0),'library_resume_no_progress_timeout');
+ }
+ private settled(response:Envelope,incoming:Envelope){
+  if(this.ports.enforceDeadlines===false)return;
+  if(!response.success||!['manifestPage','putChunk','apply','complete'].includes(response.phase))return;
+  const payload=incoming.payload!;
+  const part=response.phase==='putChunk'?`${payload.objectId}:${payload.chunkIndex}`:response.phase==='apply'?payload.objectId:response.phase==='manifestPage'?payload.pageIndex:'';
+  this.progress(`${incoming.jobId}:${incoming.phase}:${part}`);
+ }
+ private async complete(){
+  if(this.ports.enforceDeadlines===false||!this.bindings.length)return;
+  for(const b of this.bindings)if((await this.ports.store.job(this.scope,b.jobId))?.state!=='COMPLETE')return;
+  this.ports.progress?.('durableComplete',0,0);
+ }
  constructor(private readonly ports:ResumePorts,private readonly connection:SyncFrameConnection){this.scope=D('wrss.library-resume.v1/storage',[ports.accountScope,ports.phoneDeviceId,ports.watchDeviceId]);}
  private check(){this.ports.check();if(this.stopped)throw this.closeReason??new ResumeError('USER_CANCELLED');}
+ private async inboundWork<T>(work:Promise<T>):Promise<T>{
+  if(this.ports.enforceDeadlines===false)return work;
+  let cancel!:()=>void;
+  const stopped=new Promise<never>((_,reject)=>{cancel=()=>reject(this.closeReason);});
+  const off=this.commitCheck.onCancel!(cancel);
+  try{return await Promise.race([work,stopped]);}finally{off();}
+ }
  private write(value:Envelope):Promise<void>{const send=this.writes.then(async()=>{this.check();const job=value.jobId?await this.ports.store.job(this.scope,value.jobId):null;if(utf8(JSON.stringify(value)).length>(job?.description.selection.limits.maxFrameBytes??HARD_LIMITS.maxFrameBytes))fail('LIMIT_EXCEEDED');await this.connection.writeFrame(value as unknown as Row);});this.writes=send.catch(()=>{});return send;}
  private reply(r:Envelope,result:Row|null,epoch:number|null,error?:ResumeError):Envelope{const {payload,...base}=r;return {...base,type:'response',success:!error,result,...(error?{error:error.wire()}:{}),epoch};}
- async close(error:unknown=new ResumeError('USER_CANCELLED')){if(this.stopped)return;this.stopped=true;this.closeReason=error;for(const p of this.pending.values())p.reject(error);this.pending.clear();await this.ports.store.revokeConnection(this.ports.connectionId);await this.connection.close();}
+ async close(error:unknown=new ResumeError('USER_CANCELLED')){
+  if(this.ports.enforceDeadlines===false){
+   if(this.stopped)return;
+   this.stopped=true;this.closeReason=error;
+   for(const p of this.pending.values())p.reject(error);this.pending.clear();
+   await this.ports.store.revokeConnection(this.ports.connectionId);
+   await this.connection.close();
+   return;
+  }
+  if(this.closeWork)return this.closeWork;
+  this.stopped=true;this.closeReason=error;this.stopWaiting();this.ports.stopWork?.();
+  for(const cancel of this.cancellations)try{cancel();}catch{}
+  this.cancellations.clear();
+  for(const p of this.pending.values())p.reject(error);this.pending.clear();
+  this.jobTimer?.cancel();this.progressTimer?.cancel();
+  for(const timer of this.waits)timer.cancel();
+  return this.closeWork=(async()=>{
+   try{await this.connection.close();}
+   finally{await this.ports.store.revokeConnection(this.ports.connectionId);}
+  })();
+ }
  async run(first:Row):Promise<void>{
   let next:Row|undefined=first;
-  try{await this.ports.store.exclusive(()=>this.ports.store.openConnection(this.ports.connectionId));for(;;){this.check();const input=next??await this.connection.readFrame(120000);next=undefined;const r=envelope(input);
+  this.jobTimer=this.timer(this.timeouts.jobMs-(this.ports.initialElapsedMs??0),'library_resume_job_timeout');
+  this.progress();
+  try{await this.inboundWork(this.ports.store.exclusive(()=>{
+    if(this.ports.enforceDeadlines!==false)this.check();
+    return this.ports.store.openConnection(this.ports.connectionId);
+   }));for(;;){this.check();const input=next??await this.connection.readFrame(120000);next=undefined;const r=envelope(input);
 
-    if(r.type==='response'){const limit=this.bindings.find(b=>b.jobId===r.jobId)?.selection.limits.maxFrameBytes??HARD_LIMITS.maxFrameBytes;if(frameBytes(input)>limit)fail('LIMIT_EXCEEDED');const p=this.pending.get(r.requestId);if(!p||r.phase!==p.request.phase||r.jobId!==p.request.jobId||r.planDigest!==p.request.planDigest||r.requestDigest!==p.request.requestDigest||r.phase!=='begin'&&r.epoch!==p.request.epoch)fail();if(r.success)this.validateAnswer(r,p.request);this.pending.delete(r.requestId);p.resolve(r);if(r.success&&r.result?.state==='COMPLETE'&&['begin','complete'].includes(r.phase)){await this.sourceWork;if(r.phase==='complete'&&await this.allTerminal())return;}continue;}
+    if(r.type==='response'){const limit=this.bindings.find(b=>b.jobId===r.jobId)?.selection.limits.maxFrameBytes??HARD_LIMITS.maxFrameBytes;if(frameBytes(input)>limit)fail('LIMIT_EXCEEDED');const p=this.pending.get(r.requestId);if(!p||r.phase!==p.request.phase||r.jobId!==p.request.jobId||r.planDigest!==p.request.planDigest||r.requestDigest!==p.request.requestDigest||r.phase!=='begin'&&r.epoch!==p.request.epoch)fail();if(r.success)this.validateAnswer(r,p.request);this.pending.delete(r.requestId);p.resolve(r);this.settled(r,p.request);if(r.success&&r.result?.state==='COMPLETE'&&['begin','complete'].includes(r.phase)){await this.sourceWork;if(r.phase==='complete'&&await this.allTerminal()){await this.complete();return;}}continue;}
+    const inboundTimer=this.timer(this.timeouts.requestMs-(input===first?(this.ports.initialElapsedMs??0):0),'library_resume_inbound_request_timeout');
+    try{
     let response:Envelope,after:(()=>void)|undefined;
     try{if(frameBytes(input)>HARD_LIMITS.maxFrameBytes)fail('LIMIT_EXCEEDED');if(requestDigest(r.jobId,r.planDigest,r.phase,r.payload!)!==r.requestDigest)fail('REQUEST_CONFLICT');
-     const answer=await this.ports.authorize(()=>this.ports.store.exclusive(()=>this.handle(r)));this.check();response=this.reply(r,answer.result,answer.epoch);after=answer.after;
+     const work=this.ports.authorize(()=>this.ports.store.exclusive(()=>{if(this.ports.enforceDeadlines!==false)this.check();return this.handle(r);}));
+     const answer=await this.inboundWork(work);this.check();response=this.reply(r,answer.result,answer.epoch);after=answer.after;
     }catch(e){this.ports.diagnostic?.(e);const error=resumeError(e);response=this.reply(r,null,r.epoch,error);await this.write(response);if(error.wire().recovery==='STOP')throw error;continue;}
-    await this.write(response);after?.();
-    if(['complete','cancel'].includes(r.phase)&&this.bindings.length&&await this.allTerminal()){await this.sourceWork;return;}
-   }}catch(e){if(!this.stopped){if(!(e instanceof ResumeError)&&this.bindings.length&&await this.allTerminal())return;throw e;}}finally{await this.close(this.closeReason??new ResumeError('LOCAL_IO'));}
+    await this.write(response);this.settled(response,r);after?.();
+    if(['complete','cancel'].includes(r.phase)&&this.bindings.length&&await this.allTerminal()){await this.sourceWork;await this.complete();return;}
+    }finally{inboundTimer?.cancel();}
+   }}catch(e){if(this.stopped){if(this.ports.enforceDeadlines===false)return;throw this.closeReason??e;}if(!(e instanceof ResumeError)&&this.bindings.length&&await this.allTerminal()){await this.complete();return;}throw e;}finally{
+    await this.close(this.closeReason??new ResumeError('LOCAL_IO'));
+    if(this.ports.enforceDeadlines!==false){await this.sourceWork?.catch(()=>{});await this.writes;}
+   }
  }
  private async allTerminal(){for(const b of this.bindings){const j=await this.ports.store.job(this.scope,b.jobId);if(!j||!terminal(j))return false;}return true;}
  private async handle(r:Envelope):Promise<{result:Row;epoch:number|null;after?:()=>void}>{
@@ -86,6 +171,7 @@ export class LibraryResumeConnection {
    case 'cancel':result=await this.ports.store.cancel(j,r,this.ports.phoneDeviceId);if(j.lease&&j.state!=='COMPLETE'){await this.ports.chunks.revokeWrites(j.lease as unknown as ObjectLease);for(const o of await this.ports.store.objects(j))await this.ports.chunks.release(j.lease as unknown as ObjectLease,nativeObject(o.descriptor),!o.receipt||!['noteAsset','readerResource'].includes(o.descriptor.kind));}break;
    default:fail();
   }
+  if(this.ports.enforceDeadlines!==false)this.check();
   await this.ports.store.touch(j);return {result,epoch:j.epoch};
  }
  private async prepare(r:Envelope):Promise<{result:Row;epoch:null;after?:()=>void}>{
@@ -95,7 +181,7 @@ export class LibraryResumeConnection {
    if(this.offers.size>=4)fail('LIMIT_EXCEEDED');
    if(p.accountScope!==this.ports.accountScope)fail('ACCOUNT_MISMATCH');if(p.phoneDeviceId!==this.ports.phoneDeviceId||p.watchDeviceId!==this.ports.watchDeviceId)fail('PEER_MISMATCH');const phone=capability(p.phoneCapabilities);await this.ports.store.budget(0,Math.min(phone.limits.maxJournalBytes,this.ports.capability.limits.maxJournalBytes));
    let witness:Snapshot;
-   if(p.watchSnapshot===null){const frozen=await this.ports.freeze(phone);witness=frozen.witness;await this.ports.store.saveSnapshot(this.scope,witness,frozen.inventory);}
+   if(p.watchSnapshot===null){const frozen=await this.ports.freeze(phone);if(this.ports.enforceDeadlines!==false)this.check();witness=frozen.witness;await this.ports.store.saveSnapshot(this.scope,witness,frozen.inventory);}
    else{witness=p.watchSnapshot as unknown as Snapshot;const old=await this.ports.store.snapshot(this.scope,witness.snapshotId);if(old&&!sameSnapshot(old.witness,witness))fail('PLAN_CONFLICT');}
    const digest=offerDigest(p,this.ports.capability,witness),result={step:'offer',watchCapabilities:this.ports.capability,watchSnapshot:witness,offerDigest:digest};
    this.offers.set(r.requestId,{request:r,payload:p,watchSnapshot:witness,digest,result});return {result:result as unknown as Row,epoch:null};
@@ -110,7 +196,7 @@ export class LibraryResumeConnection {
   this.bindings=bs;this.selectedOffer=offer;
   return {result:{step:'confirm',preparationDigest:digest},epoch:null,after:()=>{
    if(this.sourceWork||!bs.some(b=>b.direction==='watchToPhone'))return;
-   this.sourceWork=this.sendSource(bs.find(b=>b.direction==='watchToPhone')!).catch(e=>{void this.close(e);throw e;});void this.sourceWork.catch(()=>{});
+   this.sourceWork=this.sendSource(bs.find(b=>b.direction==='watchToPhone')!).catch(e=>{void this.close(e).catch(error=>this.ports.diagnostic?.(error));throw e;});void this.sourceWork.catch(()=>{});
   }};
  }
  private checkSelection(b:Binding,phone:Capability){
@@ -178,7 +264,13 @@ export class LibraryResumeConnection {
   const stage=()=>this.ports.chunks.finalize(lease,object);
   const apply=async()=>{
    const final=await (this.ports.publish?this.ports.publish(lease,object,o.descriptor):stage());this.check();
-   await this.ports.apply(j,o.descriptor,final.path,this.ports.store.boundary(j,r,this.ports.phoneDeviceId,o.descriptor.objectId,this.ports.watchDeviceId,()=>this.check()));
+   const boundary=this.ports.store.boundary(j,r,this.ports.phoneDeviceId,o.descriptor.objectId,this.ports.watchDeviceId,
+    this.ports.enforceDeadlines===false?()=>this.check():this.commitCheck);
+   if(this.ports.transactionChanges){
+    boundary.transactionChanges=statements=>this.ports.transactionChanges!(statements,this.commitCheck);
+    boundary.transaction=async statements=>{await boundary.transactionChanges!(statements);};
+   }
+   await this.ports.apply(j,o.descriptor,final.path,boundary);
   };
   if(o.descriptor.kind==='noteAsset'&&this.ports.protectNoteAsset)await this.ports.protectNoteAsset(j,o.descriptor,stage,apply);
   else await apply();
@@ -191,11 +283,30 @@ export class LibraryResumeConnection {
  private async request(phase:Envelope['phase'],job:string,plan:string,epoch:number|null,payload:Row,stable=true):Promise<Envelope>{
   const digest=requestDigest(job,plan,phase,payload),id=stable?D('wrss.library-resume.v1/source-request',[job,digest]).slice(0,32):await this.ports.randomId();
   const r:Envelope={action:ACTION,version:VERSION,phase,type:'request',jobId:job,planDigest:plan,epoch,requestId:id,requestDigest:digest,payload};
-  for(;;){const answer=new Promise<Envelope>((resolve,reject)=>this.pending.set(id,{request:r,resolve,reject}));await this.write(r);const result=await answer;
-  if(!result.success){const error=new ResumeError(String(result.error?.code));if(error.wire().recovery==='WAIT'){await this.ports.sleep(Number(result.error?.retryAfterMillis)).result;this.check();continue;}throw error;}return result;}
+  for(;;){
+   this.check();
+   const answer=new Promise<Envelope>((resolve,reject)=>this.pending.set(id,{request:r,resolve,reject}));
+   const timer=this.timer(this.timeouts.requestMs,'library_resume_request_timeout');
+   let result:Envelope;
+   try{
+    // Attach the response waiter before writing. Closing rejects it even if
+    // the request never reaches the socket.
+    [,result]=await Promise.all([this.write(r),answer]);
+   }finally{timer?.cancel();this.pending.delete(id);}
+   if(result.success)return result;
+   const error=new ResumeError(String(result.error?.code));
+   if(error.wire().recovery!=='WAIT')throw error;
+   await this.wait(Number(result.error?.retryAfterMillis));this.check();
+  }
  }
+ private async wait(ms:number){
+  const timer=this.ports.sleep(Math.max(0,ms));
+  this.waits.add(timer);
+  try{await Promise.race([timer.result,this.stoppedSignal]);this.check();}finally{timer.cancel();this.waits.delete(timer);}
+ }
+
  private async sendSource(b:Binding):Promise<void>{
-  for(;;){try{return await this.transferSource(b);}catch(e){if(!(e instanceof ResumeError))throw e;const recovery=String(e.wire().recovery);if(recovery==='WAIT'){await this.ports.sleep(100).result;this.check();continue;}if(!['BEGIN','QUERY'].includes(recovery))throw e;this.check();b={...b,intent:'resume'};}}
+  for(;;){try{return await this.transferSource(b);}catch(e){if(!(e instanceof ResumeError))throw e;const recovery=String(e.wire().recovery);if(recovery==='WAIT'){await this.wait(100);this.check();continue;}if(!['BEGIN','QUERY'].includes(recovery))throw e;this.check();b={...b,intent:'resume'};}}
  }
  private async transferSource(b:Binding):Promise<void>{
   const o=this.selectedOffer!,old=await this.ports.store.job(this.scope,b.jobId);let source:ResumeSourcePlan|undefined,p:BeginPayload;
@@ -234,8 +345,8 @@ export class LibraryResumeConnection {
  }
  private async withHeartbeat<T>(work:Promise<T>,job:string,plan:string,epoch:number):Promise<T>{
   let done=false;void work.finally(()=>{done=true;}).catch(()=>{});
-  while(!done){const timer=this.ports.sleep(8000);try{await Promise.race([work.then(()=>{},()=>{}),timer.result]);}finally{timer.cancel();}if(!done)await this.request('missing',job,plan,epoch,{afterObjectId:null,afterChunkIndex:null,limit:0},false);}
-  return work;
+  while(!done){const timer=this.ports.sleep(8000);try{await Promise.race([work.then(()=>{},()=>{}),timer.result,this.stoppedSignal]);}finally{timer.cancel();}this.check();if(!done)await this.request('missing',job,plan,epoch,{afterObjectId:null,afterChunkIndex:null,limit:0},false);}
+  return await Promise.race([work,this.stoppedSignal.then(()=>{throw this.closeReason;})]);
  }
  private validateAnswer(answer:Envelope,request:Envelope):void {
   const o=answer.result!,p=request.payload!;
