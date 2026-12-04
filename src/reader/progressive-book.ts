@@ -1,4 +1,4 @@
-import {PageWindowCache,preparePageWindow,type PageWorkBudget,type PageWorkSlices} from '@podjs/framework/progressive-pages';
+import {cachedPageWidths,PageWindowCache,preparePageWindow,type PageWorkBudget,type PageWorkSlices} from '@podjs/framework/progressive-pages';
 import type {ContentBlock} from './content';
 import {streamBookPages,type BookPage,type PageAnchor,type PaginationOptions} from './pagination';
 import {bookPageKey,maxIndexedPages,type IndexedPageResume,type PageIndexPort,type SavedPageIndex} from './book-page-index';
@@ -32,8 +32,6 @@ interface Cursor {index:number;steps:Generator<BookPage|undefined>}
 export class ProgressiveBook {
  private readonly anchors:PageAnchor[]=[];
  private readonly cache=new PageWindowCache<BookPage>();
- private readonly widths=new Map<string,number>();
- private readonly wideWidths=new Map<string,number>();
  private readonly options:BookWindowOptions;
  private forward:Cursor;
  private readonly checkpoints:IndexedPageResume[]=[];
@@ -61,47 +59,9 @@ export class ProgressiveBook {
  constructor(private readonly blocks:readonly ContentBlock[],options:BookWindowOptions,
   private readonly changed:()=>void,private readonly failed:(error:unknown)=>void){
   const scalar=options.profile?(text:string,slot:number)=>options.profile!('measure',()=>options.measure(text,slot)):options.measure;
-  const batch=options.measureBatch
-   ?options.profile?(texts:readonly string[],slot:number)=>options.profile!('measure',()=>options.measureBatch!(texts,slot)):options.measureBatch
-   :(texts:readonly string[],slot:number)=>texts.map(text=>scalar(text,slot));
-  const remember=(key:string,width:number)=>{
-   if(this.widths.size>=2048)this.widths.delete(this.widths.keys().next().value!);
-   this.widths.set(key,width);
-  };
-  // Large exact probes must not occupy the ordinary width cache. One
-  // oversized run still fits as the sole entry and can be reused on replay.
-  const wideWidths=this.wideWidths;
-  let wideUnits=0;
-  const measure=(text:string,slot:number)=>{
-   const key=slot+':'+text;
-   if(text.length>512){
-    const known=wideWidths.get(key);
-    if(known!==undefined)return known;
-    const value=scalar(text,slot);
-    while(wideWidths.size&&wideUnits+key.length>16384){
-     const oldest=wideWidths.keys().next().value!;
-     wideWidths.delete(oldest);wideUnits-=oldest.length;
-    }
-    wideWidths.set(key,value);wideUnits+=key.length;
-    return value;
-   }
-   const known=this.widths.get(key);
-   if(known!==undefined)return known;
-   const value=scalar(text,slot);
-   remember(key,value);return value;
-  };
-  const hints=['',''];
-  const measureWithHint=(first:string,hint:string,slot:number)=>{
-   const firstKey=slot+':'+first,hintKey=slot+':'+hint;
-   const firstWidth=this.widths.get(firstKey),hintWidth=this.widths.get(hintKey);
-   if(firstWidth!==undefined){if(hintWidth===undefined)remember(hintKey,scalar(hint,slot));return firstWidth;}
-   if(hintWidth!==undefined)return measure(first,slot);
-   hints[0]=first;hints[1]=hint;
-   const widths=batch(hints,slot);
-   remember(firstKey,widths[0]!);remember(hintKey,widths[1]!);
-   return widths[0]!;
-  };
-  this.options={...options,measure,measureWithHint};
+  const batch=options.measureBatch&&options.profile
+   ?(texts:readonly string[],slot:number)=>options.profile!('measure',()=>options.measureBatch!(texts,slot)):options.measureBatch;
+  this.options={...options,...cachedPageWidths({measure:scalar,measureBatch:batch})};
   this.forward=this.cursor(undefined,true);
   const port=options.pageIndex;
   // Imported placeholders do not describe the immutable chapter. Keep their
@@ -258,36 +218,6 @@ export class ProgressiveBook {
   return {pages:[...previous,...current,...next],index:previous.length,
    atEnd:this.finished&&center===this.anchors.length-1};
  }
- /** A source excerpt has no page anchor and cannot be turned or saved. */
- preview(target:BookPosition,length:number){
-  let blockIndex=0,offset:number,raw=false;
-  if('progress' in target){
-   const {progress}=target,saved=progress.importedAnchor,text=progress.textAnchor;
-   if(saved?.section||text?.section||text?.mediaIndex!==undefined)return;
-   if(saved){blockIndex=saved.chunkIndex;offset=saved.charOffset;raw=true;}
-   else offset=text?.character??Math.round(progress.progress*length);
-  }else{
-   if(target.section!=='body')return;
-   blockIndex=target.blockIndex;offset=target.sourceStart;raw=true;
-  }
-  if(!offset&&!blockIndex)return;
-  let pairs=0;
-  for(let index=blockIndex;index<Math.min(blockIndex+64,this.blocks.length);index++){
-   if(this.options.unloaded?.(index))return;
-   const block=this.blocks[index]!;
-   if(block.type!=='text')continue;
-   const value=block.text;
-   let start=offset;
-   if(!raw){
-    for(let pair=value.indexOf('\r\n');pair>=0&&pair<start;pair=value.indexOf('\r\n',pair+2)){
-     if(++pairs>64)return;
-     start++;
-    }
-   }
-   if(start<=value.length){if(start>0&&/[\udc00-\udfff]/.test(value[start]??''))start--;return value.slice(start,start+160);}
-   offset=start-value.length-1;
-  }
- }
  get totalPages(){return !this.options.unloaded&&this.finished?this.anchors.length:undefined;}
  get hasPreviousWindow(){return !!this.target&&this.indexFor(this.target,this.length)>0;}
  setFarPreparation(enabled:boolean){if(this.far!==enabled){this.far=enabled;this.planRevision++;}this.pump();}
@@ -387,6 +317,6 @@ export class ProgressiveBook {
  close(){
   this.saveIndex();this.hashTask?.cancel();
   this.closed=true;this.task?.cancel();this.forward.steps.return?.(undefined);this.replay?.steps.return?.(undefined);
-  this.cache.trim(-1);this.widths.clear();this.wideWidths.clear();this.anchors.length=0;
+  this.cache.trim(-1);this.anchors.length=0;
  }
 }

@@ -1,3 +1,6 @@
+import {yieldIdleFrame,requestFramePreparation,cancelFramePreparation} from '@podjs/framework/text-layout';
+import {onMemoryTrim,memoryPressureLevel} from '@podjs/framework/memory';
+import {novelPageDirection} from '../reader/novel';
 import { createEffectiveRouteStack } from "./effective-route-stack.ts";
 import { createBluetoothWarningNavigation } from "./bluetooth-warning-navigation.ts";
 import { BluetoothWarningPage } from "./NetworkUnavailableOverlay.tsx";
@@ -247,8 +250,8 @@ export default function WatchRSS(props: {
   );
   const [backRotation, setBackRotation] = createSignal(0);
   const backTranslation = createMemo(() => backOffset() === 0 ? { x: 0, y: 0 } : rotateVector(backOffset(), 0, backRotation()));
-  function setPage(next: Page,data: Partial<Entry> = {}) { return traceServiceWork("navigation.setPage",()=>kv.batch(()=>setPageImpl(next,data))); }
-  function setPageImpl(next: Page, data: Partial<Entry> = {}) {
+  function setPage(next: Page,data: Partial<Entry> = {},replace?:Entry,prepared?:Entry) { return traceServiceWork("navigation.setPage",()=>kv.batch(()=>setPageImpl(next,data,replace,prepared))); }
+  function setPageImpl(next: Page, data: Partial<Entry> = {},replace?:Entry,prepared?:Entry) {
     if((next==="debug-tools"||next==="debug-summary")&&!debugGate.allowed)return;
     if (
       (next === effectivePage() && Object.keys(data).length === 0) ||
@@ -257,7 +260,7 @@ export default function WatchRSS(props: {
       return;
     traceServiceWork("navigation.informationCheckpoint",()=>checkpointInformationSnapshot(effectiveCurrent()));
     traceServiceWork("navigation.stopList",()=>effectiveCurrent().list?.scroller.stop());
-    traceServiceWork("navigation.setStack",()=>setStack((entries) => [...entries, { page: next, ...data }]));
+    traceServiceWork("navigation.setStack",()=>setStack((entries) => [...(replace&&entries.at(-1)===replace?entries.slice(0,-1):entries), prepared??{ page: next, ...data }]));
   }
   function finishPopPage(leaving: Entry) {
     if (effectiveCurrent() !== leaving || effectiveStack().length <= 1) return false;
@@ -967,9 +970,73 @@ export default function WatchRSS(props: {
     )
       setLoading(false);
   }
+  // A speculative chapter has no navigation or persistence ownership. The
+  // keyed owner survives promotion, including its page geometry and textures.
+  interface PreparedChapter {origin:Entry;entry:Entry}
+  const [preparedChapter,setPreparedChapter]=createSignal<PreparedChapter>();
+  const [retiringChapter,setRetiringChapter]=createSignal<Entry>();
+  const releaseRetiringChapter=()=>setRetiringChapter(undefined);
+  onCleanup(()=>cancelFramePreparation(releaseRetiringChapter));
+  let requestedChapter:string|undefined;
+  let preparationRevision=0;
+  let idlePreparation:ReturnType<typeof yieldIdleFrame>|undefined;
+  function discardPreparedChapter(){
+    preparationRevision++;requestedChapter=undefined;
+    idlePreparation?.cancel();idlePreparation=undefined;setPreparedChapter(undefined);
+  }
+  onCleanup(discardPreparedChapter);
+  onCleanup(onMemoryTrim(5,level=>{if(level>0){discardPreparedChapter();releaseRetiringChapter();}}));
+  createEffect(()=>{
+    const prepared=preparedChapter(),current=effectiveCurrent();
+    if(!foreground()||prepared&&current!==prepared.origin)discardPreparedChapter();
+  });
+  const mountedEntries=createMemo(()=>{
+    const stack=effectiveStack(),prepared=preparedChapter();
+    const retired=retiringChapter();
+    if(prepared&&prepared.origin===stack.at(-1)&&!stack.includes(prepared.entry))return [prepared.entry,...stack];
+    return retired&&!stack.includes(retired)?[retired,...stack]:stack;
+  });
+  async function prepareChapter(origin:Entry,chapter:Article,step:1|-1){
+    if(!foreground()||effectiveCurrent()!==origin||!settings().readerPageMode||memoryPressureLevel()>0)return;
+    const key=origin.readerArticle?.id+'|'+chapter.id+'|'+step;
+    if(requestedChapter===key)return;
+    discardPreparedChapter();requestedChapter=key;
+    const revision=preparationRevision;
+    const valid=()=>revision===preparationRevision&&effectiveCurrent()===origin&&foreground()&&memoryPressureLevel()===0;
+    try{
+      idlePreparation=yieldIdleFrame();await idlePreparation.result;
+      if(!valid())return;
+      const full=await props.services.getArticle(chapter.id);
+      if(!full||readerBodyState(full)||!valid())return;
+      idlePreparation=yieldIdleFrame();await idlePreparation.result;
+      if(valid())traceServiceWork("reader.prepareChapter",()=>setPreparedChapter({origin,entry:{page:'reader',readerStartDirection:step,readerArticle:{...full,read:true},readerFromWatchLater:false}}));
+    }catch{/* Cold opening retries with the normal error and recovery UI. */}
+    finally{if(revision===preparationRevision){idlePreparation=undefined;if(!preparedChapter())requestedChapter=undefined;}}
+  }
+  function matchesPreparedChapter(prior:Article,full:Article){
+    // Compare against the freshly fetched article before exposing its retained
+    // reader. Unrecognized mutable metadata forces a fresh mount.
+    const file=prior.importedText,next=full.importedText;
+    if(!!file!==!!next||file&&next&&(file.marker!==next.marker||file.byteLength!==next.byteLength||file.chunkBytes!==next.chunkBytes))return false;
+    for(const key of Object.keys({...full,...prior}) as (keyof Article)[]){
+      if(key==='read'||key==='importedText'||prior[key]===full[key])continue;
+      if(key==='contentBlocks'){
+        const a=prior.contentBlocks??[],b=full.contentBlocks??[];
+        if(a.length===b.length&&a.length<=64&&a.every((block,i)=>{
+          const other=b[i];
+          return block.type==='text'&&other?.type==='text'&&
+            Object.entries(block).every(([name,value])=>other[name as keyof typeof other]===value)&&Object.keys(block).length===Object.keys(other).length;
+        }))continue;
+      }
+      if(key==='offlineMedia'&&!Object.keys(prior.offlineMedia??{}).length&&!Object.keys(full.offlineMedia??{}).length)continue;
+      return false;
+    }
+    return true;
+  }
+
   let articleOpenRevision=0;
   onCleanup(()=>{articleOpenRevision++;});
-  async function openArticle(item: Article, fromWatchLater = false, replaceReader = false) {
+  async function openArticle(item: Article, fromWatchLater = false, replaceReader = false, readerStartDirection?:1|-1) {
     const origin=effectiveStack(),revision=++articleOpenRevision;
     const active=()=>revision===articleOpenRevision&&effectiveStack()===origin&&foreground()&&motion.phase==="idle";
     const previousReader=replaceReader&&effectiveCurrent().page==="reader"?effectiveCurrent():undefined;
@@ -991,14 +1058,70 @@ export default function WatchRSS(props: {
             : c,
         ),
       );
-      traceServiceWork("reader.setPage",()=>setPage("reader", {
-        readerArticle: { ...full, read },
-        readerFromWatchLater: fromWatchLater,
+      const staged=preparedChapter();
+      let prepared=staged&&staged.origin===previousReader&&
+        staged.entry.readerStartDirection===readerStartDirection&&staged.entry.reader?.ready?.()&&staged.entry.reader.activatePreparedChapter&&matchesPreparedChapter(staged.entry.readerArticle!,full)?staged.entry:undefined;
+      if(prepared){
+        await prepared.reader!.activatePreparedChapter!();
+        if(!active())return;
+        if(preparedChapter()?.entry!==prepared)prepared=undefined;
+        else traceServiceWork("reader.preparedChapterHit",()=>{});
+      }
+      traceServiceWork("reader.setPage",()=>batch(()=>{
+        if(prepared)setRetiringChapter(previousReader);
+        setPage("reader", {
+          readerArticle: { ...full, read },readerStartDirection,
+          readerFromWatchLater: fromWatchLater,
+        },previousReader,prepared);
       }));
-      if(previousReader)setStack(entries=>entries.filter(entry=>entry!==previousReader));
+      if(prepared)requestFramePreparation(releaseRetiringChapter);
     } catch (e) {
       if(active())setError(String(e));
     }
+  }
+  // Keep input ownership across the interval in which the chapter route is
+  // replaced. Each gesture stays attached to one chapter transition.
+  type ChapterCrossing={origin:Entry;target:string;directions:number[]};
+  const [crossing,setCrossing]=createSignal<ChapterCrossing>();
+  const collecting=()=>{
+    const item=crossing(),current=effectiveCurrent();
+    return !!item&&foreground()&&current.page==='reader'&&(current===item.origin||current.readerArticle?.id===item.target);
+  };
+  const heldCrossingContacts=new Set<number>();
+  const collectDirection=(step:number)=>{if(step&&collecting())traceServiceWork("reader.chapterInput",()=>crossing()!.directions.push(step),step);};
+  createGesture({region:{rect:()=>collecting()?{x:0,y:0,w:width,h:height}:null},
+    onDown:c=>heldCrossingContacts.add(c.id),onUp:c=>heldCrossingContacts.delete(c.id),onCancel:c=>heldCrossingContacts.delete(c.id),
+    onTap:contact=>collectDirection(novelPageDirection(contact.x,width))});
+  const heldCrossingSwipes=new Set<number>();
+  createGesture({region:{rect:()=>collecting()?{x:width*.2,y:0,w:width*.6,h:height}:null},axis:'x',onDown:c=>heldCrossingSwipes.add(c.id),onUp:c=>heldCrossingSwipes.delete(c.id),onCancel:c=>heldCrossingSwipes.delete(c.id),
+    onPanEnd:contact=>{const dx=contact.x-contact.startX;if(Math.abs(dx)>=28)collectDirection(dx<0?1:-1);}});
+  async function crossChapter(chapter:Article,step:1|-1,queued:number[]){
+    const origin=effectiveCurrent(),reader=origin.reader;
+    if(!reader||origin.page!=='reader'||crossing())return;
+    const item={origin,target:chapter.id,directions:queued};
+    setCrossing(item);
+    try{
+      reader.pause();reader.scroller.stop();await reader.flushProgress();
+      if(!collecting()||effectiveCurrent()!==origin)return;
+      await openArticle(chapter,false,true,step);
+      const entry=effectiveCurrent();
+      if(entry===origin||entry.readerArticle?.id!==chapter.id)return;
+      // Reader readiness includes asynchronous progress restore and the first
+      // completed page. Input during this time is kept by the stable owner.
+      while(collecting()&&effectiveCurrent()===entry&&(!entry.reader?.ready?.()||heldCrossingContacts.size||heldCrossingSwipes.size)){
+        if(entry.reader?.failed?.()||readerBodyState(entry.readerArticle))return;
+        await delay(16).result;
+      }
+      if(!collecting()||effectiveCurrent()!==entry)return;
+      traceServiceWork("reader.chapterTurn",()=>{},item.directions.length);
+      const turns=item.directions;
+      setCrossing(undefined);
+      for(const direction of turns){
+        const transition=crossing();
+        if(transition)transition.directions.push(direction);else entry.reader?.turnPage?.(direction);
+      }
+    }catch(error){if(effectiveCurrent()===origin)setError(String(error));}
+    finally{if(crossing()===item)setCrossing(undefined);}
   }
   async function openArticleActions(item: Article) {
     if (busy()) return;
@@ -1653,7 +1776,7 @@ export default function WatchRSS(props: {
               </View>
             }
           >
-            <HomeRoutes
+            <Show when={entryPage()!=="reader"}><HomeRoutes
               ownerChoiceNetwork={ownerChoiceNetwork}
               foreground={foreground}
               goHome={goHome}
@@ -1862,8 +1985,11 @@ export default function WatchRSS(props: {
               onUrl={receiveBluetoothUrl}
               popPage={popPage}
             />
+            </Show>
           </Show>
           <ReaderRoutes
+            preparingChapter={(preparedChapter()?.entry===entry||retiringChapter()===entry)&&!active()} prepareChapter={(chapter,step)=>void prepareChapter(entry,chapter,step)}
+            capturePageInput={!!crossing()} crossChapter={(chapter,step,queued)=>void crossChapter(chapter,step,queued)}
             openNovelChapter={article=>openArticle(article,false,true)}
             updateSettings={updateSettings}
             entry={entry}
@@ -1948,7 +2074,7 @@ export default function WatchRSS(props: {
       style={{ width, height }}
     >
       <View class="absolute inset-0" accessibilityHidden={warningShown()}>
-        <For each={effectiveStack()}>{renderPage}</For>
+        <For each={mountedEntries()}>{renderPage}</For>
         <TopNotice message={error()} width={width} height={height} round={metrics.shape==="round"}
           top={noticeFrame().top+38} maxWidth={noticeFrame().width-24} background="#4b2030" color="#ffd5dc" />
         <Show when={busy()}>

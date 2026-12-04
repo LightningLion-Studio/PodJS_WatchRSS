@@ -1,5 +1,5 @@
 import {ActiveBatterySession} from '@podjs/framework/telemetry';
-import {kv} from '@podjs/framework/watch';
+import {kv,onLifecycleCheckpoint} from '@podjs/framework/watch';
 import {application,battery,hostOperation,fileChunks,base64ToBytes,bytesToBase64,delay,type DownloadResult} from '@podjs/framework/services';
 import config from '../../pod.config.json';
 import {watchAppVersion} from '../core/app-version.ts';
@@ -38,7 +38,12 @@ export async function installationId(){
     kv.set('watchrss.telemetry.install-id',id);return id;
   })().finally(()=>{identityPromise=undefined;});
 }
-export const usageTelemetry=new WatchUsageTelemetry({get:key=>kv.get<string>(key),set:(key,value)=>kv.set(key,value)},{
+// This rollup has one foreground writer. Keep counters visible between
+// captures, and wait for durable storage before the host suspends the guest.
+onLifecycleCheckpoint(()=>kv.flushDeferred());
+export const usageTelemetry=new WatchUsageTelemetry({get:key=>kv.get<string>(key),set:(key,value)=>{
+  if(key==='watchrss.sync.account-telemetry.v1')kv.setDeferred(key,value);else kv.set(key,value);
+}},{
   async freshAccount(){const account=await summaryAccountStore.read();if(!account)throw new Error('No bound account');
     return new WatchTokenManager(summaryAccountStore,{backendBaseUrl:account.backendBaseUrl,transport,appVersion:watchAppVersion}).freshAccount();},
   async identity(){if(!deviceId)throw new Error('Telemetry identity not ready');return {installId:await installationId(),deviceId:await deviceId()};},

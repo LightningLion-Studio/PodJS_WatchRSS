@@ -20,11 +20,11 @@ import {titleHighlightRects,highlightCenter} from "../reader/speech-highlight-la
 import { readerChrome } from "../reader/chrome.ts";
 import type { ReaderPreset } from "../reader/preset.ts";
 import { requestReaderLayout } from "../reader/platform-layout.ts";
-import {getDisplayMetrics,getFontMetrics,hasCapability} from "@podjs/framework/watch";
+import {getDisplayMetrics,getFontMetrics,hasCapability,kv} from "@podjs/framework/watch";
 import type {NativeBlockLayouts,ReaderRow} from "../reader/content-layout.ts";
 import { createContentLayouter, presetContentFont, readerColor } from "../reader/content-layout.ts";
 import {onFrame} from "@pocketjs/framework/lifecycle";
-import {hostOperation,textLayout} from "@podjs/framework/services";
+import {delay,hostOperation,textLayout} from "@podjs/framework/services";
 import {roundTextShift} from "../reader/round-text.ts";
 import {wrapFieldText} from "../reader/field-wrap.ts";
 import {measuredLines} from "../reader/measured-text.ts";
@@ -35,7 +35,7 @@ import {summaryDisplayText,summaryTokenUsageText,type SummaryState} from "../llm
 import {createMemo,createSignal,createEffect,onCleanup,For,Show} from "solid-js";
 import {Image,Text,View,type NodeMirror} from "@pocketjs/framework/components";
 import {getOps} from "@pocketjs/framework/host";
-import {ReaderBody,type ReaderBodyHandle} from "./ReaderBody.tsx";
+import {ReaderBody,progressiveReaderEnabled,type ReaderBodyHandle} from "./ReaderBody.tsx";
 import {ArticleSource} from "./ArticleSource.tsx";
 import type {PositionedScrollEntry,ScrollEntry} from "./ScrollEntries.tsx";
 import type {Article,AppServices} from "./service.ts";
@@ -45,6 +45,7 @@ import {isImportedContentUrl} from "../core/imported-content.ts";
 import type {SpeechAnchor} from "../reader/speech-segments.ts";
 
 function ReaderScreenImpl(props:{
+ chapterEdge?:1|-1;preparingChapter?:boolean;onPrepareChapter?:(chapter:NovelChapter,step:1|-1)=>void;capturePageInput?:boolean;onCrossChapter?:(chapter:NovelChapter,step:1|-1,queued:number[])=>void;
  pageMode?:boolean;onPageMode?:(value:boolean)=>void;touchOrigin?:{left:number;top:number};onOpenChapter?:(article:Article)=>Promise<void>;onBackHandler?:(handler:(()=>boolean)|undefined)=>void;
  highlight?:SpeechHighlight;mediaCacheMode?:string;
  preset:ReaderPreset;article:Article;services:AppServices;width:number;height:number;fontSize:number;lineHeight:number;
@@ -108,6 +109,9 @@ function ReaderScreenImpl(props:{
  });
  const disclosureLineHeight=14;
  const disclosureEntries=createMemo<ScrollEntry[]>(()=>{
+  // Novel headers never render the summary disclosure. Leave the original
+  // preparation order on the legacy path.
+  if(novel()&&pageMode()&&progressiveReaderEnabled())return [];
   const round=getDisplayMetrics().shape==='round';
   const diameter=Math.min(props.width,props.height);
   const safeSide=Math.floor((diameter-16)/Math.SQRT2);
@@ -283,8 +287,23 @@ function ReaderScreenImpl(props:{
   ]);
   const bodyState=()=>bodyRetryFailed()?'failed':readerBodyState(article());
   const bodyNotice=()=>retryingBody()?'正在加载…':bodyState()==='restoring'?'正在从云端恢复':'加载失败可重试';
-  return <><Show when={!bodyState()} fallback={<View debugName="ReaderBodyUnavailable" class="absolute inset-0 items-center justify-center" style={{bgColor:readerColor(props.preset.background.colorArgb)}}><Text class="absolute left-[28] right-[28] top-[42] text-center text-sm" style={{textColor:chrome().content}}>{props.article.title}</Text><View onPress={()=>void retryBody()} focusable={!retryingBody()} accessibilityRole="button" accessibilityLabel="重试加载正文" class="absolute left-[24] right-[24] top-[98] h-[64] items-center justify-center active:scale-96"><Text class="text-sm" style={{textColor:chrome().content}}>{bodyNotice()}</Text><Text class="text-xs" style={{textColor:chrome().content}}>点此重试</Text></View></View>}><ReaderBody progressivePagination={novel()||!!article().importedText} pageMode={pageMode()} fitRoundText={fitRoundText()} touchOrigin={props.touchOrigin} onMoving={setMoving} progressStore={props.services.readingProgress} syncV3ReadingProgress={props.services.syncV3ReadingProgress} imported={article().importedText&&props.services.loadImportedTextChunk?{handle:article().importedText!,read:index=>props.services.loadImportedTextChunk!(article().importedText!,index)}:undefined} highlight={activeHighlight()} speechPlaying={props.speaking} speechTitleCenter={titleRects().length?22+highlightCenter(titleRects())!:undefined} highlightColor={highlightColor()} onSpeechControls={anchor=>props.onSpeechControls(speechArticle(),anchor)} preset={props.preset} articleId={props.article.id} text={article().content} blocks={article().contentBlocks??[{type:"text",text:article().content,style:"body"}]} offlineMedia={offlineMedia()} baseUrl={article().link} width={props.width} height={props.height} top={0} fontSize={props.fontSize} lineHeight={props.lineHeight} active={props.active&&!webWarning()&&!novelMenu()} autoStart={props.autoStart} keepAwake={props.keepAwake} speed={props.speed} pageSeconds={props.pageSeconds} header={header()} footer={footer()} onMedia={block=>props.onMedia({...article(),offlineMedia:offlineMedia()},block)} onControls={props.onControls} onImportedError={()=>{setHandle(undefined);setBodyRetryFailed(true);}} onError={props.onError} ref={value=>{setHandle(value);props.ref(value);}}/></Show><Show when={novel()}><NovelReadingMenu width={props.width} height={props.height} active={props.active} expanded={novelMenu()} moving={moving()} pageMode={pageMode()} preset={props.preset} onExpanded={value=>{handle()?.pause();setNovelMenu(value);}} onMode={value=>{setPageMode(value);if(value)void hostOperation("ui.toast",{message:"轻点左侧上一页，轻点右侧下一页"}).result.catch(()=>{});}} onSpeak={()=>props.onSpeechControls(speechArticle())}/></Show><Show when={webWarning()}><OriginalWebConfirm width={props.width} height={props.height} onCancel={()=>setWebWarning(false)} onConfirm={()=>{setWebWarning(false);void openBrowserUrl(props.article.link??"","article",props.preset).catch(error=>props.onError(browserOpenFailureMessage(error)));}}/></Show></>;
+  return <><Show when={!bodyState()} fallback={<View debugName="ReaderBodyUnavailable" class="absolute inset-0 items-center justify-center" style={{bgColor:readerColor(props.preset.background.colorArgb)}}><Text class="absolute left-[28] right-[28] top-[42] text-center text-sm" style={{textColor:chrome().content}}>{props.article.title}</Text><View onPress={()=>void retryBody()} focusable={!retryingBody()} accessibilityRole="button" accessibilityLabel="重试加载正文" class="absolute left-[24] right-[24] top-[98] h-[64] items-center justify-center active:scale-96"><Text class="text-sm" style={{textColor:chrome().content}}>{bodyNotice()}</Text><Text class="text-xs" style={{textColor:chrome().content}}>点此重试</Text></View></View>}><ReaderBody preparingChapter={props.preparingChapter} onApproachChapter={step=>{
+    const chapter=step<0?navigation()?.previous:navigation()?.next;
+    if(chapter)props.onPrepareChapter?.(chapter,step);
+   }} chapterEdge={props.chapterEdge} capturePageInput={props.capturePageInput} onChapterEdge={(step,queued)=>{
+    const chapter=step<0?navigation()?.previous:navigation()?.next;
+    if(chapter)props.onCrossChapter?.(chapter,step,queued);
+   }} progressivePagination={novel()||!!article().importedText} pageMode={pageMode()} fitRoundText={fitRoundText()} touchOrigin={props.touchOrigin} onMoving={setMoving} progressStore={props.services.readingProgress} syncV3ReadingProgress={props.services.syncV3ReadingProgress} imported={article().importedText&&props.services.loadImportedTextChunk?{handle:article().importedText!,read:index=>props.services.loadImportedTextChunk!(article().importedText!,index)}:undefined} highlight={activeHighlight()} speechPlaying={props.speaking} speechTitleCenter={titleRects().length?22+highlightCenter(titleRects())!:undefined} highlightColor={highlightColor()} onSpeechControls={anchor=>props.onSpeechControls(speechArticle(),anchor)} preset={props.preset} articleId={props.article.id} text={article().content} blocks={article().contentBlocks??[{type:"text",text:article().content,style:"body"}]} offlineMedia={offlineMedia()} baseUrl={article().link} width={props.width} height={props.height} top={0} fontSize={props.fontSize} lineHeight={props.lineHeight} active={props.active&&!webWarning()&&!novelMenu()} autoStart={props.autoStart} keepAwake={props.keepAwake} speed={props.speed} pageSeconds={props.pageSeconds} header={header()} footer={footer()} onMedia={block=>props.onMedia({...article(),offlineMedia:offlineMedia()},block)} onControls={props.onControls} onImportedError={()=>{setHandle(undefined);setBodyRetryFailed(true);}} onError={props.onError} ref={value=>{setHandle(value);props.ref(value);}}/></Show><Show when={novel()}><NovelReadingMenu width={props.width} height={props.height} active={props.active} expanded={novelMenu()} moving={moving()} pageMode={pageMode()} preset={props.preset} onExpanded={value=>{handle()?.pause();setNovelMenu(value);}} onMode={value=>{setPageMode(value);if(value)void hostOperation("ui.toast",{message:"轻点左侧上一页，轻点右侧下一页"}).result.catch(()=>{});}} onSpeak={()=>props.onSpeechControls(speechArticle())}/></Show><Show when={webWarning()}><OriginalWebConfirm width={props.width} height={props.height} onCancel={()=>setWebWarning(false)} onConfirm={()=>{setWebWarning(false);void openBrowserUrl(props.article.link??"","article",props.preset).catch(error=>props.onError(browserOpenFailureMessage(error)));}}/></Show></>;
  }}</ArticleSource>;
 }
 
-export function ReaderScreen(props:Parameters<typeof ReaderScreenImpl>[0]) {return traceServiceWork("reader.ReaderScreen",()=>ReaderScreenImpl(props));}
+export function ReaderScreen(props:Parameters<typeof ReaderScreenImpl>[0]) {
+ const mount=()=>traceServiceWork("reader.ReaderScreen",()=>ReaderScreenImpl(props));
+ if(!props.pageMode||!(isNovelChapter(props.article.link)||props.article.importedText)||!progressiveReaderEnabled())return mount();
+ // Let navigation publish its surface before the reader creates its controls.
+ const [ready,setReady]=createSignal(false);
+ const timer=delay(1);
+ void timer.result.then(()=>setReady(true),()=>{});
+ onCleanup(()=>timer.cancel());
+ return <Show when={ready()}>{(_ready)=>mount()}</Show>;
+}

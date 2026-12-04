@@ -1,7 +1,7 @@
 {
   "path": "../../PodJS/podjs-watch",
-  "revision": "d4196e0095fe4390527cb7287bfe82ea200b8779",
+  "revision": "699a7894dbfbe7e5c9eda5f16ec6d011b4a5f47b",
   "requiresLocalChanges": false,
   "pocketjsRevision": "75d79c5b6bd6a56d42ee78b7f61552a4371b8ab6",
-  "branch": "t-reader-100k-fw"
+  "branch": "t-reader-reopen-fw"
 }

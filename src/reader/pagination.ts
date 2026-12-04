@@ -8,7 +8,7 @@ import type {ReaderPreset} from './preset.ts';
 
 export interface PageAnchor {section:'header'|'body'|'footer';character:number;blockIndex:number;sourceStart:number;sectionOffset:number}
 export interface PageLine {row:ReaderRow;left:number;top:number;width:number}
-export interface BookPage {anchor:PageAnchor;lines:PageLine[];controls?:{index:number;offset:number;height:number}[];loading?:number}
+export interface BookPage {anchor:PageAnchor;lines:PageLine[];controls?:{index:number;offset:number;height:number}[];loading?:number;sourceByteStart?:number}
 export interface PaginationOptions {width:number;height:number;round:boolean;fontSize:number;preset?:ReaderPreset;measure:(text:string,slot:number)=>number;measureBatch?:MeasureTextBatch;measureWithHint?:(first:string,hint:string,slot:number)=>number;ratios?:Readonly<Record<number,number>>;header?:readonly number[];footer?:readonly number[];unloaded?:(index:number)=>boolean}
 /** The entire line rectangle, including its top and bottom corners, fits the circle. */
 export function circleLineBounds(width:number,height:number,top:number,lineHeight:number,round:boolean,margin=6){

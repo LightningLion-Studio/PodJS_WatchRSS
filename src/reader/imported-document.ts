@@ -77,6 +77,7 @@ export class ImportedReaderDocument {
  // Retain three text/layout windows; evicted windows keep only measured height.
  private heights=new Map<number,number>();
  private busy=false;
+ private pendingPage?:Promise<void>;
  private closed=false;
  private epoch=0;
  private cached:ContentLayout|undefined;
@@ -109,6 +110,13 @@ export class ImportedReaderDocument {
    while(this.chunks.size>3)this.chunks.delete(this.chunks.keys().next().value!);
    this.publish();
   }finally{if(epoch===this.epoch)this.busy=false;}
+ }
+ /** Do not lose a paged read when its owner is rebuilt while another
+  * chunk is still arriving. Continuous scrolling retains its old policy. */
+ ensurePage(index:number):Promise<void>{
+  const task=(this.pendingPage??Promise.resolve()).catch(()=>{}).then(()=>this.ensure(index));
+  this.pendingPage=task;
+  return task.finally(()=>{if(this.pendingPage===task)this.pendingPage=undefined;});
  }
  async visible(offset:number,height:number):Promise<void>{
   if(this.busy||this.closed)return;
@@ -149,9 +157,9 @@ export class ImportedReaderDocument {
   const chosen=before?.blockIndex===anchor.chunkIndex?before:after?.blockIndex===anchor.chunkIndex?after:undefined;
   return chosen?Math.max(0,Math.min(max,header+chosen.top+chosen.gap+anchor.fraction*(chosen.height-chosen.gap))):Math.min(max,header);
  }
- progress(anchor:ImportedReadingAnchor):number {
+ progress(anchor:ImportedReadingAnchor,byteOffset?:number):number {
   if(anchor.section==="header")return 0;if(anchor.section==="footer")return 1;
-  return Math.fround(Math.max(0,Math.min(1,(anchor.chunkIndex*this.handle.chunkBytes+importedBytesBefore(this.text(anchor.chunkIndex)??"",anchor.charOffset))/Math.max(1,this.handle.byteLength))));
+  return Math.fround(Math.max(0,Math.min(1,(anchor.chunkIndex*this.handle.chunkBytes+(byteOffset??importedBytesBefore(this.text(anchor.chunkIndex)??"",anchor.charOffset)))/Math.max(1,this.handle.byteLength))));
  }
  close(){this.closed=true;this.epoch++;this.chunks.clear();this.heights.clear();this.cached=undefined;}
 }

@@ -16,7 +16,7 @@ export function systemTextOptions(row:ReaderRow & {kind:"text"},style:ContentSty
 
 export function requiresReaderSystemText(text:string,preset?:ReaderPreset,style:ContentStyle="body"):boolean {
  const spec=preset?(style==="body"?preset.body:resolvedReaderStyle(preset,style)):undefined;
- return requiresSystemText(text)||!!spec;
+ return !!spec||requiresSystemText(text);
 }
 
 /** Exact line texture geometry shared by visible rows and adjacent-page preparation. */

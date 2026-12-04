@@ -69,6 +69,7 @@ export type RouteEntry = {
   imageFilePath?: string;
   reader?: ReaderBodyHandle;
   readerArticle?: Article;
+  readerStartDirection?:1|-1;
   readerFromWatchLater?: boolean;
   /** One-shot playback request. Opening the menu does not consume it. */
   speechStart?: { article: Article; anchor?: import("../../reader/speech-segments.ts").SpeechAnchor };

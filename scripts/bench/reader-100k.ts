@@ -2,6 +2,9 @@ import {createBookPaginator,bookPageForAnchor} from '../../src/reader/pagination
 import {readerFixtures, memoFixture} from './reader-100k-fixture'
 import {RawTextHistory} from '../../src/notes/raw-text-history'
 import {localPageIndex} from '../../src/reader/book-page-index'
+import {ImportedPageBook} from '../../src/reader/imported-page-book'
+import {ImportedReaderDocument,importedByteTarget,importedCharForByte} from '../../src/reader/imported-document'
+import {SourcePageBook} from '../../src/reader/source-page-book'
 import {ProgressiveBook,type BookPosition} from '../../src/reader/progressive-book'
 import {MemoRepository} from '../../src/notes/repository'
 import type {ContentBlock} from '../../src/reader/content'
@@ -18,6 +21,7 @@ const measure=(text:string)=>Array.from(text).length*10
 const variant=process.argv[2]??'after'
 if(variant!=='before'&&variant!=='after')throw Error('Use before or after')
 const baseline=variant==='before'
+const scanOnly=process.env.READER_BENCH_SCAN_ONLY==='1'
 const paginationModule=process.env.READER_BENCH_BASELINE_PAGINATION
 const sqlStoreModule=process.env.READER_BENCH_BASELINE_SQL
 const historyModule=process.env.READER_BENCH_BASELINE_HISTORY
@@ -47,15 +51,16 @@ for(const [name,chapters] of Object.entries(readerFixtures)){
     const turn=performance.now()-started
     return {elapsed,turn,cold:turn,max:elapsed}
    }
-   let book:ProgressiveBook|undefined,max=0
+   let book:ProgressiveBook|SourcePageBook|undefined,max=0
    let target:BookPosition={progress:{offset:0,updatedAt:0,progress:fraction,textAnchor:{character,fraction:0}}}
    try{
     return await new Promise<{elapsed:number;turn:number;cold:number;max:number}>((resolve,reject)=>{
      let elapsed=0,coldAt=0
-     book=new ProgressiveBook([block(text)],{...options,
-      pageIndex:withIndex?pageIndex:undefined,measure:measured,measureBatch:texts=>{batches++;return texts.map(measured)},
+     const geometry={...options,
+      pageIndex:withIndex?pageIndex:undefined,measure:measured,measureBatch:(texts:readonly string[])=>{batches++;return texts.map(measured)},
       slices:{clock:()=>performance.now(),onSlice:ms=>{max=Math.max(max,ms)}},
-     },()=>{
+     }
+     const changed=()=>{
       const view=book!.viewport(target,text.length,false)
       if(view&&!coldAt){
        elapsed=performance.now()-begin
@@ -71,22 +76,57 @@ for(const [name,chapters] of Object.entries(readerFixtures)){
        return
       }
       book!.focus(target,text.length,direction,false)
-     },reject)
+     }
+     const source=block(text)
+     if(source.type!=='text')throw Error('Invalid fixture')
+     book=scanOnly?new ProgressiveBook([source],geometry,changed,reject):new SourcePageBook(source,geometry,changed,reject)
      book.focus(target,text.length,direction,false)
     })
    }finally{book?.close()}
   }
   const start=await sample(chapters[0]!,0),reopened=await sample(chapters.at(-1)!,.85,1,!baseline)
   if(!baseline){
-   if(!pageIndex.read()?.checkpoints.length)throw Error('No persisted checkpoints')
+   if(scanOnly&&!pageIndex.read()?.checkpoints.length)throw Error('No persisted checkpoints')
    const cached=await sample(chapters.at(-1)!,.85,-1,true)
    if(i){indexed.push(cached.elapsed);reverse.push(cached.cold);max.push(cached.max)}
   }
   const jumped=chapters.length>1?await sample(chapters.at(-1)!,0):undefined
   if(i){first.push(start.elapsed);turn.push(start.turn);cold.push(start.cold);resume.push(reopened.elapsed);max.push(Math.max(start.max,reopened.max,jumped?.max??0));if(jumped)jump.push(jumped.elapsed)}
  }
- console.log(JSON.stringify({variant,name,first:p95(first),hotTurn:p95(turn),coldTurn:baseline?null:p95(cold),resume:p95(resume),indexedResume:indexed.length?p95(indexed):null,coldReverse:reverse.length?p95(reverse):null,
+ console.log(JSON.stringify({variant,name,first:p95(first),hotTurn:p95(turn),coldTurn:baseline?null:p95(cold),resume:p95(resume),repeatedResume:indexed.length?p95(indexed):null,coldReverse:reverse.length?p95(reverse):null,
   jump:jump.length?p95(jump):null,maxSlice:+Math.max(...max).toFixed(3),measurements:calls,batchCalls:batches}))
+}
+if(!baseline){
+ for(const [name,chapters] of Object.entries({chapters:readerFixtures.chapters,unbroken:readerFixtures.unbroken})){
+  const text=chapters.at(-1)!,resume:number[]=[],slices:number[]=[]
+  const handle={marker:'watchrss-watch-content:fixture.txt',byteLength:text.length*3,chunkBytes:16383,chunkCount:Math.ceil(text.length*3/16383)}
+  const byteTarget=importedByteTarget(handle,.85)
+  for(let i=0;i<21;i++){
+   const start=performance.now()
+   const document=new ImportedReaderDocument(handle,async index=>text.slice(index*5461,(index+1)*5461),
+    async()=>({rows:[],height:0,textLength:0}),()=>{})
+   await document.ensurePage(byteTarget.chunkIndex)
+   const offset=importedCharForByte(document.text(byteTarget.chunkIndex)!,byteTarget.byteOffset)
+   const position={progress:{offset:0,updatedAt:0,progress:.85,importedAnchor:{
+    marker:handle.marker,chunkIndex:byteTarget.chunkIndex,charOffset:offset,fraction:0,
+   }}}
+   let book:ImportedPageBook|ProgressiveBook|undefined
+   try{
+    await new Promise<void>((resolve,reject)=>{
+     const geometry={...options,measure,slices:{clock:()=>performance.now(),onSlice:(ms:number)=>{if(i)slices.push(ms)}}}
+     const publish=()=>{
+      const view=book!.viewport(position,0,false)
+      if(view&&view.pages[view.index]?.loading===undefined)resolve()
+     }
+     book=scanOnly?new ProgressiveBook(document.blocks(),{...geometry,unloaded:index=>document.text(index)===undefined},publish,reject):
+      new ImportedPageBook(document,geometry,publish,reject)
+     book.focus(position,0,1,false)
+    })
+    if(i)resume.push(performance.now()-start)
+   }finally{book?.close();document.close()}
+  }
+  console.log(JSON.stringify({variant,source:'imported',name,resume:p95(resume),maxSlice:+Math.max(...slices).toFixed(3)}))
+ }
 }
  const sql=new Database(':memory:')
  sql.exec(`CREATE TABLE articles(id INTEGER PRIMARY KEY,content TEXT,reading_progress REAL);

@@ -40,6 +40,10 @@ interface ReaderRoutesProps {
   article: () => Article | null;
   setArticle: (article: Article) => void;
   openArticle: (article: Article) => Promise<void>;
+  capturePageInput:boolean;
+  preparingChapter:boolean;
+  prepareChapter:(article:Article,step:1|-1)=>void;
+  crossChapter:(article:Article,direction:1|-1,queued:number[])=>void;
   openNovelChapter: (article: Article) => Promise<void>;
   updateSettings:(patch:Partial<SettingsState>)=>void;
   setPage: SetPage;
@@ -160,6 +164,10 @@ export function ReaderRoutes(props: ReaderRoutesProps) {
             pageMode={props.settings().readerPageMode}
             onPageMode={value=>props.updateSettings({readerPageMode:value})}
             touchOrigin={frame()}
+            preparingChapter={props.preparingChapter} onPrepareChapter={props.prepareChapter}
+            chapterEdge={props.entry.readerStartDirection}
+            capturePageInput={props.capturePageInput}
+            onCrossChapter={props.crossChapter}
             onOpenChapter={props.openNovelChapter}
             onBackHandler={handler=>{props.entry.internalBack=handler;}}
             mediaCacheMode={props.settings().mediaCacheMode}

@@ -7,7 +7,7 @@ import type {ReaderTextEnvironment} from '../ui/ReaderTextRow.tsx';
 import {readerTextLineOptions,requiresReaderSystemText} from './system-text.ts';
 
 /** Only one already laid-out page in the direction of travel. */
-export function adjacentPageTextOptions(pages:readonly BookPage[],index:number,blocks:readonly ContentBlock[],fontSize:number,preset:ReaderPreset|undefined,fonts:ReaderFontResolver,environment:ReaderTextEnvironment,direction:1|-1=1):SystemTextLineOptions[] {
+export function adjacentPageTextOptions(pages:readonly BookPage[],index:number,blocks:readonly ContentBlock[],fontSize:number,preset:ReaderPreset|undefined,fonts:ReaderFontResolver,environment:ReaderTextEnvironment,direction:number=1):SystemTextLineOptions[] {
  const page=pages[index+direction];
  if(!environment.rasterSupported||!page||page.loading!==undefined)return [];
  const result:SystemTextLineOptions[]=[];
