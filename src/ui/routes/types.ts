@@ -70,6 +70,8 @@ export type RouteEntry = {
   reader?: ReaderBodyHandle;
   readerArticle?: Article;
   readerFromWatchLater?: boolean;
+  /** Ephemeral download page shown until `readerArticle` is ready; replaced by the reader entry. */
+  readerDownload?: import("../content-downloading.ts").ContentDownloadSession;
   /** One-shot playback request. Opening the menu does not consume it. */
   speechStart?: { article: Article; anchor?: import("../../reader/speech-segments.ts").SpeechAnchor };
   page: Page;

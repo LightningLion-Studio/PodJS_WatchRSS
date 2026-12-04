@@ -7,9 +7,10 @@ import {parseBookChapter, parseBookHeader} from '../books/package';
 import type {NovelChapter} from '../reader/novel';
 import {normalizeReadingProgress} from '../reader/progress';
 import type {ReadingProgress} from '../reader/types';
-import type {Article, Channel} from '../ui/service';
+import type {Article, ArticleDownloadProgress, Channel} from '../ui/service';
 import {entriesPerPage, type CatalogEntry} from './catalog';
 import {cidPattern, concat, text, utf8} from './crypto';
+import {BookPrefetch, type PrefetchBook} from './prefetch';
 import {DemandReader, type BookLocation} from './demand';
 import {SyncV3Error} from './http';
 import {restoreLegacy} from './legacy';
@@ -26,6 +27,7 @@ type LegacyIndex = {path: string; entries: CatalogEntry[]};
 const zeroHlc = '0000000000000-0000-0';
 
 export class WatchV3Books {
+  private readonly prefetch: BookPrefetch;
   private readonly demand: DemandReader;
   private readonly files: ReturnType<typeof createBookFiles>;
   private legacy?: {library: string; carrier: string; hash: string; index: LegacyIndex};
@@ -40,7 +42,8 @@ export class WatchV3Books {
       blob: (id,range) => this.read(() => runtime.api.blob(id,range,this.library)),
       prefetchDownloadUrls: cids => this.read(() => runtime.api.prefetchDownloadUrls(cids,this.library)),
       reportCorruptBlob: id => this.read(() => runtime.api.reportCorruptBlob(id,this.library)),
-    }, cache);
+    }, cache, false);
+    this.prefetch = new BookPrefetch(this.demand);
     this.files = createBookFiles(host);
   }
 
@@ -62,7 +65,42 @@ export class WatchV3Books {
     }
   }
 
+  cancelPrefetch() { this.prefetch.cancel(); }
+
+  startPrefetch() {
+    return this.prefetch.start(async check => {
+      const cursor = await this.runtime.store.cursor();
+      check();
+      if (!cursor) return [];
+      if (this.library !== cursor.libraryId) {
+        this.resetWindow();
+        this.library = cursor.libraryId;
+      }
+      const result: PrefetchBook[] = [];
+      let after = '';
+      for (;;) {
+        check();
+        const rows = await this.runtime.store.books(after);
+        if (!rows.length) break;
+        for (const {envelope} of rows) {
+          check();
+          const book = await this.book(envelope.entityId);
+          if (book?.body) result.push({...book.body, currentOrdinal: book.progress?.currentOrdinal ?? 0,
+            updatedAt: book.progress ? Number(book.progress.cursorHlc.slice(0, 13)) : undefined});
+        }
+        after = rows.at(-1)!.envelope.entityId;
+      }
+      await this.check();
+      return result;
+    });
+  }
+
   close() {
+    this.cancelPrefetch();
+    this.resetWindow();
+  }
+
+  private resetWindow() {
     this.demand.closeWindow();
     this.runtime.api.clearDirectCache();
     this.loaded=undefined;
@@ -220,20 +258,23 @@ export class WatchV3Books {
     return this.entries(book,first,3);
   }
 
-  async chapter(id: string): Promise<Article | null> {
+  async chapter(id: string, progress?: (event: ArticleDownloadProgress) => void): Promise<Article | null> {
     const route = chapterId(id);
     if (!route) return null;
     const book = await this.book(route.book), ordinal = route.ordinal;
     if (!book || ordinal > book.chapterCount || book.progress?.deletedOrdinals.includes(ordinal)) return null;
-    const [entry] = await this.entries(book,ordinal,1);
-    if (!entry) return null;
+    let entry: NovelChapter;
     const library=this.library;
     let raw: string;
     if (book.body) {
       const parts: Uint8Array[] = [];
-      await this.demand.chapter(book.body,ordinal,bytes => { parts.push(bytes); });
+      const row = await this.demand.chapter(book.body,ordinal,bytes => { parts.push(bytes); }, progress);
+      entry = this.article(book, row);
       raw = text(concat(...parts));
     } else {
+      const [chapter] = await this.entries(book,ordinal,1);
+      if (!chapter) return null;
+      entry = chapter;
       raw = await this.legacyWork(async () => {
         const {path,entries} = await this.legacyIndex(book), {byteOffset,byteLength} = entries[ordinal-1];
         const bytes = new Uint8Array(byteLength);
@@ -365,6 +406,7 @@ export async function readSyncV3PendingBookChapter(
   db: {query(sql: string, params?: readonly unknown[]): Promise<Record<string, unknown>[]>},
   itemId: number,
   openBooks: () => Promise<Pick<WatchV3Books, 'chapter'> | undefined> = openWatchV3Books,
+  progress?: (event: ArticleDownloadProgress) => void,
 ): Promise<{rawContent: string; content?: string; contentBlocks?: Article['contentBlocks']} | null> {
   const books = await openBooks();
   if (!books) return null;
@@ -375,7 +417,7 @@ export async function readSyncV3PendingBookChapter(
   const alias = rows[0];
   if (!alias?.book_id || !Number.isInteger(Number(alias.chapter_index))) return null;
   try {
-    const chapter = await books.chapter(idPrefix + String(alias.book_id) + ':' + Number(alias.chapter_index));
+    const chapter = await books.chapter(idPrefix + String(alias.book_id) + ':' + Number(alias.chapter_index), progress);
     if (!chapter) return null;
     return {rawContent: chapter.rawContent ?? '', content: chapter.content, contentBlocks: chapter.contentBlocks};
   } catch (error) {

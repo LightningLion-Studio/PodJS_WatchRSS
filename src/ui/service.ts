@@ -63,7 +63,15 @@ export type AddChannelPreview =
   | {kind:"existing";channel:Channel}
   | {kind:"ready";token:string;url:string;title:string;description:string|null};
 
+export interface ArticleDownloadProgress {
+  stage: 'connecting' | 'catalog' | 'body' | 'preparing';
+  loadedChunks: number;
+  totalChunks: number;
+  percent: number;
+}
+
 export interface AppServices {
+  subscribeArticleDownloadProgress?(articleId: string, listener: (progress: ArticleDownloadProgress) => void): () => void;
   readAccountStatus():Promise<import('../account/status.ts').AccountStatusSnapshot|null>;
   subscribeAccountStatus(listener:(change?:import('../account/status.ts').AccountStatusChange)=>void):()=>void;
   syncV3ReadingProgress?: {

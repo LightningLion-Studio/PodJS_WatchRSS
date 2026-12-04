@@ -66,7 +66,7 @@ export class WatchBlockCache implements BlockCache {
   readonly manifests = {
     has: (cid: string) => this.hasPath(this.manifestPath(cid)),
     get: (cid: string) => this.getPath(this.manifestPath(cid)),
-    put: (cid: string, wire: Uint8Array) => this.putPath(this.manifestPath(cid), wire),
+    put: (cid: string, wire: Uint8Array, background?: () => void) => this.putPath(this.manifestPath(cid), wire, background),
   };
   async has(blob: string, index: number) {
     return this.hasPath(this.path(blob, index));
@@ -121,18 +121,20 @@ export class WatchBlockCache implements BlockCache {
       return bytes;
     });
   }
-  async put(blob: string, index: number, wire: Uint8Array) {
+  async put(blob: string, index: number, wire: Uint8Array, background?: () => void) {
     const header = readHeader(wire);
     if (header.index !== index || header.index === manifestIndex || hex(header.id) !== blob) throw Error('invalid_block_key');
-    return this.putPath(this.path(blob, index), wire);
+    return this.putPath(this.path(blob, index), wire, background);
   }
-  private async putPath(path: string, wire: Uint8Array) {
+  private async putPath(path: string, wire: Uint8Array, background?: () => void) {
     if (wire.length > this.budget) throw Error('cache_storage_full');
     await this.lock(async () => {
       await this.initialize();
       const [total] = await this.db.query('SELECT COALESCE(SUM(bytes),0) AS bytes FROM sync3_watch_chunks WHERE path<>?',
         [path]);
+      background?.();
       let used = Number(total.bytes);
+      if (background && used + wire.length > this.budget) throw Error('cache_storage_full');
       if (used + wire.length > this.budget) {
         await this.flushUsedLocked(this.now());
       }

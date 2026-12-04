@@ -79,7 +79,11 @@ function start(){
  let syncV2:ReturnType<typeof watchSyncV2Product<import('../ui/sync-v2-view.ts').SyncV2UiPort>>|undefined,syncV2Ready:Parameters<NonNullable<import('./service').CloudSyncPorts['keysReady']>>[0]|undefined;
  const cleanups:(()=>void)[]=[onSqlChanged('watchrss-library',()=>{notifyLibraryChanged('remote');notifyNotesChanged();})];
  function armApprover(){cancelApproverPoll();cancelApproverPoll=()=>{};if(disposed||!pageActive||!approver?.active)return;const timer=delay(5000);cancelApproverPoll=()=>timer.cancel();void timer.result.then(async()=>{if(disposed||!pageActive||!approver?.active)return;await approver.poll();armApprover();}).catch(()=>{});}
- const updateExecution=()=>execution.foreground(visibility.active&&!localTransferActivity.active&&!playbackWork.active);
+ let updatePrefetch: (() => void) | undefined;
+ const updateExecution=()=>{
+  execution.foreground(visibility.active&&!localTransferActivity.active&&!playbackWork.active);
+  updatePrefetch?.();
+ };
  const updateVisibility=()=>{updateExecution();approver?.setForeground(visibility.active&&!localTransferActivity.active);armApprover();scheduler?.foreground(initialized&&visibility.active);handoff?.foregroundChanged(visibility.active);};
  cleanups.push(onLifecycleChange(state=>{visibility.lifecycle(state);updateVisibility();}),localTransferActivity.subscribe(active=>{updateExecution();approver?.setForeground(visibility.active&&!active);armApprover();scheduler?.hold(active||playbackWork.active);handoff?.localTransferChanged(active);}));
  cleanups.push(playbackWork.subscribe(active=>{updateExecution();scheduler?.hold(active||localTransferActivity.active);}));
@@ -121,15 +125,16 @@ function start(){
    return next;
   };
   const clearV2Keys=()=>{for(const key of heldKeys.values())key.fill(0);heldKeys.clear();};cleanups.push(clearV2Keys);
-  let reader: {scope:string; books:WatchV3Books; runtime:WatchV3Runtime;deviceId:string;cache:WatchBlockCache}|undefined;
+  let reader: {scope:string; cancelHttp():void; books:WatchV3Books; runtime:WatchV3Runtime;deviceId:string;cache:WatchBlockCache}|undefined;
   let readerTransport:{scope:string;caps:import('../sync-v3/http').BlobTransport}|undefined;
-  const clearReader=()=>{const previous=reader;reader=undefined;readerTransport=undefined;previous?.books.close();};
+  const clearReader=()=>{const previous=reader;reader=undefined;readerTransport=undefined;previous?.books.close();previous?.cancelHttp();};
   cleanups.push(clearReader);
   const openReader=async()=>{
    const account=await summaryAccountStore.read(),scope=cloudAccountIdentity(account);
    if(!account||!accountReady||disposed||identity!==scope||!SYNC_V2_PRODUCT.syncV2||!uuidAccount.test(account.userId))return;
    if(reader?.scope===scope)return reader;
-   const requireCurrent=()=>{guard.require();if(identity!==scope||!accountReady)throw Error('cloud_account_busy');};
+   const generation = accountGeneration;
+   const requireCurrent=()=>{guard.require();if(identity!==scope||generation!==accountGeneration||!accountReady)throw Error('cloud_account_busy');};
    const current=async()=>{
     requireCurrent();
     const latest=await summaryAccountStore.read();
@@ -142,9 +147,16 @@ function start(){
    const deviceId=await (await getLibrarySyncRepository()).deviceId();
    await current();
    if(reader?.scope===scope)return reader;
-   const request:CloudHostRequest=(method,args)=>{
+   const downloads = new Set<() => void>();
+   const request:CloudHostRequest=<T>(method:string,args:Record<string,unknown>)=>{
     if(method!=='file.delete'&&method!=='file.closeText')requireCurrent();
-    return host(method,args);
+    if (method === 'http.download') {
+      const operation = hostOperation<T>(method, args);
+      const cancel = () => operation.cancel();
+      downloads.add(cancel);
+      return operation.result.finally(() => downloads.delete(cancel));
+    }
+    return host<T>(method,args);
    };
    const [{createCloudHostPorts},{createWatchBlockCache}]=await Promise.all([
     import('./host-ports'),import('../sync-v3/block-cache'),
@@ -189,7 +201,7 @@ function start(){
    }).catch(()=>{});
    const cache=createWatchBlockCache(request,{require:requireCurrent},scope,current);
    const books=new WatchV3Books(v3,request,cache,new WatchCloudCodec(ports.crypto,{require:requireCurrent}),deviceId,current,()=>{scheduler?.trigger('library');});
-   return reader={scope,books,runtime:v3,deviceId,cache};
+   return reader={scope,books,runtime:v3,deviceId,cache,cancelHttp(){for(const cancel of downloads)cancel();}};
   };
   cleanups.push(bindWatchV3Books(async()=> (await openReader())?.books),bindWrb3(async()=>{
    const session=await openReader();
@@ -264,6 +276,20 @@ function start(){
    return result;
   };
   runtime=createCloudRuntime(host,getLibrarySyncRepository,guard,summaryAccountStore,()=>{notifyLibraryChanged('remote');notifyNotesChanged();},execution,{progress,onApprovalComplete:()=>scheduler?.approvalCompleted(),approver:(open,crypto)=>new CloudApproverController({open,crypto:createApproverCrypto(crypto)}),recordDiagnostic:value=>appLogger.i('CloudRecords',value),formatDiagnostic:value=>appLogger.i('CloudFormat',value),primaryV2:SYNC_V2_PRODUCT.syncV2,createSyncV3:createWatchSyncV3,keysReady,syncV2:syncV2Round});approvals=runtime.approvals;approver=runtime.approver;foreground();if(approver)cleanups.push(approver.subscribe(()=>{for(const fn of approverListeners)try{fn();}catch{}armApprover();}));cleanups.push(approvals.subscribe(()=>{notifyApproval();arm();}));
+  const prefetchEligible = () => !disposed && accountReady && visibility.active &&
+    !localTransferActivity.active && !playbackWork.active && runtime?.service.status.syncProtocol === 3 &&
+    runtime.service.status.phase === 'complete' && runtime.service.status.member?.readable;
+  let prefetchActive = false;
+  updatePrefetch = () => {
+    const eligible = !!prefetchEligible();
+    if (eligible === prefetchActive) return;
+    prefetchActive = eligible;
+    if (!eligible) { reader?.books.cancelPrefetch(); return; }
+    void openReader().then(session => {
+      if (session && session === reader && prefetchEligible()) return session.books.startPrefetch();
+    }).catch(() => {});
+  };
+  cleanups.push(runtime.service.subscribe(updatePrefetch));
   let accountId='',accountScope='',accountRead=0;
   const pollEligible=()=>{
    const status=runtime!.service.status;

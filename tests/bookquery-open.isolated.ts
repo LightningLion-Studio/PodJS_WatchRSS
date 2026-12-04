@@ -68,10 +68,12 @@ test(`production chapter open: ${mode}`,async()=>{
  await settle();expect(state()).toEqual(['home','articles']);
  const opening=rss.openArticle(article);await tick();
  if(mode==='superseded'){
+  // The superseded open never navigates; the newer one shows the download page at once.
   const first=resolveOpen,second=rss.openArticle({...article,id:'1812',title:'新章节'});
-  first(answer);await settle();expect(state()).toEqual(['home','articles']);expect(markCalls).toBe(0);
+  first(answer);await settle();expect(state()).toEqual(['home','articles','reader']);expect(markCalls).toBe(0);
+  expect(text()).toContain('新章节');expect(text()).not.toContain('Ready body');expect(text()).toContain('下载完成后自动打开');
   resolveOpen({...article,id:'1812',title:'新章节',content:'新章节正文'});await second;await opening;await settle();
-  expect(state().at(-1)).toBe('reader');expect(text()).toContain('新章节正文');expect(markCalls).toBe(1);
+  expect(state()).toEqual(['home','articles','reader']);expect(text()).toContain('新章节正文');expect(text()).not.toContain('下载完成后自动打开');expect(markCalls).toBe(1);
  }else if(mode==='late'||mode==='input'||mode==='mark-late'||mode==='roundtrip'){
   if(mode==='mark-late'){delayMark=true;resolveOpen(answer);await settle();expect(markCalls).toBe(1);}
   rss.popPage();await settle();expect(state()).toEqual(['home']);
@@ -81,17 +83,26 @@ test(`production chapter open: ${mode}`,async()=>{
   await opening;await settle();expect(state()).toEqual(['home']);
   if(mode!=='mark-late')expect(markCalls).toBe(0);
  }else{
-  resolveOpen(answer);await opening;await settle();expect(state().at(-1)).toBe('reader');
-  expect(text()).toContain(mode.startsWith('restoring')?'正在从云端恢复':'加载失败可重试');
+  // A slow chapter switches to the download page before its body arrives.
+  await settle();await opening;expect(state()).toEqual(['home','articles','reader']);
+  expect(text()).toContain('饮血巫术');expect(text()).toContain('下载完成后自动打开');
+  resolveOpen(answer);await settle();expect(state()).toEqual(['home','articles','reader']);
   expect(progressSaves).toBe(0);expect(markCalls).toBe(mode.startsWith('chunk')?1:0);
-  const {pressNode}=await import('@pocketjs/framework/input');
-  const retry=connected().find(node=>node.domAttrs?.accessibilityLabel==='重试加载正文');expect(retry).toBeDefined();
-  pressNode(retry);await tick();
-  if(mode.startsWith('retry-late')){rss.popPage();await settle();}
+  if(mode.startsWith('restoring')){
+   // Still in the cloud: keep downloading, re-read on schedule, open without a tap.
+   expect(text()).toContain('正在下载正文');expect(connected().some(node=>node.domAttrs?.accessibilityLabel==='重新下载')).toBe(false);
+   for(let n=0;n<16;n++)await tick(100);
+  }else{
+   expect(text()).toContain('重新下载');
+   const {pressNode}=await import('@pocketjs/framework/input');
+   const retry=connected().find(node=>node.domAttrs?.accessibilityLabel==='重新下载');expect(retry).toBeDefined();
+   pressNode(retry);await tick();
+   expect(text()).not.toContain('重新下载');
+   if(mode.startsWith('retry-late')){rss.popPage();await settle();}
+  }
   fileAvailable=true;resolveOpen({...article,content:'正文恢复成功'});await settle();
-  if(mode.startsWith('retry-late'))expect(state()).toEqual(['home','articles']);
-  else {expect(text()).toContain('正文恢复成功');expect(text()).not.toContain('加载失败可重试');expect(text()).not.toContain('正在从云端恢复');}
-
+  if(mode.startsWith('retry-late')){expect(state()).toEqual(['home','articles']);expect(markCalls).toBe(0);}
+  else {expect(state()).toEqual(['home','articles','reader']);expect(text()).toContain('正文恢复成功');expect(text()).not.toContain('重新下载');expect(text()).not.toContain('下载完成后自动打开');}
  }
  stop();
 });

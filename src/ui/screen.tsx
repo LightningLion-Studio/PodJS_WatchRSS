@@ -16,6 +16,7 @@ import {douyinBench} from '../douyin/bench.ts';
 import {startExternalDebug} from '../debug/external-host.ts';
 import {traceServiceWork} from "@podjs/framework/service-trace";
 import {markFeedArticleRead} from "./reader-open-state.ts";
+import {CONTENT_DOWNLOAD_MISSING,CONTENT_FAST_OPEN_MS,contentDownloadProgressSource,createContentDownloadSession,settleWithin} from "./content-downloading.ts";
 import {readerBodyState} from '../reader/body-state.ts';
 import {useMinuteClock} from './minute-clock.ts';
 import {ActivityLog} from '../logs/activity.ts';
@@ -970,6 +971,20 @@ export default function WatchRSS(props: {
   const [openingArticle,setOpeningArticle]=createSignal<{id:string;origin:ReturnType<typeof effectiveStack>}>();
   let articleOpenRevision=0;
   onCleanup(()=>{articleOpenRevision++;});
+  /** Mark an opened article read and mirror that in the retained list and channel counts. */
+  function applyArticleRead(item: Article, full: Article) {
+    setArticle({ ...full, read: true });
+    // Reopening an already-read article must not rebuild the retained feed
+    // and synchronously remeasure every card for an unchanged read flag.
+    setArticles((items) => markFeedArticleRead(items,item.id));
+    setChannels((items) => item.read ? items :
+      items.map((c) =>
+        c.id === item.channelId
+          ? { ...c, unreadCount: Math.max(0, (c.unreadCount ?? 0) - 1) }
+          : c,
+      ),
+    );
+  }
   async function openArticle(item: Article, fromWatchLater = false, replaceReader = false) {
     const origin=effectiveStack();
     if(openingArticle()?.id===item.id&&openingArticle()?.origin===origin)return;
@@ -977,34 +992,59 @@ export default function WatchRSS(props: {
     setOpeningArticle({id:item.id,origin});
     const active=()=>revision===articleOpenRevision&&effectiveStack()===origin&&foreground()&&motion.phase==="idle";
     const previousReader=replaceReader&&effectiveCurrent().page==="reader"?effectiveCurrent():undefined;
+    const readerData=(full:Article):Partial<Entry>=>({readerArticle:{...full,read:true},readerFromWatchLater:fromWatchLater});
     try {
-      const full = await props.services.getArticle(item.id,article());
+      const loading = props.services.getArticle(item.id,article());
+      // A local body opens directly; anything slower or still in the cloud
+      // switches to the download page now instead of holding the list.
+      const quick = await settleWithin(loading,delay(CONTENT_FAST_OPEN_MS));
       if(!active())return;
-      if(!full)throw new Error("文章不存在，请返回后重试");
-      const available=!readerBodyState(full),read=available?true:full.read;
-      if(available)await props.services.markRead(item.id);
-      if(!active())return;
-      setArticle({ ...full, read });
-      // Reopening an already-read article must not rebuild the retained feed
-      // and synchronously remeasure every card for an unchanged read flag.
-      if(available)setArticles((items) => markFeedArticleRead(items,item.id));
-      setChannels((items) => !available||item.read ? items :
-        items.map((c) =>
-          c.id === item.channelId && !item.read
-            ? { ...c, unreadCount: Math.max(0, (c.unreadCount ?? 0) - 1) }
-            : c,
-        ),
-      );
-      traceServiceWork("reader.setPage",()=>setPage("reader", {
-        readerArticle: { ...full, read },
-        readerFromWatchLater: fromWatchLater,
-      }));
-      if(previousReader)setStack(entries=>entries.filter(entry=>entry!==previousReader));
+      if(quick.done){
+        if("error" in quick)throw quick.error;
+        if(!quick.value)throw new Error(CONTENT_DOWNLOAD_MISSING);
+        if(!readerBodyState(quick.value)){
+          await props.services.markRead(item.id);
+          if(!active())return;
+          applyArticleRead(item,quick.value);
+          traceServiceWork("reader.setPage",()=>setPage("reader",readerData(quick.value!)));
+          if(previousReader)setStack(entries=>entries.filter(entry=>entry!==previousReader));
+          return;
+        }
+      }
+      openContentDownload(item,loading,readerData,previousReader);
     } catch (e) {
       if(active())setError(String(e));
     } finally {
       if(revision===articleOpenRevision)setOpeningArticle(undefined);
     }
+  }
+  /** Push the download page; it becomes the reader in place once the body is local. */
+  function openContentDownload(item:Article,loading:Promise<Article|null>,readerData:(full:Article)=>Partial<Entry>,previousReader:Entry|undefined){
+    let entry:Entry|undefined;
+    const alive=()=>!!entry&&effectiveStack().includes(entry);
+    const source=contentDownloadProgressSource(props.services);
+    const settled=async()=>{while(motion.phase!=="idle"&&alive())await delay(50).result;return alive();};
+    const session=createContentDownloadSession<Article>({
+      title:item.title,first:loading,timer:delay,alive,
+      load:()=>props.services.getArticle(item.id,article()),
+      state:full=>readerBodyState(full)??"ready",
+      subscribe:source&&(listener=>source(item.id,listener)),
+      onReady:async full=>{
+        if(!await settled())return;
+        await props.services.markRead(item.id);
+        // A back swipe may have started meanwhile; never swap the entry under it.
+        if(!await settled())return;
+        const next:Entry={page:"reader",...readerData(full)};
+        batch(()=>{
+          applyArticleRead(item,full);
+          traceServiceWork("reader.setPage",()=>setStack(entries=>entries.filter(value=>value!==previousReader).map(value=>value===entry?next:value)));
+        });
+      },
+    });
+    setPage("reader",{articleId:item.id,readerDownload:session});
+    if(effectiveCurrent().readerDownload!==session)return session.cancel();
+    entry=effectiveCurrent();
+    session.start();
   }
   async function openArticleActions(item: Article) {
     if (busy()) return;

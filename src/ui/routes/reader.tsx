@@ -1,6 +1,7 @@
 import {View} from "@pocketjs/framework/components";
 import {readerColor} from "../../reader/content-layout.ts";
-import { createSignal, Show } from "solid-js";
+import { createSignal, onCleanup, Show } from "solid-js";
+import { ContentDownloadingScreen } from "../ContentDownloadingScreen.tsx";
 import { resolveUrl } from "../../core/parser.ts";
 import type {
   SpeechPlayback,
@@ -151,6 +152,23 @@ export function ReaderRoutes(props: ReaderRoutesProps) {
             }}
           />
         )}
+      </Show>
+      <Show when={props.page() === "reader" && !props.entry.readerArticle && props.entry.readerDownload}>
+        {(download) => {
+          // Leaving the page (back swipe or replacement by the reader) ends this open request.
+          onCleanup(() => download().cancel());
+          return (
+            <ContentDownloadingScreen
+              preset={props.preset()}
+              width={props.width}
+              height={props.height}
+              title={download().title}
+              progress={download().progress()}
+              active={props.active()}
+              onRetry={() => download().retry()}
+            />
+          );
+        }}
       </Show>
       <Show when={props.page() === "reader" && props.entry.readerArticle}>
         {(rss) => (

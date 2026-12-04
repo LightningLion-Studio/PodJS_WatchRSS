@@ -38,12 +38,12 @@ export interface BlockCache {
   manifests?: {
     has(cid: string): Promise<boolean>;
     get(cid: string): Promise<Uint8Array | undefined>;
-    put(cid: string, wire: Uint8Array): Promise<void>;
+    put(cid: string, wire: Uint8Array, background?: () => void): Promise<void>;
   };
   has(blobId: string, index: number): Promise<boolean>;
   hasMany?(blobId: string, range: [number, number]): Promise<Set<number>>;
   get(blobId: string, index: number): Promise<Uint8Array | undefined>;
-  put(blobId: string, index: number, wire: Uint8Array): Promise<void>;
+  put(blobId: string, index: number, wire: Uint8Array, background?: () => void): Promise<void>;
   remove(blobId: string, index: number): Promise<void>;
 }
 type FrameIO = {read(maxBytes: number, timeoutMs: number): Promise<Uint8Array | null>;
