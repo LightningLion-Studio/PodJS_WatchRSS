@@ -16,20 +16,32 @@ import {getOps} from '@pocketjs/framework/host';
 import {lineHighlightRect} from '../reader/speech-highlight-layout.ts';
 import type {ReaderRow} from '../reader/content-layout.ts';
 import type {SpeechHighlight} from '../reader/speech-highlight.ts';
-import {RasterTextLayerImage,type RasterTextLayer,type SystemTextCache} from '@podjs/framework/text';
+import {registerReaderRasterInput,type ChapterRing} from "./reader-raster-input.ts";
+import {hasNativeRasterPager,RasterTextLayerImage,type RasterTextLayer,type SystemTextCache} from '@podjs/framework/text';
 
-/** A page has no scroller or pan handler. Current line slots keep their owners
- * across page turns; their reactive values replace text, images and geometry. */
-export function ReaderBookPage(props:{page:BookPage;visiblePage?:()=>BookPage;neighborLayer?:(direction:1|-1)=>RasterTextLayer|undefined;layer?:RasterTextLayer;width:number;height:number;round:boolean;active:boolean;touchOrigin?:{left:number;top:number};header:ScrollEntry[];footer:ScrollEntry[];blocks:ContentBlock[];preset?:ReaderPreset;fontSize:number;fonts?:ReaderFontResolver;environment:ReaderTextEnvironment;highlight?:SpeechHighlight;highlightColor?:string;cache?:SystemTextCache;offlineMedia?:Record<string,string>;baseUrl?:string;onImageSize?:(index:number,width:number,height:number)=>void;onTap:(direction:number)=>void;swipePages?:boolean;onMedia:(block:Exclude<ContentBlock,{type:'text'}>)=>void;onLongPress?:(line?:PageLine)=>void}){
+/** Prepared pages pan as retained layers. Non-raster pages keep their line and control owners. */
+export function ReaderBookPage(props:{rasterTaps?:boolean;staged?:boolean;ring?:ChapterRing;page:BookPage;visiblePage?:()=>BookPage;neighborLayer?:(direction:1|-1,registered?:boolean)=>RasterTextLayer|undefined;onNativeTurn?:(direction:1|-1,composited?:boolean,input?:number)=>void;nativeLayer?:RasterTextLayer;layer?:RasterTextLayer;width:number;height:number;round:boolean;active:boolean;touchOrigin?:{left:number;top:number};header:ScrollEntry[];footer:ScrollEntry[];blocks:ContentBlock[];preset?:ReaderPreset;fontSize:number;fonts?:ReaderFontResolver;environment:ReaderTextEnvironment;highlight?:SpeechHighlight;highlightColor?:string;cache?:SystemTextCache;offlineMedia?:Record<string,string>;baseUrl?:string;onImageSize?:(index:number,width:number,height:number)=>void;onTap:(direction:number)=>void;swipePages?:boolean;onMedia:(block:Exclude<ContentBlock,{type:'text'}>)=>void;onLongPress?:(line?:PageLine)=>void}){
  let viewport:NodeMirror|undefined;
  const safe=()=>props.round?Math.floor((Math.min(props.width,props.height)-16)/Math.SQRT2):props.width-28;
  const controls=createMemo(()=>{let top=(props.height-(props.page.controls??[]).reduce((sum,part)=>sum+part.height,0))/2;return (props.page.controls??[]).map(part=>{const value={...part,top};top+=part.height;return value;});});
  const [slide,setSlide]=createSignal(0);
+ const nativePan=props.swipePages&&hasNativeRasterPager();
+ const visibleNeighbor=(direction:1|-1)=>{
+  if(nativePan&&slide()*direction>=0)return;
+  return props.neighborLayer?.(direction);
+ };
  const follow=(contact:{x:number;startX:number})=>{
   const dx=Math.max(-props.width,Math.min(props.width,contact.x-contact.startX));
   if(props.active&&props.layer&&props.neighborLayer?.(dx<0?1:-1))setSlide(dx);
   else setSlide(0);
  };
+ if(props.swipePages)registerReaderRasterInput(()=>props.active,()=>{
+  if(!props.active&&!props.staged)return;
+  const x=props.touchOrigin?.left??0,y=props.touchOrigin?.top??0;
+  return {ring:props.ring,tapZones:props.ring&&props.rasterTaps?[x,x+props.width/3,x+props.width*2/3,x+props.width] as const:undefined,current:props.nativeLayer??props.layer,previous:props.neighborLayer?.(-1,true),next:props.neighborLayer?.(1,true),
+   width:props.width,scale:props.environment.pixelScale,left:x+props.width*.2,right:x+props.width*.8,
+   top:y,bottom:y+props.height-32,y,canHold:!!props.onLongPress};
+ },(direction,composited,input)=>(props.onNativeTurn??props.onTap)(direction,composited,input),props.onLongPress?y=>props.onLongPress?.((props.visiblePage?.()??props.page).lines.find(line=>y>=line.top&&y<line.top+line.row.height)):undefined);
  if(props.swipePages)createGesture({
   region:{rect:()=>props.active?{x:(props.touchOrigin?.left??0)+props.width*.2,
    y:props.touchOrigin?.top??0,w:props.width*.6,h:props.height}:null},
@@ -64,7 +76,7 @@ export function ReaderBookPage(props:{page:BookPage;visiblePage?:()=>BookPage;ne
    {line.row.kind==='text'?<ReaderTextRow onCarets={(positions,row)=>setCarets(positions?{row,positions}:undefined)} cache={props.cache} row={line.row} width={line.width} environment={props.environment} style={props.blocks[line.row.blockIndex]?.type==='text'?(props.blocks[line.row.blockIndex] as ContentBlock&{type:'text'}).style:'body'} fontSize={props.fontSize} preset={props.preset} fonts={props.fonts}/>:<View onPress={()=>{if(line.row.kind!=='text')props.onMedia(line.row.block);}} focusable class="absolute inset-0">
     {line.row.kind==='image'?<RemoteImage inline url={resolveUrl(line.row.block.url,props.baseUrl)??''} filePath={props.offlineMedia?.[line.row.block.url]} width={line.width} height={line.row.height} fit="contain" onSize={(width,height)=>props.onImageSize?.(line.row.blockIndex,width,height)}/>:<><Text class="absolute inset-0 text-center text-sm text-white">视频</Text><Image src="../assets/icons/play-circle.svg" class="absolute w-[24] h-[24]" style={{insetL:(line.width-24)/2,insetT:(line.row.height-24)/2}}/></>}
    </View>}
-  </View>;}}</Index>}>{layer=><><Show when={props.neighborLayer?.(-1)}>{previous=><RasterTextLayerImage layer={previous()} scale={props.environment.pixelScale} translateX={slide()-props.width} visible={slide()>0} hiddenFromAccessibility/>}</Show><Show when={props.neighborLayer?.(1)}>{next=><RasterTextLayerImage layer={next()} scale={props.environment.pixelScale} translateX={slide()+props.width} visible={slide()<0} hiddenFromAccessibility/>}</Show><RasterTextLayerImage layer={layer()} scale={props.environment.pixelScale} translateX={slide()}/></>}</Show>
+  </View>;}}</Index>}>{layer=><><Show when={visibleNeighbor(-1)}>{previous=><RasterTextLayerImage layer={previous()} scale={props.environment.pixelScale} translateX={slide()-props.width} visible={slide()>0} hiddenFromAccessibility/>}</Show><Show when={visibleNeighbor(1)}>{next=><RasterTextLayerImage layer={next()} scale={props.environment.pixelScale} translateX={slide()+props.width} visible={slide()<0} hiddenFromAccessibility/>}</Show><RasterTextLayerImage layer={layer()} scale={props.environment.pixelScale} translateX={slide()}/></>}</Show>
   {props.page.loading!==undefined?<Text class="absolute text-xs text-center text-[#aaaaaa]" style={{insetL:(props.width-100)/2,insetT:props.height/2-7,width:100}}>正在排版…</Text>:null}
  </View>;
 }

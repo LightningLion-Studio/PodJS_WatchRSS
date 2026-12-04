@@ -86,7 +86,8 @@ type ReaderBodyProps={
   pageMode?:boolean;
   progressivePagination?:boolean;
   chapterEdge?:1|-1;
-  preparingChapter?:boolean;
+  preparingChapter?:boolean;previousChapter?:string;nextChapter?:string;
+  rasterHeader?:(page:BookPage,scale:number)=>import('@podjs/framework/text').RasterLayerLayout['lines']|undefined;
   onApproachChapter?:(step:1|-1)=>void;
   onChapterEdge?:(direction:1|-1,queued:number[])=>void;
   capturePageInput?:boolean;
@@ -107,6 +108,7 @@ type ReaderBodyProps={
   onSpeechControls?:(anchor?:SpeechAnchor)=>void;
   ref:(handle:ReaderBodyHandle)=>void;
 };
+let nextRingScope=1;
 function ReaderBodyImpl(props:ReaderBodyProps&{
   progressiveReader?:boolean;
   initialProgress?:ReadingProgress;
@@ -114,6 +116,7 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
   onProgressUnmount?:(progress:ReadingProgress|undefined)=>void;
 }) {
   const progressivePage=props.progressiveReader===true&&props.pageMode===true;
+  const useRing=progressivePage&&!(debugGate.allowed&&kv.get<boolean>("watchrss.reader.disable-native-ring")===true);
   const textCache=props.pageMode?createSystemTextCache({maxEntries:48,maxBytes:6*1024*1024}):createSystemTextCache();
   const fontGeometry=createFontGeometryRevision([0,1,2,3,7,8,10,33,34,35,36,37]);
   const textEnvironment=createMemo(()=>{
@@ -258,6 +261,8 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
 
   const [pageAnchor,setPageAnchor]=createSignal<PageAnchor>();
   const [initialPagePosition,setInitialPagePosition]=createSignal<BookPosition>();
+  const [acknowledgedInput,setAcknowledgedInput]=createSignal(0);
+  const [producer,setProducer]=createSignal<BookPage>();
   const bookPosition=()=>pageAnchor()??initialPagePosition();
   const [pageDirection,setPageDirection]=createSignal<1|-1>(1);
   const [memoryPressure,setMemoryPressure]=createSignal(memoryPressureLevel());
@@ -273,7 +278,7 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
     const revision=fontGeometry(),preset=props.preset;
     const input=imported?[]:blocks(),plain=input.length===1&&input[0]?.type==='text'?input[0]:undefined;
     const geometry={
-      width:props.width,height:props.height,round:round(),fontSize:props.fontSize,preset,
+      lookahead:useRing?4:2,width:props.width,height:props.height,round:round(),fontSize:props.fontSize,preset,
       ratios:ratios(),header:props.header?.map(entry=>entry.height),footer:props.footer?.map(entry=>entry.height),
       unloaded:imported?(index:number)=>imported.text(index)===undefined:undefined,
       measure:measurePageText,measureBatch,
@@ -295,7 +300,7 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
   const pageWarm=()=>(props.active||props.preparingChapter===true)&&pageForeground()&&
     memoryPressure()<(progressiveBook() instanceof ProgressiveBook?1:3);
   createEffect(()=>{
-    const book=progressiveBook(),position=bookPosition(),direction=pageDirection(),warm=pageWarm();
+    const book=progressiveBook(),position=producer()?.anchor??bookPosition(),direction=pageDirection(),warm=pageWarm();
     if(book&&position)book.focus(position,normalizedTextLength(),direction,warm);
   });
   createEffect(()=>{
@@ -307,12 +312,17 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
   });
   const failedPageLayout=()=>{bookRevision();return progressiveBook()?.layoutFailed===true;};
   const totalBookPages=()=>{bookRevision();return progressiveBook()?.totalPages;};
-  const progressiveViewport=createMemo(()=>{
+  const progressiveViewport=createMemo((previous:import("../reader/progressive-book").BookViewport|undefined)=>{
+    if(producer()&&previous)return previous;
     const book=progressiveBook(),position=bookPosition();
     bookRevision();
     if(book&&position)return book.viewport(position,normalizedTextLength(),pageWarm());
   },undefined,{equals:(before,after)=>before===after||!!before&&!!after&&before.index===after.index&&
     before.atEnd===after.atEnd&&before.pages.length===after.pages.length&&before.pages.every((page,index)=>page===after.pages[index])});
+  const producerViewport=createMemo(()=>{
+    const page=producer();if(!page)return;
+    bookRevision();return progressiveBook()?.viewport(page.anchor,normalizedTextLength(),pageWarm());
+  });
   const bookPages=createMemo(()=>{
     if(progressivePage)return progressiveViewport()?.pages??[];
     if(!props.pageMode)return [];
@@ -327,7 +337,7 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
   const bookPage=()=>bookPages()[bookPageIndex()];
   if(progressivePage)createEffect(()=>{
     if(!props.active||!props.onApproachChapter||!pageWarm()||memoryPressure()>0)return;
-    const page=bookPage(),direction=pageDirection();
+    const page=producer()??bookPage(),direction=pageDirection();
     if(!page||page.loading!==undefined)return;
     const anchor=page.anchor;
     if(anchor.section==='footer'&&direction>0||anchor.section==='header'&&direction<0){
@@ -343,22 +353,47 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
       props.onApproachChapter(direction);
   });
   const [hotPage,setHotPage]=createSignal<BookPage>();
-  let hotPages:readonly BookPage[]=[];
+  const [hotPages,setHotPages]=createSignal<readonly BookPage[]>([]);
   let hotIndex=0,hotDirection:1|-1=1;
   let hotBook:ReturnType<typeof progressiveBook>;
   // A hot input selects an immutable texture. Update the pagination window
   // on an input-free frame; a save can read the displayed anchor immediately.
-  const displayedPage=()=>hotBook===progressiveBook()?untrack(hotPage)??bookPage():bookPage();
+  const displayedPage=()=>untrack(producer)??(hotBook===progressiveBook()?untrack(hotPage)??bookPage():bookPage());
+  const flushProducer=()=>{
+    const page=untrack(producer);
+    if(page)batch(()=>{setProducer(undefined);setPageAnchor(page.anchor);});
+  };
   const flushHotPage=()=>{
+    flushProducer();
     const page=untrack(hotPage);
     if(!page)return;
-    batch(()=>{
-      if(progressiveBook()===hotBook){setPageDirection(hotDirection);setPageAnchor(page.anchor);}
-      setHotPage(undefined);
-    });
+    const book=hotBook;
     hotBook=undefined;
+    batch(()=>{
+      setHotPage(undefined);
+      if(progressiveBook()===book){setPageDirection(hotDirection);setPageAnchor(page.anchor);}
+    });
   };
-  const publishHotPage=()=>traceServiceWork("reader.publishPosition",flushHotPage);
+  const publishHotPage=()=>{
+    const page=untrack(hotPage),book=hotBook;
+    if(!page)return;
+    // Advance the two-page raster window without notifying every observer
+    // of the persisted reading position. A cold edge still moves the real
+    // pagination cursor so it can prepare a new source window or chapter.
+    if(directionSaveAt&&props.active&&book===progressiveBook()&&
+        (book instanceof SourcePageBook||book instanceof ImportedPageBook)){
+      const view=book.viewport(page.anchor,normalizedTextLength(),true);
+      const far=view?.pages[view.index+2*hotDirection];
+      const home=bookPage()?.anchor;
+      if(view&&view.pages[view.index]===page&&far?.anchor.section==='body'&&
+          home?.blockIndex===page.anchor.blockIndex&&Math.abs(home.sourceStart-page.anchor.sourceStart)<512){
+        hotIndex=view.index;
+        setHotPages(view.pages);
+        return;
+      }
+    }
+    traceServiceWork("reader.publishPosition",flushHotPage);
+  };
   if(progressivePage)onCleanup(()=>cancelFramePreparation(publishHotPage));
   const bookAtEnd=()=>progressivePage?progressiveViewport()?.atEnd===true:bookPageIndex()===bookPages().length-1;
   let lastBookAnchor:PageAnchor|undefined;
@@ -434,7 +469,7 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
     return (page:BookPage)=>{
       const existing=eligible.get(page);
       if(existing!==undefined)return existing;
-      const result=page.anchor.section==='body'&&page.lines.length>0&&
+      const result=useRing&&page.anchor.section==="header"&&!!props.rasterHeader?.(page,textEnvironment().pixelScale)||page.anchor.section==='body'&&page.lines.length>0&&
     page.lines.length<=64&&!page.controls?.length&&page.loading===undefined&&page.lines.every(line=>line.row.kind==='text'&&
       requiresReaderSystemText(line.row.text,preset,source[line.row.blockIndex]?.type==='text'?
         (source[line.row.blockIndex] as Extract<ContentBlock,{type:'text'}>).style:'body'));
@@ -446,16 +481,55 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
     Math.ceil(props.width*textEnvironment().pixelScale)<=512&&Math.ceil(props.height*textEnvironment().pixelScale)<=512);
   const layerFor=createRasterTextLayers(()=>{
     if(!progressivePage||!pageWarm()||memoryPressure()>0||!canLayer())return [];
-    const pages=bookPages(),index=bookPageIndex(),d=pageDirection();
-    return [0,d,2*d,-d,-2*d].map(delta=>pages[index+delta]).filter((page):page is BookPage=>!!page&&layerEligible(page));
+    // Replenish the page window as soon as its visible layer moves. The
+    // reading-position checkpoint can be published on a later idle turn.
+    const staged=hotPage() && hotBook===progressiveBook();
+    const view=producerViewport();
+    const pages=view?.pages??(staged?hotPages():bookPages()),index=view?.index??(staged?hotIndex:bookPageIndex()),d=staged?hotDirection:pageDirection();
+    const desired=(useRing?[0,d,-d,2*d,3*d,4*d,-2*d]:[0,d,2*d,-d,-2*d]).map(delta=>pages[index+delta]);
+    if(view)desired.push(bookPage());
+    return desired.filter((page):page is BookPage=>!!page&&layerEligible(page));
   },page=>{
-    const env=textEnvironment(),scale=env.pixelScale,lines=[];
+    const env=textEnvironment(),scale=env.pixelScale,lines=page.anchor.section==="header"?props.rasterHeader?.(page,scale)??[]:[];
     for(const line of page.lines){
       const row=line.row;if(row.kind!=='text')return;
       const block=blocks()[row.blockIndex],style=block?.type==='text'?block.style:'body';
       lines.push({...readerTextLineOptions(row,style,props.fontSize,line.width,scale,props.preset,env.fontMetrics(row.fontSlot),fonts(),undefined,0,env.revision),x:line.left*scale,y:line.top*scale});
     }
-    return {widthPx:Math.ceil(props.width*scale),heightPx:Math.ceil(props.height*scale),lines};
+    const bg=props.preset?.background;
+    const pagerBackground=useRing&&(!bg||bg.type==="SOLID"&&!bg.overlayOpacity&&(bg.colorArgb>>>24)===255)?bg?.colorArgb??0xff000000:undefined;
+    return {pagerBackground,widthPx:Math.ceil(props.width*scale),heightPx:Math.ceil(props.height*scale),lines};
+  },()=>useRing&&canLayer()&&(!props.preset||props.preset.background.type==="SOLID"&&
+    !props.preset.background.overlayOpacity&&(props.preset.background.colorArgb>>>24)===255));
+  // Positions remain stable when a source window shifts around the cursor.
+  // An external seek with no overlapping pages starts a new native session.
+  const anchorKey=({section,blockIndex,sourceStart,sectionOffset}:PageAnchor)=>[section,blockIndex,sourceStart,sectionOffset].join("/");
+  let ringScope=nextRingScope++,positions=new Map<string,number>(),ringBook:ReturnType<typeof progressiveBook>;
+
+  const nativeRing=createMemo(()=>{
+    if(!useRing||!canLayer()||memoryPressure()>0)return;
+    const staged=hotPage()&&hotBook===progressiveBook();
+    const view=producerViewport();
+    const pages=view?.pages??(staged?hotPages():bookPages()),index=view?.index??(staged?hotIndex:bookPageIndex());
+    const current=pages[index];
+    if(!current)return;
+    const source=progressiveBook();
+    const overlap=source===ringBook?pages.findIndex(page=>positions.has(anchorKey(page.anchor))):-1;
+    ringBook=source;
+    if(overlap<0)ringScope=nextRingScope++;
+    const start=overlap<0?-index:positions.get(anchorKey(pages[overlap]!.anchor))!-overlap;
+    positions=new Map(pages.map((page,i)=>[anchorKey(page.anchor),start+i]));
+    const buffers=Array.from({length:9},(_,i)=>{
+      const page=pages[index+i-4];
+      return page&&layerEligible(page)?layerFor.bufferId(page)??0:0;
+    });
+    const first=pages[0],last=pages.at(-1);
+    const book=progressiveBook();
+    const end=last?.anchor.section==="footer"&&book?.viewport(last.anchor,normalizedTextLength(),true)?.atEnd;
+    const beginning=first?.anchor.section==="header"&&first.controls?.[0]?.index===0&&first.controls[0].offset===0;
+    const chapter={id:props.articleId,previous:props.previousChapter,next:props.nextChapter,
+      first:beginning?start:undefined,last:end?start+pages.length-1:undefined};
+    return {chapter,acknowledgedInput:acknowledgedInput(),settled:!producer(),scope:ringScope,center:start+index,buffers,x:props.touchOrigin?.left??0};
   });
   createSystemTextPrefetch(()=>{
     if(!props.pageMode||!props.active||!restored()||!pageForeground()||memoryPressure()>0)return;
@@ -628,30 +702,48 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
   const handle:ReaderBodyHandle={activatePreparedChapter,failed:()=>failedPageLayout()||importedReadFailed,ready:()=>restored()&&(!progressivePage||!failedPageLayout()&&!!bookPage()&&bookPage()?.loading===undefined),manualScroll,turnPage:direction=>tap(direction),tap:()=>tap(),scroller,playing,setPlaying:value=>setPlaying(value),pause:()=>{clearPendingTurn();if(playing())setPlaying(false);},reachedBottom:()=>restored()&&(props.pageMode?bookAtEnd()&&(!progressivePage||bookPage()?.loading===undefined):!!(imported||windowed()||prepared()?.complete)&&readerReachedBottom(headerHeight()+layout().height+footerHeight(),props.height,scroller.offset())),flushProgress:save};
   props.ref(handle);
   let directionSaveAt=0;
-  const cancelDirectionSave=()=>{directionSaveAt=0;tapTimer=undefined;cancelFramePreparation(finishDirectionSave);};
+  let directionWake:(()=>void)|undefined;
+  const cancelDirectionSave=()=>{
+    directionSaveAt=0;tapTimer=undefined;
+    directionWake?.();directionWake=undefined;
+    cancelFramePreparation(finishDirectionSave);
+  };
+  function armDirectionSave(){
+    if(directionWake||!directionSaveAt)return;
+    directionWake=schedule(Math.max(1,directionSaveAt-Date.now()),()=>{
+      directionWake=undefined;
+      if(Date.now()<directionSaveAt)armDirectionSave();
+      else if(directionSaveAt)requestFramePreparation(finishDirectionSave);
+    });
+  }
   function finishDirectionSave(){
-    if(!directionSaveAt||Date.now()<directionSaveAt)return;
+    if(!directionSaveAt)return;
+    if(pendingTurn||queuedDirections.length)directionSaveAt=Math.max(directionSaveAt,Date.now()+100);
+    if(Date.now()<directionSaveAt){armDirectionSave();return;}
     cancelDirectionSave();
+    flushHotPage();
     if(props.active)void save();
   }
-  if(progressivePage)onFrame(()=>{
-    if(directionSaveAt&&Date.now()>=directionSaveAt)requestFramePreparation(finishDirectionSave);
-  },()=>directionSaveAt>0);
   let tapOrigin:PageAnchor|undefined,tapOriginMovement=0;
   const tap=(direction=0)=>{
     if(!props.active||!restored()||progressivePage&&(!bookPage()||failedPageLayout()))return;
     if(progressivePage&&direction){
+      flushProducer();
       if(tapTimer&&!directionSaveAt){tapTimer();tapTimer=undefined;}
       if(playing())setPlaying(false);
       tapOrigin=undefined;
       if(pendingTurn||cancelQueuedTurn)queuedDirections.push(direction);
       else if(!selectPreparedPage(direction)){
-        queuedDirections.push(direction);drainQueuedSoon();
+        // Start paging immediately when the missing next page is known.
+        // Only pagination and raster work run in the idle job queue.
+        if(neighborPage(direction<0?-1:1))turnBookPage(direction,true,false);
+        else {queuedDirections.push(direction);drainQueuedSoon();}
       }
       directionSaveAt=Date.now()+300;
-      tapTimer=cancelDirectionSave;
+      tapTimer=cancelDirectionSave;armDirectionSave();
       return;
     }
+    if(progressivePage)flushHotPage();
     directionSaveAt=0;
     if(tapTimer){
       tapTimer();tapTimer=undefined;
@@ -680,6 +772,14 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
     cancelQueuedTurn=cancelDrain;requestFramePreparation(drainQueued);
   }
   let pendingTurn:{direction:1|-1;manual:boolean;persist:boolean;book:ProgressiveBook|SourcePageBook|ImportedPageBook;origin:PageAnchor}|undefined;
+  // A ready user-requested turn is foreground display work. Cold pagination
+  // retains its bounded idle job. Consume at most one queued turn per tick.
+  if(progressivePage)onFrame(()=>{
+    if(!pendingTurn&&queuedDirections.length&&props.active&&pageForeground()&&selectPreparedPage(queuedDirections[0]!)){
+      queuedDirections.shift();
+      if(!queuedDirections.length){cancelQueuedTurn?.();cancelQueuedTurn=undefined;}
+    }
+  },()=>queuedDirections.length>0&&!pendingTurn&&props.active&&pageForeground());
   function clearPendingTurn(){
     cancelQueuedTurn?.();cancelQueuedTurn=undefined;queuedDirections.length=0;
     releasePendingTurn();
@@ -688,19 +788,59 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
     pendingTurn?.book.cancelAdjacent();
     pendingTurn=undefined;
   }
+  const neighborPage=(direction:1|-1)=>{
+    const view=producerViewport();if(producer())return view?.pages[view.index+direction];
+    const staged=hotPage() && hotBook===progressiveBook();
+    return (staged?hotPages():bookPages())[(staged?hotIndex:bookPageIndex())+direction];
+  };
+  function commitNativeTurn(direction:1|-1,composited=false,input=0){
+    batch(()=>{
+      if(input)setAcknowledgedInput(input);
+      synchronizeNativeTurn(direction,composited);
+    });
+  }
+  function synchronizeNativeTurn(direction:1|-1,composited:boolean){
+    const next=neighborPage(direction);
+    if(useRing&&next&&next.loading===undefined&&!pendingTurn&&!queuedDirections.length){
+      // The compositor already consumed the input. Synchronize the producer
+      // cursor even when the destination's GPU registration is outstanding.
+      if(playing())setPlaying(false);
+      followingSpeech=false;
+      if(props.speechPlaying)setLastManualScroll(Date.now());
+      cancelFramePreparation(publishHotPage);
+      hotBook=undefined;
+      batch(()=>{
+        setHotPage(undefined);setPageDirection(direction);
+        if(composited&&layerEligible(next))setProducer(next);
+        else {setProducer(undefined);setPageAnchor(next.anchor);}
+      });
+      pageMovement=++movementSequence;lastBookAnchor=next.anchor;pageTurnAt=Date.now();
+      if(tapTimer&&!directionSaveAt)tapTimer();
+      tapOrigin=undefined;directionSaveAt=pageTurnAt+300;tapTimer=cancelDirectionSave;armDirectionSave();
+      return;
+    }
+    flushProducer();
+    batch(()=>{
+      if(next)layerFor.useRegistered(next);
+      tap(direction);
+    });
+  }
   function selectPreparedPage(direction:number){
     if(!direction||!canLayer()||pendingTurn)return false;
     const staged=untrack(hotPage);
-      const pages=staged&&progressiveBook()===hotBook?hotPages:bookPages();
+      const pages=staged&&progressiveBook()===hotBook?hotPages():bookPages();
       const index=staged&&progressiveBook()===hotBook?hotIndex:bookPageIndex();
       const next=index+(direction<0?-1:1),page=pages[next],current=pages[index];
-      if(page&&current&&layerFor.get(current)&&layerFor.get(page)){
-        hotPages=pages;hotIndex=next;hotBook=progressiveBook();hotDirection=direction<0?-1:1;
+      if(page&&current&&layerFor.registered(current)&&layerFor.registered(page)){
+        hotIndex=next;hotBook=progressiveBook();hotDirection=direction<0?-1:1;
         followingSpeech=false;
         if(props.speechPlaying)setLastManualScroll(Date.now());
         pageMovement=++movementSequence;pageTurnAt=Date.now();lastBookAnchor=page.anchor;
-        if(serviceWorkTracing())traceServiceWork("reader.pageChange",()=>setHotPage(page),imported?page.anchor.blockIndex*1_000_000+page.anchor.sourceStart:page.anchor.character);
-        else setHotPage(page);
+        batch(()=>{
+          setHotPages(pages);
+          if(serviceWorkTracing())traceServiceWork("reader.pageChange",()=>setHotPage(page),imported?page.anchor.blockIndex*1_000_000+page.anchor.sourceStart:page.anchor.character);
+          else setHotPage(page);
+        });
         requestFramePreparation(publishHotPage);
         return true;
       }
@@ -711,7 +851,7 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
     flushHotPage();
     const index=bookPageIndex();
     const adjacent=bookPages()[index+direction];
-    if(progressivePage&&(!adjacent||layerFor.preparing(adjacent))){
+    if(progressivePage&&(!adjacent||!layerFor.registered(adjacent)&&layerFor.preparing(adjacent))){
       if(adjacent||direction>0&&!bookAtEnd()||direction<0&&progressiveBook()?.hasPreviousWindow){
         const book=progressiveBook(),origin=bookPage()?.anchor;
         if(!book||!origin)return false;
@@ -741,7 +881,7 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
     const pages=bookPages(),index=bookPageIndex(),book=progressiveBook(),active=props.active&&pageForeground(),automatic=playing(),layoutFailed=failedPageLayout();
     bookRevision();
     const destination=pendingTurn&&pages[index+pendingTurn.direction];
-    const waiting=destination&&layerFor.preparing(destination);
+    const waiting=destination&&!layerFor.registered(destination)&&layerFor.preparing(destination);
     untrack(()=>{
       const pending=pendingTurn;
       if(layoutFailed){
@@ -1033,8 +1173,11 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
       <Show when={failedPageLayout()}><View onPress={()=>progressiveBook()?.retry()} focusable accessibilityRole="button" class="h-[48] items-center justify-center">
         <Text class="text-sm text-[#f5f5f5]">排版失败，点此重试</Text>
       </View></Show>
-    </View>:undefined}>{page=><ReaderBookPage layer={progressivePage&&canLayer()?layerFor.get((hotPage()&&hotBook===progressiveBook()?hotPage():undefined)??page()):undefined} visiblePage={()=>displayedPage()??page()}
-          neighborLayer={direction=>{const staged=hotPage()&&hotBook===progressiveBook(),pages=staged?hotPages:bookPages(),index=staged?hotIndex:bookPageIndex();const other=pages[index+direction];return other?layerFor.get(other):undefined;}} cache={textCache} page={page()} width={props.width} height={props.height} round={round()} active={props.active&&restored()&&!props.capturePageInput} touchOrigin={props.touchOrigin} header={props.header??[]} footer={props.footer??[]} blocks={blocks()} preset={props.preset} fontSize={props.fontSize} fonts={fonts()} environment={textEnvironment()} highlight={props.highlight} highlightColor={props.highlightColor} offlineMedia={props.offlineMedia} baseUrl={props.baseUrl} onImageSize={(index,width,height)=>untrack(()=>{const block=blocks()[index];if(!block||block.type==="text")return;const ratio=width/height;if(Number.isFinite(ratio)&&ratio>0&&readerMediaRatio(block,ratios()[index])!==ratio)setRatios({...ratios(),[index]:ratio});})} onTap={direction=>serviceWorkTracing()?traceServiceWork("reader.pageTap",()=>tap(direction)):tap(direction)} swipePages={progressivePage} onMedia={props.onMedia} onLongPress={props.onSpeechControls?line=>{if(tapTimer){tapTimer();tapTimer=undefined;}handle.pause();const start=line?{blockIndex:line.row.blockIndex,sourceStart:line.row.sourceStart??0}:bookPage()!.anchor;props.onSpeechControls?.(imported?{importedChunkIndex:start.blockIndex,importedCharOffset:start.sourceStart}:{contentBlockIndex:start.blockIndex,contentCharOffset:start.sourceStart});}:undefined}/>}</Show></Show>
+    </View>:undefined}>{initial=>{
+      const first=initial();
+      const page=useRing?createMemo((previous:BookPage)=>bookPage()??previous,first):initial;
+      return <ReaderBookPage layer={progressivePage&&canLayer()&&page().anchor.section==="body"?layerFor.registered((hotPage()&&hotBook===progressiveBook()?hotPage():undefined)??page()):undefined} visiblePage={()=>displayedPage()??page()}
+          rasterTaps={useRing&&layerEligible(producer()??page())} staged={props.preparingChapter} ring={nativeRing()} nativeLayer={progressivePage&&canLayer()?layerFor.registered((hotPage()&&hotBook===progressiveBook()?hotPage():undefined)??page()):undefined} onNativeTurn={commitNativeTurn} neighborLayer={(direction,registered)=>{const other=neighborPage(direction);return other?(registered?layerFor.registered(other):layerFor.get(other)):undefined;}} cache={textCache} page={page()} width={props.width} height={props.height} round={round()} active={props.active&&restored()&&!props.capturePageInput} touchOrigin={props.touchOrigin} header={props.header??[]} footer={props.footer??[]} blocks={blocks()} preset={props.preset} fontSize={props.fontSize} fonts={fonts()} environment={textEnvironment()} highlight={props.highlight} highlightColor={props.highlightColor} offlineMedia={props.offlineMedia} baseUrl={props.baseUrl} onImageSize={(index,width,height)=>untrack(()=>{const block=blocks()[index];if(!block||block.type==="text")return;const ratio=width/height;if(Number.isFinite(ratio)&&ratio>0&&readerMediaRatio(block,ratios()[index])!==ratio)setRatios({...ratios(),[index]:ratio});})} onTap={direction=>serviceWorkTracing()?traceServiceWork("reader.pageTap",()=>tap(direction)):tap(direction)} swipePages={progressivePage} onMedia={props.onMedia} onLongPress={props.onSpeechControls?line=>{if(tapTimer){tapTimer();tapTimer=undefined;}handle.pause();const start=line?{blockIndex:line.row.blockIndex,sourceStart:line.row.sourceStart??0}:bookPage()!.anchor;props.onSpeechControls?.(imported?{importedChunkIndex:start.blockIndex,importedCharOffset:start.sourceStart}:{contentBlockIndex:start.blockIndex,contentCharOffset:start.sourceStart});}:undefined}/>;}}</Show></Show>
 
     <View class="absolute h-[18] items-center justify-center" style={{insetL:(props.width-Math.min(160,props.width-24))/2,width:Math.min(160,props.width-24),...(props.pageMode?{insetT:props.height/2-9}:{insetB:0}),opacity:feedback()?1:0}}><Text class="text-xs text-[#45d6a7]">{feedback()}</Text></View>
   </View>;

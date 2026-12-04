@@ -36,7 +36,7 @@ export class SourcePageBook {
  private revision=0;
  private dirty=false;
 
- constructor(private readonly block:TextBlock,private readonly options:PaginationOptions&{slices?:PageWorkSlices},
+ constructor(private readonly block:TextBlock,private readonly options:PaginationOptions&{slices?:PageWorkSlices;lookahead?:number},
    private readonly changed:()=>void,private readonly onError:(error:unknown)=>void,private readonly blockIndex?:number){
   this.measurement=cachedPageWidths(options);
   this.scan=textSourceWindows(block.text,windowUnits);
@@ -106,7 +106,9 @@ export class SourcePageBook {
   const anchor=window.pages[index]!.anchor;
   if(!window.complete&&index===window.pages.length-1&&anchor!==target&&offset>0&&
     (raw?anchor.sourceStart:anchor.character)!==offset)return;
-  const left=neighbors||this.demand===-1?reservedPages:0,right=neighbors||this.demand===1?reservedPages:0;
+  const ahead=this.options.lookahead??reservedPages;
+  const left=neighbors||this.demand===-1?(this.direction<0?ahead:reservedPages):0;
+  const right=neighbors||this.demand===1?(this.direction>0?ahead:reservedPages):0;
   const previous=this.windows.get(center-1),next=this.windows.get(center+1);
   const before=left?(previous?.complete?previous.pages:[]).concat(window.pages.slice(0,index)).slice(-left):[];
   const after=right?(window.complete?window.pages.slice(index+1).concat(next?.pages??[]):window.pages.slice(index+1)).slice(0,right):[];

@@ -22,7 +22,7 @@ export class ImportedPageBook {
  private direction:1|-1=1;
  private demand?:1|-1;
 
- constructor(private readonly document:ImportedReaderDocument,private readonly options:PaginationOptions&{slices?:PageWorkSlices},
+ constructor(private readonly document:ImportedReaderDocument,private readonly options:PaginationOptions&{slices?:PageWorkSlices;lookahead?:number},
    private readonly changed:()=>void,private readonly onError:(error:unknown)=>void){}
 
  private get last(){return this.document.handle.chunkCount-1;}
@@ -61,7 +61,7 @@ export class ImportedPageBook {
    if(adjacent<0||adjacent>this.last)continue;
    // Prepare the next chunk before the reader reaches its last two pages.
    const crossing=direction<0?!current.book.hasPreviousWindow||view.index<2&&view.pages[0]!.anchor.sourceStart===0:
-    view.atEnd||view.pages.length-view.index<=2&&current.book.atFinalSourceWindow;
+    view.atEnd||view.pages.length-view.index<=(this.options.lookahead??2)&&current.book.atFinalSourceWindow;
    if(!crossing)continue;
    const chunk=this.chunks.get(adjacent);
    if(!chunk){void this.load(adjacent);continue;}
@@ -96,7 +96,7 @@ export class ImportedPageBook {
   const later=neighbors||this.demand===1?next?.book.viewport(next.start,0,true):undefined;
   const before=prior&&pages[0]!.anchor.sourceStart===0&&index<2?prior.pages.slice(0,prior.index+1).slice(index-2):[];
   const remaining=pages.length-index-1;
-  const after=later&&chunk.book.atFinalSourceWindow&&remaining<2?later.pages.slice(later.index,later.index+2-remaining):[];
+  const after=later&&chunk.book.atFinalSourceWindow&&remaining<(this.options.lookahead??2)?later.pages.slice(later.index,later.index+(this.options.lookahead??2)-remaining):[];
   return {pages:[...before,...pages,...after],index:before.length+index,atEnd:atEnd&&target.blockIndex===this.last};
  }
  get totalPages(){return undefined;}

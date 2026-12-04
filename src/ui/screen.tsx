@@ -1,5 +1,6 @@
 import {yieldIdleFrame,requestFramePreparation,cancelFramePreparation} from '@podjs/framework/text-layout';
 import {onMemoryTrim,memoryPressureLevel} from '@podjs/framework/memory';
+import {ReaderRasterInput,createReaderRasterInput} from './reader-raster-input.ts';
 import {novelPageDirection} from '../reader/novel';
 import { createEffectiveRouteStack } from "./effective-route-stack.ts";
 import { createBluetoothWarningNavigation } from "./bluetooth-warning-navigation.ts";
@@ -188,6 +189,9 @@ export default function WatchRSS(props: {
   });
   const setStack = (next: Parameters<typeof commitStack>[0]) =>
     commitStack(next, warningNavigation.dismiss);
+  let finishPreparedRoute:(()=>void)|undefined;
+  const preparedOpacity=new WeakMap<Entry,(visible:boolean)=>void>();
+  const readerActivation=new WeakMap<Entry,(active:boolean|undefined)=>void>();
   const checkpoints=new Map<Entry,Set<()=>void>>();
   const saveActivity=()=>traceServiceWork("navigation.saveActivity",()=>untrack(()=>{
     if(!resumeReady())return;
@@ -196,16 +200,17 @@ export default function WatchRSS(props: {
     void activityStateHub.write(next,[CONTENT_ACTIVITY_KEY]).catch(error=>logConsole.warn('Activity state save failed',String(error)));
   }));
   onCleanup(onLifecycleCheckpoint(()=>{
+    finishPreparedRoute?.();
     if(!resumeReady())return;
     saveActivity();
   }));
   const informationActivity=new InformationActivity(saveActivity,error=>logConsole.warn('Information restore',String(error)));
   onCleanup(()=>informationActivity.close());
   const [playingSource, setPlayingSource] = createSignal<PlaybackSource>();
-  const effectiveCurrent = () => effectiveStack()[effectiveStack().length - 1];
+  const effectiveCurrent = createMemo(() => effectiveStack()[effectiveStack().length - 1]);
   const networkScopes=new WeakMap<Entry,ReturnType<typeof createHostNetworkRecovery>>();
   const networkFor=(entry:Entry)=>{let scope=networkScopes.get(entry);if(!scope){scope=createHostNetworkRecovery();networkScopes.set(entry,scope);}return scope;};
-  const effectivePage = () => effectiveCurrent().page;
+  const effectivePage = createMemo(() => effectiveCurrent().page);
   const [cloudOwnerChoice,setCloudOwnerChoice]=createSignal(!!readCloudAccountStatus()?.ownerChoiceRequired);
   onCleanup(subscribeCloudAccountStatus(()=>setCloudOwnerChoice(!!readCloudAccountStatus()?.ownerChoiceRequired)));
   const recoveryEnabled = (entry:Entry) => entry.page !== 'sync-v2' && !cloudOwnerChoice();
@@ -250,11 +255,11 @@ export default function WatchRSS(props: {
   );
   const [backRotation, setBackRotation] = createSignal(0);
   const backTranslation = createMemo(() => backOffset() === 0 ? { x: 0, y: 0 } : rotateVector(backOffset(), 0, backRotation()));
-  function setPage(next: Page,data: Partial<Entry> = {},replace?:Entry,prepared?:Entry) { return traceServiceWork("navigation.setPage",()=>kv.batch(()=>setPageImpl(next,data,replace,prepared))); }
+  function setPage(next: Page,data: Partial<Entry> = {},replace?:Entry,prepared?:Entry) { finishPreparedRoute?.();return traceServiceWork("navigation.setPage",()=>kv.batch(()=>setPageImpl(next,data,replace,prepared))); }
   function setPageImpl(next: Page, data: Partial<Entry> = {},replace?:Entry,prepared?:Entry) {
     if((next==="debug-tools"||next==="debug-summary")&&!debugGate.allowed)return;
     if (
-      (next === effectivePage() && Object.keys(data).length === 0) ||
+      (!prepared && next === effectivePage() && Object.keys(data).length === 0) ||
       motion.phase !== "idle"
     )
       return;
@@ -309,6 +314,7 @@ export default function WatchRSS(props: {
     return true;
   }
   function popPage(skipInternal = false) {
+    finishPreparedRoute?.();
     if (effectiveStack().length <= 1) return false;
     if (!skipInternal && effectiveCurrent().internalBack?.()) {
       setBackOffset(0);
@@ -695,10 +701,14 @@ export default function WatchRSS(props: {
   onCleanup(() => {
     platformLoginRefresh++;
   });
+  let deferChapterCheckpoint=false;
+  const checkpointPreparedNavigation=()=>{if(resumeReady())saveActivity();};
+  onCleanup(()=>cancelFramePreparation(checkpointPreparedNavigation));
   createEffect(() => {
     idleHit(11);const entries = effectiveStack();
     if (resumeReady()) {
-      informationActivity.prune(entries);saveActivity();
+      informationActivity.prune(entries);
+      if(deferChapterCheckpoint)requestFramePreparation(checkpointPreparedNavigation);else saveActivity();
     }
   });
   try {
@@ -993,9 +1003,9 @@ export default function WatchRSS(props: {
   const mountedEntries=createMemo(()=>{
     const stack=effectiveStack(),prepared=preparedChapter();
     const retired=retiringChapter();
-    if(prepared&&prepared.origin===stack.at(-1)&&!stack.includes(prepared.entry))return [prepared.entry,...stack];
-    return retired&&!stack.includes(retired)?[retired,...stack]:stack;
-  });
+    if(prepared&&prepared.origin===stack.at(-1)&&!stack.includes(prepared.entry))return [...stack,prepared.entry];
+    return retired&&!stack.includes(retired)?[...stack.slice(0,-1),retired,stack[stack.length-1]!]:stack;
+  },undefined,{equals:(a,b)=>!!a&&a.length===b.length&&a.every((entry,i)=>entry===b[i])});
   async function prepareChapter(origin:Entry,chapter:Article,step:1|-1){
     if(!foreground()||effectiveCurrent()!==origin||!settings().readerPageMode||memoryPressureLevel()>0)return;
     const key=origin.readerArticle?.id+'|'+chapter.id+'|'+step;
@@ -1035,13 +1045,14 @@ export default function WatchRSS(props: {
   }
 
   let articleOpenRevision=0;
-  onCleanup(()=>{articleOpenRevision++;});
-  async function openArticle(item: Article, fromWatchLater = false, replaceReader = false, readerStartDirection?:1|-1) {
+  onCleanup(()=>{articleOpenRevision++;finishPreparedRoute?.();});
+  async function openArticle(item: Article, fromWatchLater = false, replaceReader = false, readerStartDirection?:1|-1, previousProgress?:Promise<void>) {
     const origin=effectiveStack(),revision=++articleOpenRevision;
     const active=()=>revision===articleOpenRevision&&effectiveStack()===origin&&foreground()&&motion.phase==="idle";
     const previousReader=replaceReader&&effectiveCurrent().page==="reader"?effectiveCurrent():undefined;
     try {
-      const full = await props.services.getArticle(item.id,article());
+      const fetch=props.services.getArticle(item.id,article());
+      const full=previousProgress?(await Promise.all([fetch,previousProgress]))[0]:await fetch;
       if(!active())return;
       if(!full)throw new Error("文章不存在，请返回后重试");
       const available=!readerBodyState(full),read=available?true:full.read;
@@ -1067,14 +1078,57 @@ export default function WatchRSS(props: {
         if(preparedChapter()?.entry!==prepared)prepared=undefined;
         else traceServiceWork("reader.preparedChapterHit",()=>{});
       }
-      traceServiceWork("reader.setPage",()=>batch(()=>{
-        if(prepared)setRetiringChapter(previousReader);
-        setPage("reader", {
-          readerArticle: { ...full, read },readerStartDirection,
-          readerFromWatchLater: fromWatchLater,
-        },previousReader,prepared);
-      }));
-      if(prepared)requestFramePreparation(releaseRetiringChapter);
+      if(prepared){
+        // Reveal an already mounted opaque route with one signal. The crossing
+        // recognizer owns further input until navigation and persistence catch up.
+        const target=prepared;
+        await new Promise<void>((resolve,reject)=>{
+          const valid=()=>revision===articleOpenRevision&&effectiveStack()===origin&&preparedChapter()?.entry===target;
+          const deactivate=()=>{
+            if(!valid()){finish();return;}
+            traceServiceWork("reader.deactivateRoute",()=>batch(()=>{
+              setRetiringChapter(previousReader);
+              if(previousReader)readerActivation.get(previousReader)?.(false);
+            }));
+            requestFramePreparation(activate);
+          };
+          const activate=()=>{
+            if(!valid()){finish();return;}
+            traceServiceWork("reader.activateRoute",()=>readerActivation.get(target)?.(true));
+            requestFramePreparation(finish);
+          };
+          const finish=()=>{
+            if(finishPreparedRoute!==finish)return;
+            finishPreparedRoute=undefined;
+            cancelFramePreparation(deactivate);cancelFramePreparation(activate);cancelFramePreparation(finish);
+            try{
+              deferChapterCheckpoint=true;
+              traceServiceWork("reader.commitPreparedRoute",()=>batch(()=>{
+                try{
+                  if(valid()){
+                    setRetiringChapter(previousReader);
+                    setPage("reader",{},previousReader,target);
+                  }
+                }finally{
+                  preparedOpacity.get(target)?.(false);
+                  if(previousReader)readerActivation.get(previousReader)?.(undefined);
+                  readerActivation.get(target)?.(undefined);
+                }
+              }));
+              requestFramePreparation(releaseRetiringChapter);
+              resolve();
+            }catch(error){reject(error);}
+            finally{deferChapterCheckpoint=false;}
+          };
+          finishPreparedRoute=finish;
+          traceServiceWork("reader.setPage",()=>preparedOpacity.get(target)?.(true));
+          requestFramePreparation(deactivate);
+        });
+      }else{
+        traceServiceWork("reader.setPage",()=>setPage("reader",{
+          readerArticle:{...full,read},readerStartDirection,readerFromWatchLater:fromWatchLater,
+        },previousReader));
+      }
     } catch (e) {
       if(active())setError(String(e));
     }
@@ -1092,6 +1146,10 @@ export default function WatchRSS(props: {
   createGesture({region:{rect:()=>collecting()?{x:0,y:0,w:width,h:height}:null},
     onDown:c=>heldCrossingContacts.add(c.id),onUp:c=>heldCrossingContacts.delete(c.id),onCancel:c=>heldCrossingContacts.delete(c.id),
     onTap:contact=>collectDirection(novelPageDirection(contact.x,width))});
+  const registerRasterInput=createReaderRasterInput(
+    ()=>collecting()?crossing()?.target:undefined,
+    ()=>foreground()&&effectivePage()==='reader'?effectiveCurrent().readerArticle?.id:undefined,
+    collectDirection,direction=>effectiveCurrent().reader?.turnPage?.(direction));
   const heldCrossingSwipes=new Set<number>();
   createGesture({region:{rect:()=>collecting()?{x:width*.2,y:0,w:width*.6,h:height}:null},axis:'x',onDown:c=>heldCrossingSwipes.add(c.id),onUp:c=>heldCrossingSwipes.delete(c.id),onCancel:c=>heldCrossingSwipes.delete(c.id),
     onPanEnd:contact=>{const dx=contact.x-contact.startX;if(Math.abs(dx)>=28)collectDirection(dx<0?1:-1);}});
@@ -1101,9 +1159,10 @@ export default function WatchRSS(props: {
     const item={origin,target:chapter.id,directions:queued};
     setCrossing(item);
     try{
-      reader.pause();reader.scroller.stop();await reader.flushProgress();
-      if(!collecting()||effectiveCurrent()!==origin)return;
-      await openArticle(chapter,false,true,step);
+      reader.pause();reader.scroller.stop();
+      // Read the destination while the source anchor is being persisted.
+      // openArticle checks both results before changing route ownership.
+      await openArticle(chapter,false,true,step,reader.flushProgress());
       const entry=effectiveCurrent();
       if(entry===origin||entry.readerArticle?.id!==chapter.id)return;
       // Reader readiness includes asynchronous progress restore and the first
@@ -1722,7 +1781,13 @@ export default function WatchRSS(props: {
     preserveNetworkContent(network,()=>hasLocalPageContent(entry));
     if(entry.page==='reader-scroll-controls')entry.reader=effectiveStack().slice(0,effectiveStack().indexOf(entry)).reverse().find(item=>item.page==='reader')?.reader;
     const entryPage = () => entry.page;
-    const active = () => effectiveCurrent() === entry;
+    const active = createMemo(() => effectiveCurrent() === entry);
+    const [preview,setPreview]=createSignal(false);
+    const [override,setOverride]=createSignal<boolean>();
+    const readerActive=createMemo(()=>override()??active());
+    preparedOpacity.set(entry,setPreview);
+    readerActivation.set(entry,setOverride);
+    onCleanup(()=>{preparedOpacity.delete(entry);readerActivation.delete(entry);});
     const selfTitled = () => routeIsSelfTitled(entryPage());
     const coveredByDouyinControls = () => douyinControlsCoverPlayer(effectiveStack(), entry, douyinPauseOnDetail());
 
@@ -1747,7 +1812,7 @@ export default function WatchRSS(props: {
               ? -2 * width
               : 0,
           translateY: active() ? backTranslation().y : 0,
-          opacity: active() || backUnderlay() === entry ? 1 : 0,
+          opacity: active() || preview() || backUnderlay() === entry ? 1 : 0,
         }}
       >
         <Show when={!selfTitled()}>
@@ -1987,14 +2052,14 @@ export default function WatchRSS(props: {
             />
             </Show>
           </Show>
-          <ReaderRoutes
-            preparingChapter={(preparedChapter()?.entry===entry||retiringChapter()===entry)&&!active()} prepareChapter={(chapter,step)=>void prepareChapter(entry,chapter,step)}
+          <ReaderRasterInput.Provider value={registerRasterInput}><ReaderRoutes
+            preparingChapter={(preparedChapter()?.entry===entry||retiringChapter()===entry)&&!readerActive()} prepareChapter={(chapter,step)=>void prepareChapter(entry,chapter,step)}
             capturePageInput={!!crossing()} crossChapter={(chapter,step,queued)=>void crossChapter(chapter,step,queued)}
             openNovelChapter={article=>openArticle(article,false,true)}
             updateSettings={updateSettings}
             entry={entry}
             page={entryPage}
-            active={active}
+            active={readerActive}
             width={width}
             height={height}
             density={metrics.density}
@@ -2019,7 +2084,7 @@ export default function WatchRSS(props: {
             share={share}
             toast={hostToast}
             openRssVideo={openRssVideo}
-          />
+          /></ReaderRasterInput.Provider>
           <Show when={active() && entryPage() === "home" && props.announcements} keyed>
             {services => <HomeNoticeDialog
               width={width}

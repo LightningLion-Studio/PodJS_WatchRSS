@@ -285,9 +285,25 @@ function ReaderScreenImpl(props:{
     <View onPress={()=>{const value=handle();if(value)value.setPlaying(!value.playing());}} focusable class="absolute left-[88] top-[0] w-[32] h-[32] rounded-[16] items-center justify-center active:scale-96" style={{bgColor:chrome().action,borderWidth:chrome().dark?0:1,borderColor:chrome().border}}><Image src={handle()?.playing()?(chrome().dark?"../assets/icons/reader-pause.svg":"../assets/icons/reader-pause-light.svg"):(chrome().dark?"../assets/icons/reader-play.svg":"../assets/icons/reader-play-light.svg")} class="w-[20] h-[20]"/></View>
    </View>},spacer(15)
   ]);
+  const rasterHeader=(page:import("../reader/pagination").BookPage,scale:number)=>{
+   if(!novel()||!page.controls?.length||source.notice()||offlineFailures()||retryingOffline())return;
+   const rows=titleRows(),safe=chromeWidth()-28;
+   const lines=[];
+   let top=(props.height-page.controls.reduce((sum,part)=>sum+part.height,0))/2;
+   for(const part of page.controls){
+    const row=rows[part.index-1];
+    if(row){
+     if(part.offset!==0||part.height!==row.height||!requiresReaderSystemText(row.text,props.preset,"title"))return;
+     lines.push({...systemTextOptions({...row,textAlign:1},"title",props.fontSize,safe,scale,props.preset,getFontMetrics(row.fontSlot),fonts()),
+      x:(props.width-safe)/2*scale,y:top*scale});
+    }
+    top+=part.height;
+   }
+   return lines.length?lines:undefined;
+  };
   const bodyState=()=>bodyRetryFailed()?'failed':readerBodyState(article());
   const bodyNotice=()=>retryingBody()?'正在加载…':bodyState()==='restoring'?'正在从云端恢复':'加载失败可重试';
-  return <><Show when={!bodyState()} fallback={<View debugName="ReaderBodyUnavailable" class="absolute inset-0 items-center justify-center" style={{bgColor:readerColor(props.preset.background.colorArgb)}}><Text class="absolute left-[28] right-[28] top-[42] text-center text-sm" style={{textColor:chrome().content}}>{props.article.title}</Text><View onPress={()=>void retryBody()} focusable={!retryingBody()} accessibilityRole="button" accessibilityLabel="重试加载正文" class="absolute left-[24] right-[24] top-[98] h-[64] items-center justify-center active:scale-96"><Text class="text-sm" style={{textColor:chrome().content}}>{bodyNotice()}</Text><Text class="text-xs" style={{textColor:chrome().content}}>点此重试</Text></View></View>}><ReaderBody preparingChapter={props.preparingChapter} onApproachChapter={step=>{
+  return <><Show when={!bodyState()} fallback={<View debugName="ReaderBodyUnavailable" class="absolute inset-0 items-center justify-center" style={{bgColor:readerColor(props.preset.background.colorArgb)}}><Text class="absolute left-[28] right-[28] top-[42] text-center text-sm" style={{textColor:chrome().content}}>{props.article.title}</Text><View onPress={()=>void retryBody()} focusable={!retryingBody()} accessibilityRole="button" accessibilityLabel="重试加载正文" class="absolute left-[24] right-[24] top-[98] h-[64] items-center justify-center active:scale-96"><Text class="text-sm" style={{textColor:chrome().content}}>{bodyNotice()}</Text><Text class="text-xs" style={{textColor:chrome().content}}>点此重试</Text></View></View>}><ReaderBody rasterHeader={rasterHeader} previousChapter={navigation()?.previous?.id} nextChapter={navigation()?.next?.id} preparingChapter={props.preparingChapter} onApproachChapter={step=>{
     const chapter=step<0?navigation()?.previous:navigation()?.next;
     if(chapter)props.onPrepareChapter?.(chapter,step);
    }} chapterEdge={props.chapterEdge} capturePageInput={props.capturePageInput} onChapterEdge={(step,queued)=>{
