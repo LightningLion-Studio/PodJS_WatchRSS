@@ -35,6 +35,11 @@ export function decodeHeader(header: Uint8Array) {
   return {type, flags: header[5], streamId: data.getUint16(6), size, crc: data.getUint32(12)};
 }
 export interface BlockCache {
+  manifests?: {
+    has(cid: string): Promise<boolean>;
+    get(cid: string): Promise<Uint8Array | undefined>;
+    put(cid: string, wire: Uint8Array): Promise<void>;
+  };
   has(blobId: string, index: number): Promise<boolean>;
   hasMany?(blobId: string, range: [number, number]): Promise<Set<number>>;
   get(blobId: string, index: number): Promise<Uint8Array | undefined>;

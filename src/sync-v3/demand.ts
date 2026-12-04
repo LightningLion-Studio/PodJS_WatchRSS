@@ -69,6 +69,8 @@ export class DemandReader {
             throw error;
           }
         };
+        const stored = await this.cache.manifests?.get(id).catch(() => undefined);
+        if (stored && await cid(this.ctx, stored) === id) return openManifest(this.ctx, stored, id, kind);
         let wire = await load();
         if (await cid(this.ctx, wire) !== id) {
           wire = await load();
@@ -77,7 +79,9 @@ export class DemandReader {
             throw Error('client_chunk_corrupt');
           }
         }
-        return openManifest(this.ctx, wire, id, kind);
+        const parsed = await openManifest(this.ctx, wire, id, kind);
+        await this.cache.manifests?.put(id, wire).catch(() => {});
+        return parsed;
       })();
       const current = promise;
       void promise.catch(() => { if (this.manifests.get(key) === current) this.manifests.delete(key); });
@@ -191,7 +195,11 @@ export class DemandReader {
       const needManifests: string[] = [];
       if (!this.manifests.has('catalog:' + book.catalogCid)) needManifests.push(book.catalogCid);
       if (!this.manifests.has('book_body:' + book.bodyManifestCid)) needManifests.push(book.bodyManifestCid);
-      if (needManifests.length) await this.prefetchUrls(needManifests);
+      const missing = [];
+      for (const id of needManifests) {
+        if (!await this.cache.manifests?.has(id).catch(() => false)) missing.push(id);
+      }
+      await this.prefetchUrls(missing);
       const catalog = await this.manifest(book.catalogCid, 'catalog');
       const body = await this.manifest(book.bodyManifestCid, 'book_body');
       if (this.http.prefetchDownloadUrls) {

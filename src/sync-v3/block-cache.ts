@@ -5,7 +5,7 @@ import {hex, sha256Hex} from '@podjs/framework/crypto';
 import type {CloudBlobStore} from '../cloud/cache';
 import type {SqlDatabase} from '../core/types';
 import type {BlockCache} from './bluetooth';
-import {hexId, utf8} from './crypto';
+import {cidPattern, hexId, utf8} from './crypto';
 import {manifestIndex, readHeader} from './wrc3';
 
 type Files = Pick<CloudBlobStore, 'read' | 'writeAtomic'> & {
@@ -59,9 +59,20 @@ export class WatchBlockCache implements BlockCache {
       await this.flushUsedLocked(this.now());
     });
   }
+  private manifestPath(cid: string) {
+    if (!cidPattern.test(cid)) throw Error('invalid_block_key');
+    return this.root + '/manifest-' + cid + '.bin';
+  }
+  readonly manifests = {
+    has: (cid: string) => this.hasPath(this.manifestPath(cid)),
+    get: (cid: string) => this.getPath(this.manifestPath(cid)),
+    put: (cid: string, wire: Uint8Array) => this.putPath(this.manifestPath(cid), wire),
+  };
   async has(blob: string, index: number) {
+    return this.hasPath(this.path(blob, index));
+  }
+  private async hasPath(path: string) {
     await this.initialize();
-    const path = this.path(blob, index);
     const [row] = await this.db.query('SELECT bytes FROM sync3_watch_chunks WHERE path=?', [path]);
     return !!row && (!this.files.size || await this.files.size(path) === row.bytes);
   }
@@ -89,7 +100,9 @@ export class WatchBlockCache implements BlockCache {
     return present;
   }
   async get(blob: string, index: number) {
-    const path = this.path(blob, index);
+    return this.getPath(this.path(blob, index));
+  }
+  private async getPath(path: string) {
     return this.lock(async () => {
       await this.initialize();
       const [row] = await this.db.query('SELECT bytes FROM sync3_watch_chunks WHERE path=?', [path]);
@@ -111,8 +124,10 @@ export class WatchBlockCache implements BlockCache {
   async put(blob: string, index: number, wire: Uint8Array) {
     const header = readHeader(wire);
     if (header.index !== index || header.index === manifestIndex || hex(header.id) !== blob) throw Error('invalid_block_key');
+    return this.putPath(this.path(blob, index), wire);
+  }
+  private async putPath(path: string, wire: Uint8Array) {
     if (wire.length > this.budget) throw Error('cache_storage_full');
-    const path = this.path(blob, index);
     await this.lock(async () => {
       await this.initialize();
       const [total] = await this.db.query('SELECT COALESCE(SUM(bytes),0) AS bytes FROM sync3_watch_chunks WHERE path<>?',
@@ -124,7 +139,7 @@ export class WatchBlockCache implements BlockCache {
       while (used + wire.length > this.budget) {
         const [oldest] = await this.db.query('SELECT path,bytes FROM sync3_watch_chunks WHERE path<>? ORDER BY used,path LIMIT 1',
           [path]);
-        if (!oldest || !/^watch-cloud-cache\/sync3\/[0-9a-f]{64}\/[0-9a-f]{32}-[0-9]+\.bin$/.test(String(oldest.path))) throw Error('invalid_cache_index');
+        if (!oldest || !/^watch-cloud-cache\/sync3\/[0-9a-f]{64}\/(?:[0-9a-f]{32}-[0-9]+|manifest-[0-9a-f]{64})\.bin$/.test(String(oldest.path))) throw Error('invalid_cache_index');
         await this.removePath(String(oldest.path));
         used -= Number(oldest.bytes);
       }

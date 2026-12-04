@@ -205,27 +205,20 @@ function ReaderScreenImpl(props:{
   const actionGap = 4;
   const chromeContentWidth = () => chromeWidth() - 28;
   const actionWidth = () => {
-    if (getDisplayMetrics().shape !== "round") return chromeContentWidth();
-    // Leave room at the round edge for the floating playback control.
-    const limit = Math.min(chromeContentWidth(), Math.floor(props.width * .54));
-    if (pageMode()) return limit;
+    const limit = chromeContentWidth();
+    if (getDisplayMetrics().shape !== "round" || pageMode()) return limit;
     const top = 28 + titleLayout().height - (handle()?.scroller.offset() ?? 0);
     const mid = props.height / 2;
     const distance = Math.max(Math.abs(top - mid), Math.abs(top + actionsHeight - mid));
-    const radius = Math.min(props.width, props.height) / 2 - 3;
+    const radius = Math.min(props.width, props.height) / 2 - 4;
     return Math.floor(Math.min(limit, 2 * Math.sqrt(Math.max(0, radius * radius - distance * distance))));
   };
-  const pillWidth = () => (actionWidth() - summarySize() - 2 * actionGap) / 2;
+  const pillWidth = () => (actionWidth() - summarySize() - (props.llmEnabled ? 2 * actionGap : actionGap)) / 2;
   const originalLabel = () => source.enabled() ? "阅读RSS" : "阅读原文";
   const pill = (label: () => string, right: boolean, press: () => void) => {
     const measure = (text: string) => getOps().measureText(text, bodyFont().fontSlot);
     const preferredScale = () => Math.min(1, 16 / props.fontSize) * bodyFont().scale;
-    const lines = () => {
-      const text = label();
-      return measure(text) * preferredScale() <= pillWidth() - 8
-        ? [text] : [text.slice(0, 2), text.slice(2)];
-    };
-    const labelScale = () => Math.min(preferredScale(), (pillWidth() - 8) / Math.max(1, ...lines().map(measure)));
+    const labelScale = () => Math.min(preferredScale(), (pillWidth() - 8) / Math.max(1, measure(label())));
     const lineHeight = () => Math.min(16, 19 * labelScale());
     return <View ref={node=>{if(!right)bindOriginalButton(node);}} onPress={press} focusable
       accessibilityRole="button" accessibilityLabel={label()}
@@ -234,11 +227,11 @@ function ReaderScreenImpl(props:{
         bgColor:right ? chrome().activeAction : chrome().action, borderWidth:chrome().dark ? 0 : 1,
         borderColor:right ? chrome().activeBorder : chrome().border }}>
       <Text class="absolute text-center" accessibilityHidden style={{
-        insetL:0, insetT:(actionsHeight - lines().length * lineHeight()) / 2, width:pillWidth() / labelScale(),
+        insetL:0, insetT:(actionsHeight - lineHeight()) / 2, width:pillWidth() / labelScale(),
         fontSlot:bodyFont().fontSlot, scale:labelScale(), originX:-.5, originY:-.5,
         lineHeight:lineHeight() / labelScale(),
         textColor:right ? readerColor(props.preset.accentColorArgb) : readerColor(props.preset.body.colorArgb),
-      }}>{lines().join("\n")}</Text>
+      }}>{label()}</Text>
     </View>;
   };
   const actionRow: ScrollEntry = {

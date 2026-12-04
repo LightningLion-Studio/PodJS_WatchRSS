@@ -533,6 +533,17 @@ test('P2-B-e2e: legacy body_pending=1 book chapter reads end-to-end via Sync v3 
     expect(restoredWarm.contentBlocks).toEqual([{type: 'text', text: '第1章真实正文内容', style: 'body'}]);
     expect(blobRequests.length).toBe(4);
 
+    // Recreate both the reader and the cache object, with all cloud blobs unavailable.
+    blobRequests.length = 0;
+    const savedBlobs = new Map(blobs);
+    blobs.clear();
+    const reopened = makeBooks(warmKey);
+    const local = await readReaderBody(f.db, textStore, '1902', ch1Url, async () => null, 'preview',
+      itemId => readSyncV3PendingBookChapter(f.db, itemId, async () => reopened));
+    expect(local.content).toBe(restoredWarm.content);
+    expect(blobRequests).toEqual([]);
+    for (const [cid, bytes] of savedBlobs) blobs.set(cid, bytes);
+
     // 3) Fixed path (cold start without heldKeys): bootstraps verified keys once and completes chapter read
     cacheFiles.clear();
     blobRequests.length = 0;

@@ -967,10 +967,14 @@ export default function WatchRSS(props: {
     )
       setLoading(false);
   }
+  const [openingArticle,setOpeningArticle]=createSignal<{id:string;origin:ReturnType<typeof effectiveStack>}>();
   let articleOpenRevision=0;
   onCleanup(()=>{articleOpenRevision++;});
   async function openArticle(item: Article, fromWatchLater = false, replaceReader = false) {
-    const origin=effectiveStack(),revision=++articleOpenRevision;
+    const origin=effectiveStack();
+    if(openingArticle()?.id===item.id&&openingArticle()?.origin===origin)return;
+    const revision=++articleOpenRevision;
+    setOpeningArticle({id:item.id,origin});
     const active=()=>revision===articleOpenRevision&&effectiveStack()===origin&&foreground()&&motion.phase==="idle";
     const previousReader=replaceReader&&effectiveCurrent().page==="reader"?effectiveCurrent():undefined;
     try {
@@ -998,6 +1002,8 @@ export default function WatchRSS(props: {
       if(previousReader)setStack(entries=>entries.filter(entry=>entry!==previousReader));
     } catch (e) {
       if(active())setError(String(e));
+    } finally {
+      if(revision===articleOpenRevision)setOpeningArticle(undefined);
     }
   }
   async function openArticleActions(item: Article) {
@@ -1951,9 +1957,9 @@ export default function WatchRSS(props: {
         <For each={effectiveStack()}>{renderPage}</For>
         <TopNotice message={error()} width={width} height={height} round={metrics.shape==="round"}
           top={noticeFrame().top+38} maxWidth={noticeFrame().width-24} background="#4b2030" color="#ffd5dc" />
-        <Show when={busy()}>
+        <Show when={busy()||openingArticle()?.origin===effectiveStack()}>
           <Text class="absolute z-10 text-xs text-center text-[#45d6a7]" style={{insetL:noticeFrame().left,width:noticeFrame().width,insetT:noticeFrame().top+18}}>
-            处理中
+            {openingArticle()?.origin===effectiveStack()?"正在打开…":"处理中"}
           </Text>
         </Show>
         <PlayerLoadingIndicator width={width} height={height} visible={foreground()&&videoLoading()} phase="fetching"/>
