@@ -133,7 +133,7 @@ test('P0: Sync v3 book_progress aligns sync_book_reading fields with B2 readingL
 
     const store = new WatchSyncV3Store(db, 'p0', cipher, async () => { throw Error('unused'); });
     const metadata = {cloudRestoreMetadata: async () => ({articles: [], next: undefined})} as ConstructorParameters<typeof WatchV3Business>[4];
-    await syncWatchV3Business(ctx, api, store, status, async () => new WatchV3Business(db, store, ctx, api, metadata, status, watchDev, 1));
+    await syncWatchV3Business(ctx, api, store, status, async () => new WatchV3Business(db, store, ctx, api, metadata, status, watchDev));
 
     const rows = await db.query('SELECT * FROM sync_book_reading WHERE book_id=? ORDER BY chapter_index', [bookId]);
     expect(rows).toHaveLength(4);

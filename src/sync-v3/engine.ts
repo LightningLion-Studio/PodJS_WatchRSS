@@ -1,6 +1,6 @@
 import {canonical, hexId, openOp, planes, randomOp, sealOp, utf8, type Context, type EntityType} from './crypto';
 import {isDecimal, splitOps, SyncV3Error, type Applied, type Conflict, type Entity, type Op, type Status, type SyncV3Http} from './http';
-import {compactTombstone} from './business-model';
+import {compactTombstone, overlayUnknown} from './business-model';
 import {maxHlc, maxRemoteHlcDriftMs, parseHlc, parseHlcMs} from './hlc';
 import {cid} from './wrc3';
 import {mergeBook, mergeBookmark, mergeBookProgress, mergeChannelCursor, mergeMetadata, mergeNote} from './merge';
@@ -86,6 +86,7 @@ export interface SyncStore {
 type PullApi = Pick<SyncV3Http, 'bootstrap' | 'updates'>;
 export class SyncV3Pull {
   private lastKeyVersion?: number;
+  readonly skippedTypes = new Map<string, number>();
   constructor(private readonly ctx: Context, private readonly http: PullApi, private readonly store: SyncStore,
     private readonly now: () => number = Date.now) {}
   private async openEntity(envelope: Entity): Promise<Projection> {
@@ -108,6 +109,12 @@ export class SyncV3Pull {
       if (seqBounds && isDecimal(envelope.lastSeq) &&
           (compareSeq(envelope.lastSeq, seqBounds.after) <= 0 || compareSeq(envelope.lastSeq, seqBounds.nextAfter) > 0)) {
         throw Error('invalid_sync_page');
+      }
+      if (!Object.hasOwn(planes, envelope.entityType)) {
+        const count = this.skippedTypes.get(envelope.entityType);
+        if (count !== undefined || this.skippedTypes.size < 16)
+          this.skippedTypes.set(envelope.entityType, Math.min(65535, (count ?? 0) + 1));
+        continue;
       }
       try {
         const projection = await this.openEntity(envelope);
@@ -134,6 +141,10 @@ export class SyncV3Pull {
     const cleared: {entityType: EntityType; entityId: string}[] = [];
     for (const item of items) {
       const env = item.envelope;
+      if (!Object.hasOwn(planes, item.entityType)) {
+        cleared.push({entityType:item.entityType, entityId:item.entityId});
+        continue;
+      }
       if (!env) continue;
       const keyAvailable = item.reason === 'client_key_unavailable' && !!await this.ctx.readKey(env.keyVersion);
       if (!keyRingChanged && !keyAvailable) continue;
@@ -144,7 +155,7 @@ export class SyncV3Pull {
         // Still quarantined until a newer revision or valid key arrives.
       }
     }
-    if (recovered.length) {
+    if (cleared.length) {
       await this.store.apply(libraryId, after, recovered, {
         resolved: cleared,
         remoteHlcs: recovered.map(r => r.envelope.hlc),
@@ -262,13 +273,19 @@ export async function resolveConflictIntents(ctx: Context, local: Intent, remote
   let payload: Payload;
   switch (local.entityType) {
     case 'book_progress':
+    case 'channel_cursor':
+      if (local.payload.deleted || current.deleted) {
+        payload = mergeMetadata(local.payload, current, local.hlc, latest.hlc);
+        break;
+      }
+      if (local.entityType === 'channel_cursor') {
+        payload = mergeChannelCursor(local.payload as unknown as Parameters<typeof mergeChannelCursor>[0],
+          current as unknown as Parameters<typeof mergeChannelCursor>[0],
+          await options.itemTimes(local.entityId), options.preserveDetachedCursorItems ?? true) as unknown as Payload;
+        break;
+      }
       payload = mergeBookProgress((local.localProgress?.payload ?? local.payload) as unknown as Parameters<typeof mergeBookProgress>[0],
         current as unknown as Parameters<typeof mergeBookProgress>[0]) as unknown as Payload;
-      break;
-    case 'channel_cursor':
-      payload = mergeChannelCursor(local.payload as unknown as Parameters<typeof mergeChannelCursor>[0],
-        current as unknown as Parameters<typeof mergeChannelCursor>[0],
-        await options.itemTimes(local.entityId), options.preserveDetachedCursorItems ?? true) as unknown as Payload;
       break;
     case 'note': {
       const localDeleted = !!local.payload.deleted, remoteDeleted = !!current.deleted;
@@ -282,13 +299,13 @@ export async function resolveConflictIntents(ctx: Context, local: Intent, remote
       );
       const out: Intent[] = [];
       if (copy) {
-        out.push(await finalize({
+        out.push(await finalize(overlayUnknown({
           ...local, entityId: copy.noteId, payload: copy, expectedVersion: '0', hlc: mergedHlc,
-        }));
+        }, current, local.payload)));
       }
-      const origIntent = compactTombstone({
+      const origIntent = overlayUnknown({
         ...local, payload: original, expectedVersion: latest.revision, hlc: mergedHlc,
-      });
+      }, current, local.payload);
       if (canonical(origIntent.payload) !== canonical(current)) {
         out.push(await finalize(origIntent));
       }
@@ -307,10 +324,10 @@ export async function resolveConflictIntents(ctx: Context, local: Intent, remote
     default:
       payload = mergeMetadata(local.payload, current, local.hlc, latest.hlc);
   }
-  const merged = compactTombstone({
+  const merged = overlayUnknown({
     ...local, payload, expectedVersion: latest.revision, hlc: mergedHlc,
     ...(local.entityType === 'book_progress' ? {localProgress: local.localProgress ?? {payload: local.payload, hlc: local.hlc}} : {}),
-  });
+  }, current, local.payload);
   if (canonical(merged.payload) === canonical(current)) return [];
   return [await finalize(merged)];
 }

@@ -193,9 +193,14 @@ test('Astra P0-2: WatchV3Books displays and edits readRanges=[[3000,5100]] witho
       ['Ch 4001', true],
     ]);
 
+    await store.queue({...intent1!,payload:{...intent1!.payload,futureValue:1,pendingOnly:true}});
+    const remoteProgress = {...progressPayload,futureValue:2};
+    await store.apply(libId,'3',[{envelope:await makeEntity(ctx,'book_progress',bookId,remoteProgress,
+      {revision:'2',lastSeq:'3'}),payload:remoteProgress}]);
     // 3. Mark chapter 4000 read again -> merges back to [[3000, 5100]] with strictly newer HLC!
     await reader.edit(`sync3:${bookId}:4000`, {read: true});
     const intent2 = await store.intent('book_progress', bookId);
+    expect(intent2).toMatchObject({expectedVersion:'1',payload:{futureValue:2,pendingOnly:true}});
     const p2 = intent2!.payload as unknown as BookProgress;
     expect(p2.readRanges).toEqual([[3000, 5100]]);
     expect(p2.ordinalStamps['4000']?.read?.v).toBe(1);

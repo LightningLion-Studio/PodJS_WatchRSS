@@ -51,7 +51,7 @@ export function bookProgress(bookId: string, chapterCount: number, deletions: nu
     deletedOrdinals: deletions, ordinalStamps};
 }
 
-export async function* businessIntents(ctx: Context, firstKeyVersion: number, device: string,
+export async function* businessIntents(ctx: Context, device: string,
   rows: AsyncIterable<V2MetadataRow>, migration: boolean, hlcFor?: (at: number) => string): AsyncGenerator<Intent> {
   const books = new Map<string, {count: number; deleted: number[]; deletionClock: number}>();
   const sourceIds = new Map<string, string>();
@@ -103,7 +103,7 @@ export async function* businessIntents(ctx: Context, firstKeyVersion: number, de
         let canonicalUrl: string;
         try { canonicalUrl = canonicalRssUrl(String(value.url), false); } catch { break; }
         if (isImportedContentUrl(canonicalUrl)) break;
-        const channelId = await naturalId(ctx, firstKeyVersion, 'channel', canonicalUrl);
+        const channelId = await naturalId(ctx, 'channel', canonicalUrl);
         sourceIds.set(await hash(canonicalUrl), String(value.url));
         if (value.sourceId) sourceIds.set(String(value.sourceId), String(value.url));
         const channel = make('channel', channelId, {...metadata, channelId, canonicalUrl,
@@ -167,8 +167,10 @@ export async function* businessIntents(ctx: Context, firstKeyVersion: number, de
   for (const {id, value, deleted} of articles.values()) {
     let channelId = '';
     if (typeof value.rssSourceUrl === 'string' && value.rssSourceUrl && !isImportedContentUrl(value.rssSourceUrl)) {
-      try { channelId = await naturalId(ctx, firstKeyVersion, 'channel', canonicalRssUrl(value.rssSourceUrl, false)); }
+      let canonicalUrl: string | undefined;
+      try { canonicalUrl = canonicalRssUrl(value.rssSourceUrl, false); }
       catch { /* Private standalone item has no channel. */ }
+      if (canonicalUrl) channelId = await naturalId(ctx, 'channel', canonicalUrl);
     }
     const itemId = String(value.v3ItemId ?? value.articleId ?? id);
     const publishedAtMs = Number(value.importedAt || value.updatedAt) || 0;
@@ -183,7 +185,7 @@ export async function* businessIntents(ctx: Context, firstKeyVersion: number, de
     }
     const saved = !!(value.favoriteSaved || value.watchLaterSaved || value.independentSaved);
     if (!saved && (migration || !(value.favoriteChangedAt || value.watchLaterChangedAt || value.independentChangedAt))) continue;
-    const bookmarkId = await naturalId(ctx, firstKeyVersion, 'bookmark', channelId + '\n' + itemId);
+    const bookmarkId = await naturalId(ctx, 'bookmark', channelId + '\n' + itemId);
     const at = Math.max(Number(value.favoriteChangedAt) || 0, Number(value.watchLaterChangedAt) || 0,
       Number(value.independentChangedAt) || 0, Number(value.deletedAt) || 0);
     yield make('bookmark', bookmarkId, {bookmarkId, channelId: channelId || null, itemId, articleId: id,
@@ -214,6 +216,60 @@ export async function* businessIntents(ctx: Context, firstKeyVersion: number, de
     const at = rows.reduce((clock, row) => Math.max(clock, row.readingPositionChangedAt, row.favoriteChangedAt ?? 0), book.deletionClock);
     yield make('book_progress', id, {...progress}, at);
   }
+}
+
+// Fields interpreted or emitted by this watch, including its legacy inline projections.
+const knownKeys: Record<EntityType, Set<string>> = {
+  book: keys(
+    'bookId title author chapterCount sourceHash sourceUrl catalogPageSize coverCid bodyFormat',
+    'legacyBody plainTotalBytes bodyManifestCid catalogCid fingerprint deletionClock kind',
+    'instanceId lifecycle sourceDeviceId addedAtMs updatedAtMs createdAt updatedAt deletedAt',
+  ),
+  folder: keys(
+    'folderId name sortOrder updatedAtMs updatedAt deletedAt modifiedBy',
+  ),
+  note: keys(
+    'noteId folderId title linkedBookId linkedBookmarkId linkedChapterOrdinal bodyManifestCid',
+    'markdown plainText baseMarkdown baseContentHash contentHash contentSha256 contentBytes',
+    'contentCid excerpt attachments tags pinned conflictOfNoteId createdAtMs updatedAtMs',
+    'createdAt updatedAt deletedAt modifiedBy',
+  ),
+  channel: keys(
+    'channelId canonicalUrl publicSourceId kind title description siteUrl imageUrl iconUrl url',
+    'sourceId sourceDeviceId folder pinned isPinned sortOrder useOriginalContent',
+    'continuePlaybackInBackground addedAtMs updatedAtMs createdAt updatedAt deletedAt',
+  ),
+  bookmark: keys(
+    'bookmarkId channelId itemId articleId updatedHlc url title publishedAtMs savedAtMs starred',
+    'readLater independent read bodyManifestCid highlights deletedHighlightIds',
+  ),
+  channel_cursor: keys(
+    'channelId readCursorHlc readCursorTimeMs unreadExceptionItemIds extraReadItemIds',
+    'itemStamps recentItems privateHistoryHeadCid',
+  ),
+  book_progress: keys(
+    'bookId currentOrdinal currentOffsetBytes currentProgressMicros cursorHlc readMaxOrdinal',
+    'readMaxHlc extraRead unreadExceptions readRanges starredOrdinals deletedOrdinals',
+    'ordinalStamps',
+  ),
+};
+function keys(...groups: string[]) {
+  return new Set(['deleted', 'deletedAtMs', ...groups.flatMap(group => group.split(' '))]);
+}
+
+export function overlayUnknown(next: Intent, remote?: Payload, base?: Payload): Intent {
+  if (next.payload.deleted === true) return compactTombstone(next);
+  const known = knownKeys[next.entityType];
+  const extensions = {
+    ...(base?.deleted ? {} : base ?? next.payload),
+    ...(remote?.deleted ? {} : remote),
+  };
+  const payload = Object.fromEntries([
+    ...Object.entries(next.payload).filter(([key]) => known.has(key)),
+    ...Object.entries(extensions).filter(([key]) => !known.has(key))
+      .map(([key,value]) => [key, JSON.parse(canonical(value))]),
+  ]);
+  return {...next, payload};
 }
 
 // Tombstones have a smaller wire limit and carry only stable routing fields.

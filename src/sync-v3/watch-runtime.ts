@@ -61,7 +61,7 @@ export function createWatchSyncV3<Api extends SyncV3Http = SyncV3Http>(options: 
       await syncWatchV3Business(ctx,api,store,status,async()=>{
         if (!options.business) throw Error('client_business_projection_unavailable');
         await options.business.initialize();
-        return new WatchV3Business(projectionSql(currentHost),store,ctx,api,options.business.metadata,status,deviceId,1,
+        return new WatchV3Business(projectionSql(currentHost),store,ctx,api,options.business.metadata,status,deviceId,
           ()=>pendingV2Rows(currentHost,account.backendBaseUrl,account.userId,deviceId));
       });
     },

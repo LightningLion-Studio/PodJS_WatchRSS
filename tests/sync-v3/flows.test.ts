@@ -402,7 +402,7 @@ test('server-elected metadata driver imports a legacy pointer and compressed rea
   const source = {
     followHead: async (fence: {commitOid: string|null}) => { expect(fence.commitOid).toBe('commit:test'); },
     async *metadataBlobs(){},
-    intents: () => v2MetadataIntents(ctx, 1, auth.watchDeviceId, (async function*():AsyncGenerator<V2MetadataRow>{
+    intents: () => v2MetadataIntents(ctx, auth.watchDeviceId, (async function*():AsyncGenerator<V2MetadataRow>{
       yield {kind:'book-reading',id:bookId+':1',deleted:false,value:{bookId,chapterIndex:1,isRead:true,
         readingProgressMicros:500000,readingPositionBytes:40,readingPositionChangedAt:100}};
       yield {kind:'book',id:bookId,deleted:false,value:{title:'V2',bookId,chapterCount:1000,deletedChapters:[],deletionClock:0},
@@ -419,7 +419,7 @@ test('server-elected metadata driver imports a legacy pointer and compressed rea
       const {ops}=JSON.parse(text(req.body!));
       for(const op of ops)sequence.push({...op,revision:'1',lastSeq:String(sequence.length+1)});
       value={headSeq:'2',results:ops.map((op:Entity)=>({opId:op.opId,status:'applied',newVersion:'1',seq:'1'}))};
-    }else if(path.startsWith('/bootstrap'))value={libraryId:id,snapshotSeq:'2',hasMore:false,entities:sequence};
+    }else if(path.startsWith('/bootstrap'))value={libraryId:id,snapshotSeq:'2',hasMore:false,entities:[...sequence,{entityType:'future',entityId:'future-item'}]};
     else if(path==='/migration/activate'){
       expect(JSON.parse(text(req.body!))).toEqual({expected:{entities:{book:1,book_progress:1},refs:0,legacyRefs:1}});
       value={status:'active',libraryId:id};
@@ -658,7 +658,7 @@ test('writable account without a library never provisions when sync3_v1 is disab
 
 test('migration uses a sparse channel cursor and the B18 bookmark natural key', async () => {
   const url = 'https://feed.example/rss';
-  const channelId = await naturalId(ctx,1,'channel',url);
+  const channelId = await naturalId(ctx,'channel',url);
   const sourceId = hex(await crypto.sha256(utf8(url)));
   const itemId = 'a'.repeat(64);
   const itemHash = hex(await crypto.sha256(utf8(itemId)));
@@ -671,10 +671,10 @@ test('migration uses a sparse channel cursor and the B18 bookmark natural key', 
     yield {kind:'article',id:'plain',deleted:false,value:{url:'https://feed.example/plain',rssSourceUrl:url}};
   }
   const converted: Intent[] = [];
-  for await (const row of v2MetadataIntents(ctx,1,auth.watchDeviceId,rows())) converted.push(row);
+  for await (const row of v2MetadataIntents(ctx,auth.watchDeviceId,rows())) converted.push(row);
   expect(converted.map(row=>row.entityType).sort()).toEqual(['bookmark','channel','channel_cursor']);
   expect(converted.find(row=>row.entityType==='bookmark')).toMatchObject({
-    entityId:await naturalId(ctx,1,'bookmark',channelId+'\n'+itemId),
+    entityId:await naturalId(ctx,'bookmark',channelId+'\n'+itemId),
     payload:{channelId,itemId,starred:true,url:'https://feed.example/a'},
   });
   expect(converted.find(row=>row.entityType==='channel_cursor')).toMatchObject({entityId:channelId,
@@ -715,8 +715,8 @@ test('read-only adoption preserves local edits, then writable adoption projects 
     const remoteDevice = auth.phoneDeviceId;
     const stamp = (at:number)=>watchHlc(at,remoteDevice);
     const feed = 'https://feed.example/rss', bookId='d'.repeat(64), bookUrl='https://watchrss.local/import-txt-novel/test';
-    const itemId='b'.repeat(64), channelId = await naturalId(ctx,1,'channel',feed);
-    const bookmarkId=await naturalId(ctx,1,'bookmark',channelId+'\n'+itemId);
+    const itemId='b'.repeat(64), channelId = await naturalId(ctx,'channel',feed);
+    const bookmarkId=await naturalId(ctx,'bookmark',channelId+'\n'+itemId);
     const noteId='memo-conflict';
     const localHash = hex(await crypto.sha256(utf8('local edit')));
     const remoteHash = hex(await crypto.sha256(utf8('phone edit')));
@@ -744,6 +744,7 @@ test('read-only adoption preserves local edits, then writable adoption projects 
     const objects = new Map<string,Uint8Array>();
     let seq = 0;
     async function seedRow(kind: Intent['entityType'],id:string,payload:Intent['payload'],at=300) {
+      payload = {...payload,futureField:[null,{value:42}]};
       const key=kind+'/'+id, revision=String(Number(rows.get(key)?.revision ?? '0')+1);
       const op=await sealOp(ctx,await randomOp(ctx,{entityType:kind,entityId:id,hlc:stamp(at),keyVersion:1}),payload);
       const row={...op,revision,lastSeq:String(++seq),deleted:!!payload.deleted};
@@ -817,7 +818,7 @@ test('read-only adoption preserves local edits, then writable adoption projects 
     const pending = async function*():AsyncGenerator<V2MetadataRow>{
       yield {kind:'folder',id:'journal-only',deleted:false,value:{name:'Unsynced v2 folder',sortOrder:0,updatedAt:99}};
     };
-    const open=async()=>new WatchV3Business(db,store,ctx,api,metadata,v3status,device,1,pending);
+    const open=async()=>new WatchV3Business(db,store,ctx,api,metadata,v3status,device,pending);
     await syncWatchV3Business(ctx,api,store,{...v3status,writable:false},async()=>{throw Error('read-only adoption opened business');});
     expect(await store.adoption()).toBeUndefined();
     expect((await db.query('SELECT markdown FROM memo_notes WHERE note_id=?',[noteId]))[0]?.markdown).toBe('local edit');
@@ -870,6 +871,7 @@ test('read-only adoption preserves local edits, then writable adoption projects 
     ]);
     await syncWatchV3Business(ctx,api,store,v3status,open);
     expect(writes.map(v=>v.entityType).sort()).toEqual(['book','book_progress','bookmark','channel','channel_cursor','folder','note']);
+    for (const write of writes) expect(write.payload.futureField).toEqual([null,{value:42}]);
     expect(writes.find(v=>v.entityType==='bookmark')?.payload).toMatchObject({starred:false,readLater:true});
     expect(writes.find(v=>v.entityType==='book_progress')?.payload).toMatchObject({currentProgressMicros:700000,currentOffsetBytes:8});
     expect(await store.pending()).toEqual([]);

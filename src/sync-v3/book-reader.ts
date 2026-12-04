@@ -15,14 +15,14 @@ import {DemandReader, type BookLocation} from './demand';
 import {SyncV3Error} from './http';
 import {restoreLegacy} from './legacy';
 import {isOrdinalRead, normalizeReadRanges, stateToReadRanges, subtractOrdinalsFromRanges, type BookProgress} from './merge';
-import {watchHlc} from './business-model';
+import {overlayUnknown, watchHlc} from './business-model';
 import type {SyncV3ReaderHttp} from './reader-http';
 import type {WatchV3Runtime} from './watch-runtime';
 
 import {bookIdPrefix as idPrefix, bookUrlPrefix as urlPrefix, syncV3ChapterId as chapterId} from './book-id';
 
 type Book = {id: string; title: string; chapterCount: number; sourceHash?: string; body?: BookLocation;
-  legacy?: {carrierId: string; packageBytes: number}; progress?: BookProgress};
+  legacy?: {carrierId: string; packageBytes: number}; progress?: BookProgress; progressRevision: string};
 type LegacyIndex = {path: string; entries: CatalogEntry[]};
 const zeroHlc = '0000000000000-0000-0';
 
@@ -125,10 +125,12 @@ export class WatchV3Books {
       chapterCount < 1 || chapterCount > 100000) throw Error('invalid_book_metadata');
     const pending = await this.runtime.store.intent('book_progress', id);
     const saved = await this.runtime.store.project('book_progress', id);
-    const progress = (pending?.payload ?? saved?.payload) as BookProgress | undefined;
+    const progressIntent = pending && overlayUnknown(pending,saved?.payload,pending.payload);
+    const progress = (progressIntent?.payload ?? saved?.payload) as BookProgress | undefined;
     const body = typeof bodyManifestCid === 'string' && typeof catalogCid === 'string' &&
       cidPattern.test(bodyManifestCid) && cidPattern.test(catalogCid) ? {bodyManifestCid,catalogCid,chapterCount} : undefined;
     return {id,title,chapterCount,body,sourceHash:typeof sourceHash === 'string' ? sourceHash : undefined,
+      progressRevision: pending?.expectedVersion ?? saved?.envelope.revision ?? '0',
       legacy:legacyBody as Book['legacy'],progress: progress?.bookId === id && !saved?.envelope.deleted ? progress : undefined};
   }
 
@@ -365,8 +367,8 @@ export class WatchV3Books {
         progress.currentProgressMicros=Math.round(change.progress.progress*1_000_000);
         progress.currentOffsetBytes=Math.round(change.progress.progress*(this.loaded?.id===id?this.loaded.bytes:0));
       }
-      const revision = (await this.runtime.store.project('book_progress',bookId))?.envelope.revision ?? '0';
-      await this.runtime.store.queue({entityType:'book_progress',entityId:bookId,expectedVersion:revision,hlc,payload:{...progress}});
+      await this.runtime.store.queue({entityType:'book_progress',entityId:bookId,
+        expectedVersion:book.progressRevision,hlc,payload:{...progress}});
       this.changed();
     });
     this.edits=task;

@@ -101,8 +101,8 @@ export function domainSalt(ctx: Context, version: number) {
 export async function domainKey(ctx: Context, version: number, domain: Domain) {
   return derive(ctx.crypto, await accountKey(ctx, version), await domainSalt(ctx, version), utf8(prefix + 'key/' + domain));
 }
-export async function naturalId(ctx: Context, firstKeyVersion: number, entityType: 'channel' | 'bookmark', naturalKey: string) {
-  const key = await domainKey(ctx, firstKeyVersion, 'dedup');
+export async function naturalId(ctx: Context, entityType: 'channel' | 'bookmark', naturalKey: string) {
+  const key = await domainKey(ctx, 1, 'dedup');
   return hex((await ctx.crypto.hmac(key, lp(prefix + 'entity-id', entityType, naturalKey))).subarray(0, 16));
 }
 

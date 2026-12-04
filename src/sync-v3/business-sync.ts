@@ -12,7 +12,7 @@ import {businessRevision, installBusinessRevision, sameBusinessRevision, type Bu
 import {watchMaterializer} from '../sync-v2/materializer';
 import {noteUpsert, upsert} from '../sync-v2/note-rows';
 import {SqlBusinessSource} from '../sync-v2/source';
-import {businessIntents, compactTombstone, maxHlc, parseHlcMs, type V2MetadataRow} from './business-model';
+import {businessIntents, compactTombstone, overlayUnknown, maxHlc, parseHlcMs, type V2MetadataRow} from './business-model';
 import {canonical, naturalId, randomOp, utf8, type Context, type EntityType} from './crypto';
 import type {ConflictOptions, Intent, Payload} from './engine';
 import type {Status, SyncV3Http} from './http';
@@ -50,7 +50,7 @@ export class WatchV3Business {
 
   constructor(private readonly db: ProjectionSql, private readonly st: WatchSyncV3Store,
     private readonly cx: Context, private readonly ap: SyncV3Http, private readonly md: Metadata,
-    private readonly ss: Status, private readonly dv: string, private readonly fv: number,
+    private readonly ss: Status, private readonly dv: string,
     private readonly vp?: () => AsyncIterable<V2MetadataRow>) {
     this.l = ss.libraryId!;
     if (ss.blobTransport) ap.setBlobTransport(ss.blobTransport);
@@ -183,7 +183,7 @@ export class WatchV3Business {
       }
       for (const row of pending.values()) { localDirty.add(row.id); yield row; }
     }
-    for await (const intent of businessIntents(this.cx,this.fv,this.dv,local(),false))
+    for await (const intent of businessIntents(this.cx,this.dv,local(),false))
       await this.ci(intent,basis,localDirty,adopting);
     await this.st.markAdopted(this.l,basis);
     return basis;
@@ -196,7 +196,7 @@ export class WatchV3Business {
     const changed = dirty.has(id) || dirty.has(channelUrl(p));
     if (pending ? pending.hlc >= hlc : await this.st.hasIntent(kind,id)) return;
     if (p.deleted && !prior) return;
-    let next: Intent = {...local, expectedVersion: remote?.envelope.revision ?? '0'};
+    let next: Intent = {...local, expectedVersion: pending?.expectedVersion ?? remote?.envelope.revision ?? '0'};
     switch (kind) {
       case 'note': {
         const sameContent = prior?.contentSha256 === p.contentSha256 ||
@@ -259,7 +259,6 @@ export class WatchV3Business {
           }
           next.payload = {...prior,...mergeChannelCursor(cursor,existing,times,true)};
           next.hlc = maxHlc(local.hlc, pending?.hlc ?? remote?.envelope.hlc ?? '');
-          if (canonical(next.payload) === canonical(prior)) return;
         }
         break;
       case 'book':
@@ -273,13 +272,15 @@ export class WatchV3Business {
         if (prior && !prior.deleted) {
           next.payload = {...mergeBookProgress(p as unknown as BookProgress,prior as unknown as BookProgress)};
           next.hlc = maxHlc(local.hlc, pending?.hlc ?? remote?.envelope.hlc ?? '');
-          if (canonical(next.payload) === canonical(prior)) return;
         } else {
           const owner = await this.st.project('book', id);
           if (!owner || owner.envelope.deleted) return;
         }
         break;
     }
+    next = overlayUnknown(next,remote?.payload,prior);
+    if (prior && (kind === 'channel_cursor' || kind === 'book_progress') &&
+        canonical(next.payload) === canonical(overlayUnknown({...next,payload:prior},remote?.payload,prior).payload)) return;
     const realHlc = await this.st.nextHlc(this.dv);
     next.hlc = maxHlc(realHlc, next.hlc);
     if (kind === 'bookmark') {
@@ -316,7 +317,7 @@ export class WatchV3Business {
         after = str(row.url);
         let identity: string;
         try { identity = canonicalRssUrl(after,false); } catch { continue; }
-        if (await naturalId(this.cx,this.fv,'channel',identity) === id) return after;
+        if (await naturalId(this.cx,'channel',identity) === id) return after;
       }
     }
   }

@@ -206,7 +206,7 @@ test('TV-11 channel cursor algebra and overflow', () => {
 });
 test('TV-12 stable natural-key IDs', async () => {
   const {input, expected} = vector(12);
-  expect(await Promise.all(input.entities.map(({entityType, key}: any) => naturalId(ctx, 1, entityType, key)))).toEqual(expected.entityIds);
+  expect(await Promise.all(input.entities.map(({entityType, key}: any) => naturalId(ctx, entityType, key)))).toEqual(expected.entityIds);
 });
 test('TV-13 sorted reference closure', () => {
   const {input, expected} = vector(13);

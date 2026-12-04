@@ -3,7 +3,7 @@ import type {HttpTransport} from '../cloud/types';
 import {watchAppVersion} from '../core/app-version';
 import {canonical, cidPattern, text, utf8, view, type Envelope} from './crypto';
 
-import {capability, capabilityHeader} from './capability';
+import {capability, capabilityHeader, revision, revisionHeader} from './capability';
 export type MigrationState = 'no_library' | 'not_started' | 'migrating' | 'v3_ready' | 'v2_retired';
 export type BlobTransport = {
   directUpload: boolean; directDownload: boolean;
@@ -204,7 +204,7 @@ export class SyncV3Http {
     if (!auth.token || !auth.deviceId) throw Error('auth_required');
     const headers: Record<string, string> = {Authorization: 'Bearer ' + auth.token,
       'X-WatchRSS-Device-Id': auth.deviceId, 'X-WatchRSS-Cloud-Device-Id': auth.deviceId,
-      'X-WatchRSS-Platform': 'watch', [capabilityHeader]: capability,
+      'X-WatchRSS-Platform': 'watch', [capabilityHeader]: capability, [revisionHeader]: revision,
       'X-WatchRSS-App-Version': auth.appVersion || watchAppVersion};
     if (auth.appVersionCode !== undefined) headers['X-WatchRSS-App-Version-Code'] = String(auth.appVersionCode);
     if (libraryId !== undefined) {
