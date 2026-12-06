@@ -1,5 +1,5 @@
 import type {SyncV3MigrationHttp} from './migration-http';
-import {canonical, openOp, randomOp, sealOp, type Context, type EntityType} from './crypto';
+import {canonical, openOp, planes, randomOp, sealOp, type Context, type EntityType} from './crypto';
 import {type Intent} from './engine';
 import {splitOps, type Entity, type Op, type Status} from './http';
 import {cid, maxRecordSize, readHeader} from './wrc3';
@@ -109,6 +109,7 @@ export async function migrateWatchMetadata(ctx: Context, api: Api, status: Statu
         throw Error('client_migration_verify_mismatch');
       snapshotSeq = page.snapshotSeq;
       for (const row of page.entities as Entity[]) {
+        if (typeof row.entityType === 'string' && !Object.hasOwn(planes, row.entityType)) continue;
         const key = row.entityType + ':' + row.entityId;
         if (canonical(await openOp(ctx, row)) !== expected.get(key)) throw Error('client_migration_verify_mismatch');
         expected.delete(key);

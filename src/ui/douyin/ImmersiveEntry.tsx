@@ -85,9 +85,8 @@ function ImmersiveEntryImpl(props: DouyinScreenProps) {
     // its feed settles or the full operation exceeds the transport budget.
     const notice=hostServices.delay(DOUYIN_ENTRY_SLOW_MS);
     void notice.result.then(()=>{if(current())setSlow(true);},()=>{});
-    const deadline=hostServices.delay(DOUYIN_NETWORK_TIMEOUT_MS);
-    const timer={cancel(){notice.cancel();deadline.cancel();}};loadTimer=timer;
-    void deadline.result.then(()=>{if(current()&&!choseStock){setBusy(false);setSlow(false);setError('内容加载超时');finishRefresh(true,{code:'timeout'});}},()=>{});
+    let deadline:ReturnType<typeof hostServices.delay>|undefined;
+    const timer={cancel(){notice.cancel();deadline?.cancel();}};loadTimer=timer;
     let sealLocal=()=>{},choseStock=false;
     try{
       if(!refresh){
@@ -126,7 +125,12 @@ function ImmersiveEntryImpl(props: DouyinScreenProps) {
         // Replenish expired queues from feed; never probe detail from the title page.
         if(items().length>=3&&hasMore&&!!cursor?.trim()){setError('');return;}
       }
-      if(!logged())return;
+      // Local playback can proceed during credential restore. Only the network
+      // fallback waits for the shared cookie read and starts a feed deadline.
+      if(!logged()&&!await props.client.isLoggedIn())return;
+      if(!current()||choseStock)return;
+      deadline=hostServices.delay(DOUYIN_NETWORK_TIMEOUT_MS);
+      void deadline.result.then(()=>{if(current()&&!choseStock){setBusy(false);setSlow(false);setError('内容加载超时');finishRefresh(true,{code:'timeout'});}},()=>{});
       appLogger.d('DouyinEntry',`feed requested reason=${refresh?'refresh':'bootstrap'}`);
       const result=await traceServiceWork("douyin.entry.fetch",()=>network.result(()=>props.client.fetchFeedPage({count:16,publishBeforeSave:true}),()=>items().length>0));if(!current()||choseStock)return;
       if(result.ok){sealLocal();cancelRetry();setError('');failures=0;traceServiceWork("douyin.entry.feedResult",()=>{setItems(result.data.items);cursor=result.data.nextCursor;hasMore=result.data.hasMore;anchor=null;});}

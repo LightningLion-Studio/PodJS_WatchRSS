@@ -36,6 +36,8 @@ import {createMemo,createSignal,createEffect,onCleanup,For,Show} from "solid-js"
 import {Image,Text,View,type NodeMirror} from "@pocketjs/framework/components";
 import {getOps} from "@pocketjs/framework/host";
 import {ReaderBody,progressiveReaderEnabled,type ReaderBodyHandle} from "./ReaderBody.tsx";
+import {ContentDownloadingScreen} from "./ContentDownloadingScreen.tsx";
+import {CONTENT_DOWNLOAD_FAILED,contentDownloadProgressSource,createContentDownloadSession,type ContentDownloadProgress} from "./content-downloading.ts";
 import {ArticleSource} from "./ArticleSource.tsx";
 import type {PositionedScrollEntry,ScrollEntry} from "./ScrollEntries.tsx";
 import type {Article,AppServices} from "./service.ts";
@@ -162,14 +164,17 @@ function ReaderScreenImpl(props:{
  const titleFont=()=>presetContentFont(props.preset,"title");
  const bodyFont=()=>presetContentFont(props.preset,"body");
  const imported=()=>isImportedContentUrl(props.article.link);
- const [reloaded,setReloaded]=createSignal<Article>(),[retryingBody,setRetryingBody]=createSignal(false),[bodyRetryFailed,setBodyRetryFailed]=createSignal(false);
- const retryBody=async()=>{
-  if(retryingBody()||!props.active)return;
-  setRetryingBody(true);
-  try{const next=await props.services.getArticle(props.article.id);if(!disposed&&props.active){if(next){setReloaded(next);setBodyRetryFailed(false);}else setBodyRetryFailed(true);}}
-  catch{if(!disposed&&props.active)setBodyRetryFailed(true);}
-  finally{if(!disposed)setRetryingBody(false);}
- };
+ const [reloaded,setReloaded]=createSignal<Article>(),[bodyRetryFailed,setBodyRetryFailed]=createSignal(false);
+ // A body still in the cloud keeps polling while this page is visible; a failed one waits for 重新下载.
+ const progressSource=contentDownloadProgressSource(props.services);
+ const bodyDownload=createContentDownloadSession<Article>({
+  title:props.article.title,timer:delay,alive:()=>!disposed&&props.active,
+  load:()=>props.services.getArticle(props.article.id),
+  state:next=>readerBodyState(next)??"ready",
+  subscribe:progressSource&&(listener=>progressSource(props.article.id,listener)),
+  onReady:next=>{setReloaded(next);setBodyRetryFailed(false);},
+ });
+ onCleanup(()=>bodyDownload.cancel());
  return <ArticleSource article={reloaded()??props.article} services={props.services}>{(article,source)=>{
   let originalButton:NodeMirror|undefined;
   let originalGesture:ReturnType<typeof createGesture>|undefined;
@@ -209,27 +214,20 @@ function ReaderScreenImpl(props:{
   const actionGap = 4;
   const chromeContentWidth = () => chromeWidth() - 28;
   const actionWidth = () => {
-    if (getDisplayMetrics().shape !== "round") return chromeContentWidth();
-    // Leave room at the round edge for the floating playback control.
-    const limit = Math.min(chromeContentWidth(), Math.floor(props.width * .54));
-    if (pageMode()) return limit;
+    const limit = chromeContentWidth();
+    if (getDisplayMetrics().shape !== "round" || pageMode()) return limit;
     const top = 28 + titleLayout().height - (handle()?.scroller.offset() ?? 0);
     const mid = props.height / 2;
     const distance = Math.max(Math.abs(top - mid), Math.abs(top + actionsHeight - mid));
-    const radius = Math.min(props.width, props.height) / 2 - 3;
+    const radius = Math.min(props.width, props.height) / 2 - 4;
     return Math.floor(Math.min(limit, 2 * Math.sqrt(Math.max(0, radius * radius - distance * distance))));
   };
-  const pillWidth = () => (actionWidth() - summarySize() - 2 * actionGap) / 2;
+  const pillWidth = () => (actionWidth() - summarySize() - (props.llmEnabled ? 2 * actionGap : actionGap)) / 2;
   const originalLabel = () => source.enabled() ? "阅读RSS" : "阅读原文";
   const pill = (label: () => string, right: boolean, press: () => void) => {
     const measure = (text: string) => getOps().measureText(text, bodyFont().fontSlot);
     const preferredScale = () => Math.min(1, 16 / props.fontSize) * bodyFont().scale;
-    const lines = () => {
-      const text = label();
-      return measure(text) * preferredScale() <= pillWidth() - 8
-        ? [text] : [text.slice(0, 2), text.slice(2)];
-    };
-    const labelScale = () => Math.min(preferredScale(), (pillWidth() - 8) / Math.max(1, ...lines().map(measure)));
+    const labelScale = () => Math.min(preferredScale(), (pillWidth() - 8) / Math.max(1, measure(label())));
     const lineHeight = () => Math.min(16, 19 * labelScale());
     return <View ref={node=>{if(!right)bindOriginalButton(node);}} onPress={press} focusable
       accessibilityRole="button" accessibilityLabel={label()}
@@ -238,11 +236,11 @@ function ReaderScreenImpl(props:{
         bgColor:right ? chrome().activeAction : chrome().action, borderWidth:chrome().dark ? 0 : 1,
         borderColor:right ? chrome().activeBorder : chrome().border }}>
       <Text class="absolute text-center" accessibilityHidden style={{
-        insetL:0, insetT:(actionsHeight - lines().length * lineHeight()) / 2, width:pillWidth() / labelScale(),
+        insetL:0, insetT:(actionsHeight - lineHeight()) / 2, width:pillWidth() / labelScale(),
         fontSlot:bodyFont().fontSlot, scale:labelScale(), originX:-.5, originY:-.5,
         lineHeight:lineHeight() / labelScale(),
         textColor:right ? readerColor(props.preset.accentColorArgb) : readerColor(props.preset.body.colorArgb),
-      }}>{lines().join("\n")}</Text>
+      }}>{label()}</Text>
     </View>;
   };
   const actionRow: ScrollEntry = {
@@ -302,8 +300,10 @@ function ReaderScreenImpl(props:{
    return lines.length?lines:undefined;
   };
   const bodyState=()=>bodyRetryFailed()?'failed':readerBodyState(article());
-  const bodyNotice=()=>retryingBody()?'正在加载…':bodyState()==='restoring'?'正在从云端恢复':'加载失败可重试';
-  return <><Show when={!bodyState()} fallback={<View debugName="ReaderBodyUnavailable" class="absolute inset-0 items-center justify-center" style={{bgColor:readerColor(props.preset.background.colorArgb)}}><Text class="absolute left-[28] right-[28] top-[42] text-center text-sm" style={{textColor:chrome().content}}>{props.article.title}</Text><View onPress={()=>void retryBody()} focusable={!retryingBody()} accessibilityRole="button" accessibilityLabel="重试加载正文" class="absolute left-[24] right-[24] top-[98] h-[64] items-center justify-center active:scale-96"><Text class="text-sm" style={{textColor:chrome().content}}>{bodyNotice()}</Text><Text class="text-xs" style={{textColor:chrome().content}}>点此重试</Text></View></View>}><ReaderBody rasterHeader={rasterHeader} previousChapter={navigation()?.previous?.id} nextChapter={navigation()?.next?.id} preparingChapter={props.preparingChapter} onApproachChapter={step=>{
+  createEffect(()=>{if(bodyState()==='restoring'&&props.active&&!bodyDownload.running()&&bodyDownload.progress().stage!=='error')bodyDownload.start();});
+  const bodyProgress=():ContentDownloadProgress=>bodyDownload.running()||bodyDownload.progress().stage==='error'?bodyDownload.progress()
+   :bodyState()==='failed'?{stage:'error',message:CONTENT_DOWNLOAD_FAILED}:{stage:'body'};
+  return <><Show when={!bodyState()} fallback={<ContentDownloadingScreen preset={props.preset} width={props.width} height={props.height} title={props.article.title} progress={bodyProgress()} active={props.active} onRetry={()=>bodyDownload.retry()}/>}><ReaderBody rasterHeader={rasterHeader} previousChapter={navigation()?.previous?.id} nextChapter={navigation()?.next?.id} preparingChapter={props.preparingChapter} onApproachChapter={step=>{
     const chapter=step<0?navigation()?.previous:navigation()?.next;
     if(chapter)props.onPrepareChapter?.(chapter,step);
    }} chapterEdge={props.chapterEdge} capturePageInput={props.capturePageInput} onChapterEdge={(step,queued)=>{

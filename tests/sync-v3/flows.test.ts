@@ -90,7 +90,7 @@ test('dual track queries status each round, provisions empty libraries, waits th
     phase = 'no_library';
     expect(await round.sync()).toEqual({track: 'v3'});
     expect(requests.map(r => r.path)).toEqual(['/status','/status','/status','/provision','/status',
-      '/bootstrap?limit=20','/updates?limit=6&after=5']);
+      '/bootstrap?limit=200&maxBytes=262144','/updates?limit=100&maxBytes=262144&after=5']);
     expect(requests.every(r => r.headers['X-WatchRSS-Sync-Capability'] === '3')).toBe(true);
     phase = 'v2_retired';
     await expect(round.sync()).rejects.toMatchObject({status: 426, code: 'upgrade_required'});
@@ -202,8 +202,7 @@ test('WRB3 receives original ciphertext into durable cache, reconnects with a bi
     const wire = unhex(vectors['TV-04'].expected.chunk1.recordHex);
     const blobId = hex(readHeader(wire).id);
     const replayCrypto = {...crypto, random: async () => unhex(auth.watchNonce),
-      encrypt: async () => { throw Error('unexpected_encrypt'); },
-      decrypt: async () => { throw Error('unexpected_decrypt'); }};
+      encrypt: async () => { throw Error('unexpected_encrypt'); }};
     const bt = context(replayCrypto, ctx.accountId, async version=>version===2 ? new Uint8Array(32).fill(42) : ctx.readKey(version));
     const control = (payload: unknown) => encodeFrame({type: FrameType.Control, flags: 0, streamId: 1, payload: utf8(canonical(payload))});
     const hello = control({action: 'AUTH_HELLO', accountId: ctx.accountId, deviceId: auth.phoneDeviceId, keyVersion: 1,
@@ -329,8 +328,8 @@ test('bootstrap passes the pinned snapshot sequence with an opaque cursor', asyn
   }}, 'https://sync.example', async () => ({token: 'test', deviceId: 'watch'}));
   await api.bootstrap();
   await api.bootstrap('opaque/+', '1842');
-  expect(urls[0]).toEndWith('/bootstrap?limit=20');
-  expect(urls[1]).toEndWith('/bootstrap?limit=20&cursor=opaque%2F%2B&snapshotSeq=1842');
+  expect(urls[0]).toEndWith('/bootstrap?limit=200&maxBytes=262144');
+  expect(urls[1]).toEndWith('/bootstrap?limit=200&maxBytes=262144&cursor=opaque%2F%2B&snapshotSeq=1842');
   expect(() => api.bootstrap('opaque')).toThrow('invalid_request');
 });
 
@@ -396,6 +395,31 @@ test('the foreground service uses v2, active v3, and authenticated rollback with
   } finally { sql.close(); }
 });
 
+test('foreground service treats Sync v3 HTTP 400 invalid_request as terminal without a 30s retry loop', async () => {
+  const f = await cloudFixture(), sql = new Database();
+  try {
+    const store = new WatchSyncV3Store(database(sql), 'service-400', cipher, async () => { throw Error('unexpected body'); });
+    const api = new SyncV3Http({request: async req => {
+      const path = req.url.split('/v3')[1];
+      if (path === '/status') return {status:200,headers:{},body:utf8(canonical({...status,migrationState:'v3_ready',libraryId:id}))};
+      return {status:400,headers:{},body:utf8(canonical({error:{code:'invalid_request',message:'bad request'}}))};
+    }}, 'https://sync.example', async () => ({token:'test',deviceId:'watch'}));
+    const service = new WatchCloudSyncService({
+      primaryV2:true, open:async()=>({...f.session,syncV3:{
+        route:()=>routeWatchSync(ctx,api,store),store,
+        sync: async meta => { await new SyncV3Pull(ctx,api,store).pull(meta); },
+      }}),
+      exclusive:work=>work(), network:async()=>f.network,hash:snapshotCrypto.sha256,uuid:async()=>id,
+    },enabled);
+    const result = await service.syncNowResult();
+    expect(result.ok).toBe(false);
+    expect(result.retryable).toBe(false);
+    expect(result.retryAtMillis).toBeUndefined();
+    expect(service.status).toMatchObject({phase:'error',retryable:false});
+    expect(service.status.retryAtMillis).toBeUndefined();
+  } finally { sql.close(); }
+});
+
 test('server-elected metadata driver imports a legacy pointer and compressed reading state without uploading book bytes', async () => {
   const carrier = 'a'.repeat(32), bookId = 'b'.repeat(64), sourceHash = 'c'.repeat(64);
   const sequence: Entity[] = [];
@@ -403,7 +427,7 @@ test('server-elected metadata driver imports a legacy pointer and compressed rea
   const source = {
     followHead: async (fence: {commitOid: string|null}) => { expect(fence.commitOid).toBe('commit:test'); },
     async *metadataBlobs(){},
-    intents: () => v2MetadataIntents(ctx, 1, auth.watchDeviceId, (async function*():AsyncGenerator<V2MetadataRow>{
+    intents: () => v2MetadataIntents(ctx, auth.watchDeviceId, (async function*():AsyncGenerator<V2MetadataRow>{
       yield {kind:'book-reading',id:bookId+':1',deleted:false,value:{bookId,chapterIndex:1,isRead:true,
         readingProgressMicros:500000,readingPositionBytes:40,readingPositionChangedAt:100}};
       yield {kind:'book',id:bookId,deleted:false,value:{title:'V2',bookId,chapterCount:1000,deletedChapters:[],deletionClock:0},
@@ -420,7 +444,7 @@ test('server-elected metadata driver imports a legacy pointer and compressed rea
       const {ops}=JSON.parse(text(req.body!));
       for(const op of ops)sequence.push({...op,revision:'1',lastSeq:String(sequence.length+1)});
       value={headSeq:'2',results:ops.map((op:Entity)=>({opId:op.opId,status:'applied',newVersion:'1',seq:'1'}))};
-    }else if(path.startsWith('/bootstrap'))value={libraryId:id,snapshotSeq:'2',hasMore:false,entities:sequence};
+    }else if(path.startsWith('/bootstrap'))value={libraryId:id,snapshotSeq:'2',hasMore:false,entities:[...sequence,{entityType:'future',entityId:'future-item'}]};
     else if(path==='/migration/activate'){
       expect(JSON.parse(text(req.body!))).toEqual({expected:{entities:{book:1,book_progress:1},refs:0,legacyRefs:1}});
       value={status:'active',libraryId:id};
@@ -434,7 +458,7 @@ test('server-elected metadata driver imports a legacy pointer and compressed rea
   calls=[];
   higherPriority=false;
   expect(await migrateWatchMetadata(ctx,api,notStarted,source,power,()=>1000)).toBe('active');
-  expect(calls).toEqual(['/migration/begin','/migration/fence','/migration/import','/bootstrap?limit=20','/migration/activate']);
+  expect(calls).toEqual(['/migration/begin','/migration/fence','/migration/import','/bootstrap?limit=200&maxBytes=262144','/migration/activate']);
   expect(sequence[0]).toMatchObject({entityType:'book',legacyCarrierIds:[carrier]});
   expect(await openOp(ctx,sequence[0])).toMatchObject({legacyBody:{carrierId:carrier,packageBytes:2000},
     sourceHash,bodyManifestCid:null,catalogCid:null});
@@ -665,7 +689,7 @@ test('writable account without a library never provisions when sync3_v1 is disab
 
 test('migration uses a sparse channel cursor and the B18 bookmark natural key', async () => {
   const url = 'https://feed.example/rss';
-  const channelId = await naturalId(ctx,1,'channel',url);
+  const channelId = await naturalId(ctx,'channel',url);
   const sourceId = hex(await crypto.sha256(utf8(url)));
   const itemId = 'a'.repeat(64);
   const itemHash = hex(await crypto.sha256(utf8(itemId)));
@@ -678,10 +702,10 @@ test('migration uses a sparse channel cursor and the B18 bookmark natural key', 
     yield {kind:'article',id:'plain',deleted:false,value:{url:'https://feed.example/plain',rssSourceUrl:url}};
   }
   const converted: Intent[] = [];
-  for await (const row of v2MetadataIntents(ctx,1,auth.watchDeviceId,rows())) converted.push(row);
+  for await (const row of v2MetadataIntents(ctx,auth.watchDeviceId,rows())) converted.push(row);
   expect(converted.map(row=>row.entityType).sort()).toEqual(['bookmark','channel','channel_cursor']);
   expect(converted.find(row=>row.entityType==='bookmark')).toMatchObject({
-    entityId:await naturalId(ctx,1,'bookmark',channelId+'\n'+itemId),
+    entityId:await naturalId(ctx,'bookmark',channelId+'\n'+itemId),
     payload:{channelId,itemId,starred:true,url:'https://feed.example/a'},
   });
   expect(converted.find(row=>row.entityType==='channel_cursor')).toMatchObject({entityId:channelId,
@@ -722,8 +746,8 @@ test('read-only adoption preserves local edits, then writable adoption projects 
     const remoteDevice = auth.phoneDeviceId;
     const stamp = (at:number)=>watchHlc(at,remoteDevice);
     const feed = 'https://feed.example/rss', bookId='d'.repeat(64), bookUrl='https://watchrss.local/import-txt-novel/test';
-    const itemId='b'.repeat(64), channelId = await naturalId(ctx,1,'channel',feed);
-    const bookmarkId=await naturalId(ctx,1,'bookmark',channelId+'\n'+itemId);
+    const itemId='b'.repeat(64), channelId = await naturalId(ctx,'channel',feed);
+    const bookmarkId=await naturalId(ctx,'bookmark',channelId+'\n'+itemId);
     const noteId='memo-conflict';
     const localHash = hex(await crypto.sha256(utf8('local edit')));
     const remoteHash = hex(await crypto.sha256(utf8('phone edit')));
@@ -751,6 +775,7 @@ test('read-only adoption preserves local edits, then writable adoption projects 
     const objects = new Map<string,Uint8Array>();
     let seq = 0;
     async function seedRow(kind: Intent['entityType'],id:string,payload:Intent['payload'],at=300) {
+      payload = {...payload,futureField:[null,{value:42}]};
       const key=kind+'/'+id, revision=String(Number(rows.get(key)?.revision ?? '0')+1);
       const op=await sealOp(ctx,await randomOp(ctx,{entityType:kind,entityId:id,hlc:stamp(at),keyVersion:1}),payload);
       const row={...op,revision,lastSeq:String(++seq),deleted:!!payload.deleted};
@@ -824,7 +849,7 @@ test('read-only adoption preserves local edits, then writable adoption projects 
     const pending = async function*():AsyncGenerator<V2MetadataRow>{
       yield {kind:'folder',id:'journal-only',deleted:false,value:{name:'Unsynced v2 folder',sortOrder:0,updatedAt:99}};
     };
-    const open=async()=>new WatchV3Business(db,store,ctx,api,metadata,v3status,device,1,pending);
+    const open=async()=>new WatchV3Business(db,store,ctx,api,metadata,v3status,device,pending);
     await syncWatchV3Business(ctx,api,store,{...v3status,writable:false},async()=>{throw Error('read-only adoption opened business');});
     expect(await store.adoption()).toBeUndefined();
     expect((await db.query('SELECT markdown FROM memo_notes WHERE note_id=?',[noteId]))[0]?.markdown).toBe('local edit');
@@ -877,6 +902,7 @@ test('read-only adoption preserves local edits, then writable adoption projects 
     ]);
     await syncWatchV3Business(ctx,api,store,v3status,open);
     expect(writes.map(v=>v.entityType).sort()).toEqual(['book','book_progress','bookmark','channel','channel_cursor','folder','note']);
+    for (const write of writes) expect(write.payload.futureField).toEqual([null,{value:42}]);
     expect(writes.find(v=>v.entityType==='bookmark')?.payload).toMatchObject({starred:false,readLater:true});
     expect(writes.find(v=>v.entityType==='book_progress')?.payload).toMatchObject({currentProgressMicros:700000,currentOffsetBytes:8});
     expect(await store.pending()).toEqual([]);

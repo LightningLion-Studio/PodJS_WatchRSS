@@ -20,6 +20,7 @@ import {douyinBench} from '../douyin/bench.ts';
 import {startExternalDebug} from '../debug/external-host.ts';
 import {traceServiceWork} from "@podjs/framework/service-trace";
 import {markFeedArticleRead} from "./reader-open-state.ts";
+import {CONTENT_DOWNLOAD_MISSING,CONTENT_FAST_OPEN_MS,contentDownloadProgressSource,createContentDownloadSession,settleWithin} from "./content-downloading.ts";
 import {readerBodyState} from '../reader/body-state.ts';
 import {useMinuteClock} from './minute-clock.ts';
 import {ActivityLog} from '../logs/activity.ts';
@@ -1044,93 +1045,112 @@ export default function WatchRSS(props: {
     return true;
   }
 
+  const [openingArticle,setOpeningArticle]=createSignal<{id:string;origin:ReturnType<typeof effectiveStack>}>();
   let articleOpenRevision=0;
   onCleanup(()=>{articleOpenRevision++;finishPreparedRoute?.();});
+  /** Mark an opened article read and mirror that in the retained list and channel counts. */
+  function applyArticleRead(item: Article, full: Article) {
+    setArticle({ ...full, read: true });
+    // Reopening an already-read article must not rebuild the retained feed
+    // and synchronously remeasure every card for an unchanged read flag.
+    setArticles((items) => markFeedArticleRead(items,item.id));
+    setChannels((items) => item.read ? items :
+      items.map((c) =>
+        c.id === item.channelId
+          ? { ...c, unreadCount: Math.max(0, (c.unreadCount ?? 0) - 1) }
+          : c,
+      ),
+    );
+  }
   async function openArticle(item: Article, fromWatchLater = false, replaceReader = false, readerStartDirection?:1|-1, previousProgress?:Promise<void>) {
-    const origin=effectiveStack(),revision=++articleOpenRevision;
+    const origin=effectiveStack();
+    if(openingArticle()?.id===item.id&&openingArticle()?.origin===origin)return;
+    const revision=++articleOpenRevision;
+    setOpeningArticle({id:item.id,origin});
     const active=()=>revision===articleOpenRevision&&effectiveStack()===origin&&foreground()&&motion.phase==="idle";
     const previousReader=replaceReader&&effectiveCurrent().page==="reader"?effectiveCurrent():undefined;
+    const readerData=(full:Article):Partial<Entry>=>({readerArticle:{...full,read:true},readerFromWatchLater:fromWatchLater});
     try {
-      const fetch=props.services.getArticle(item.id,article());
-      const full=previousProgress?(await Promise.all([fetch,previousProgress]))[0]:await fetch;
+      const loading = props.services.getArticle(item.id,article());
+      const fetchPromise = previousProgress ? Promise.all([loading,previousProgress]).then(([full])=>full) : loading;
+      // A local body opens directly; anything slower or still in the cloud
+      // switches to the download page now instead of holding the list.
+      const quick = await settleWithin(fetchPromise,delay(CONTENT_FAST_OPEN_MS));
       if(!active())return;
-      if(!full)throw new Error("文章不存在，请返回后重试");
-      const available=!readerBodyState(full),read=available?true:full.read;
-      if(available)await props.services.markRead(item.id);
-      if(!active())return;
-      setArticle({ ...full, read });
-      // Reopening an already-read article must not rebuild the retained feed
-      // and synchronously remeasure every card for an unchanged read flag.
-      if(available)setArticles((items) => markFeedArticleRead(items,item.id));
-      setChannels((items) => !available||item.read ? items :
-        items.map((c) =>
-          c.id === item.channelId && !item.read
-            ? { ...c, unreadCount: Math.max(0, (c.unreadCount ?? 0) - 1) }
-            : c,
-        ),
-      );
-      const staged=preparedChapter();
-      let prepared=staged&&staged.origin===previousReader&&
-        staged.entry.readerStartDirection===readerStartDirection&&staged.entry.reader?.ready?.()&&staged.entry.reader.activatePreparedChapter&&matchesPreparedChapter(staged.entry.readerArticle!,full)?staged.entry:undefined;
-      if(prepared){
-        await prepared.reader!.activatePreparedChapter!();
-        if(!active())return;
-        if(preparedChapter()?.entry!==prepared)prepared=undefined;
-        else traceServiceWork("reader.preparedChapterHit",()=>{});
-      }
-      if(prepared){
-        // Reveal an already mounted opaque route with one signal. The crossing
-        // recognizer owns further input until navigation and persistence catch up.
-        const target=prepared;
-        await new Promise<void>((resolve,reject)=>{
-          const valid=()=>revision===articleOpenRevision&&effectiveStack()===origin&&preparedChapter()?.entry===target;
-          const deactivate=()=>{
-            if(!valid()){finish();return;}
-            traceServiceWork("reader.deactivateRoute",()=>batch(()=>{
-              setRetiringChapter(previousReader);
-              if(previousReader)readerActivation.get(previousReader)?.(false);
-            }));
-            requestFramePreparation(activate);
-          };
-          const activate=()=>{
-            if(!valid()){finish();return;}
-            traceServiceWork("reader.activateRoute",()=>readerActivation.get(target)?.(true));
-            requestFramePreparation(finish);
-          };
-          const finish=()=>{
-            if(finishPreparedRoute!==finish)return;
-            finishPreparedRoute=undefined;
-            cancelFramePreparation(deactivate);cancelFramePreparation(activate);cancelFramePreparation(finish);
-            try{
-              deferChapterCheckpoint=true;
-              traceServiceWork("reader.commitPreparedRoute",()=>batch(()=>{
+      if(quick.done){
+        if("error" in quick)throw quick.error;
+        if(!quick.value)throw new Error(CONTENT_DOWNLOAD_MISSING);
+        const full=quick.value;
+        if(!readerBodyState(full)){
+          await props.services.markRead(item.id);
+          if(!active())return;
+          applyArticleRead(item,full);
+          const staged=preparedChapter();
+          let prepared=staged&&staged.origin===previousReader&&
+            staged.entry.readerStartDirection===readerStartDirection&&staged.entry.reader?.ready?.()&&staged.entry.reader.activatePreparedChapter&&matchesPreparedChapter(staged.entry.readerArticle!,full)?staged.entry:undefined;
+          if(prepared){
+            await prepared.reader!.activatePreparedChapter!();
+            if(!active())return;
+            if(preparedChapter()?.entry!==prepared)prepared=undefined;
+            else traceServiceWork("reader.preparedChapterHit",()=>{});
+          }
+          if(prepared){
+            const target=prepared;
+            await new Promise<void>((resolve,reject)=>{
+              const valid=()=>revision===articleOpenRevision&&effectiveStack()===origin&&preparedChapter()?.entry===target;
+              const deactivate=()=>{
+                if(!valid()){finish();return;}
+                traceServiceWork("reader.deactivateRoute",()=>batch(()=>{
+                  setRetiringChapter(previousReader);
+                  if(previousReader)readerActivation.get(previousReader)?.(false);
+                }));
+                requestFramePreparation(activate);
+              };
+              const activate=()=>{
+                if(!valid()){finish();return;}
+                traceServiceWork("reader.activateRoute",()=>readerActivation.get(target)?.(true));
+                requestFramePreparation(finish);
+              };
+              const finish=()=>{
+                if(finishPreparedRoute!==finish)return;
+                finishPreparedRoute=undefined;
+                cancelFramePreparation(deactivate);cancelFramePreparation(activate);cancelFramePreparation(finish);
                 try{
-                  if(valid()){
-                    setRetiringChapter(previousReader);
-                    setPage("reader",{},previousReader,target);
-                  }
-                }finally{
-                  preparedOpacity.get(target)?.(false);
-                  if(previousReader)readerActivation.get(previousReader)?.(undefined);
-                  readerActivation.get(target)?.(undefined);
-                }
-              }));
-              requestFramePreparation(releaseRetiringChapter);
-              resolve();
-            }catch(error){reject(error);}
-            finally{deferChapterCheckpoint=false;}
-          };
-          finishPreparedRoute=finish;
-          traceServiceWork("reader.setPage",()=>preparedOpacity.get(target)?.(true));
-          requestFramePreparation(deactivate);
-        });
-      }else{
-        traceServiceWork("reader.setPage",()=>setPage("reader",{
-          readerArticle:{...full,read},readerStartDirection,readerFromWatchLater:fromWatchLater,
-        },previousReader));
+                  deferChapterCheckpoint=true;
+                  traceServiceWork("reader.commitPreparedRoute",()=>batch(()=>{
+                    try{
+                      if(valid()){
+                        setRetiringChapter(previousReader);
+                        setPage("reader",{},previousReader,target);
+                      }
+                    }finally{
+                      preparedOpacity.get(target)?.(false);
+                      if(previousReader)readerActivation.get(previousReader)?.(undefined);
+                      readerActivation.get(target)?.(undefined);
+                    }
+                  }));
+                  requestFramePreparation(releaseRetiringChapter);
+                  resolve();
+                }catch(error){reject(error);}
+                finally{deferChapterCheckpoint=false;}
+              };
+              finishPreparedRoute=finish;
+              traceServiceWork("reader.setPage",()=>preparedOpacity.get(target)?.(true));
+              requestFramePreparation(deactivate);
+            });
+          }else{
+            traceServiceWork("reader.setPage",()=>setPage("reader",{
+              readerArticle:{...full,read:true},readerStartDirection,readerFromWatchLater:fromWatchLater,
+            },previousReader));
+          }
+          return;
+        }
       }
+      openContentDownload(item,fetchPromise,full=>({...readerData(full),readerStartDirection}),previousReader);
     } catch (e) {
       if(active())setError(String(e));
+    } finally {
+      if(revision===articleOpenRevision)setOpeningArticle(undefined);
     }
   }
   // Keep input ownership across the interval in which the chapter route is
@@ -1181,6 +1201,34 @@ export default function WatchRSS(props: {
       }
     }catch(error){if(effectiveCurrent()===origin)setError(String(error));}
     finally{if(crossing()===item)setCrossing(undefined);}
+  }
+  /** Push the download page; it becomes the reader in place once the body is local. */
+  function openContentDownload(item:Article,loading:Promise<Article|null>,readerData:(full:Article)=>Partial<Entry>,previousReader:Entry|undefined){
+    let entry:Entry|undefined;
+    const alive=()=>!!entry&&effectiveStack().includes(entry);
+    const source=contentDownloadProgressSource(props.services);
+    const settled=async()=>{while(motion.phase!=="idle"&&alive())await delay(50).result;return alive();};
+    const session=createContentDownloadSession<Article>({
+      title:item.title,first:loading,timer:delay,alive,
+      load:()=>props.services.getArticle(item.id,article()),
+      state:full=>readerBodyState(full)??"ready",
+      subscribe:source&&(listener=>source(item.id,listener)),
+      onReady:async full=>{
+        if(!await settled())return;
+        await props.services.markRead(item.id);
+        // A back swipe may have started meanwhile; never swap the entry under it.
+        if(!await settled())return;
+        const next:Entry={page:"reader",...readerData(full)};
+        batch(()=>{
+          applyArticleRead(item,full);
+          traceServiceWork("reader.setPage",()=>setStack(entries=>entries.filter(value=>value!==previousReader).map(value=>value===entry?next:value)));
+        });
+      },
+    });
+    setPage("reader",{articleId:item.id,readerDownload:session});
+    if(effectiveCurrent().readerDownload!==session)return session.cancel();
+    entry=effectiveCurrent();
+    session.start();
   }
   async function openArticleActions(item: Article) {
     if (busy()) return;
@@ -2142,9 +2190,9 @@ export default function WatchRSS(props: {
         <For each={mountedEntries()}>{renderPage}</For>
         <TopNotice message={error()} width={width} height={height} round={metrics.shape==="round"}
           top={noticeFrame().top+38} maxWidth={noticeFrame().width-24} background="#4b2030" color="#ffd5dc" />
-        <Show when={busy()}>
+        <Show when={busy()||openingArticle()?.origin===effectiveStack()}>
           <Text class="absolute z-10 text-xs text-center text-[#45d6a7]" style={{insetL:noticeFrame().left,width:noticeFrame().width,insetT:noticeFrame().top+18}}>
-            处理中
+            {openingArticle()?.origin===effectiveStack()?"正在打开…":"处理中"}
           </Text>
         </Show>
         <PlayerLoadingIndicator width={width} height={height} visible={foreground()&&videoLoading()} phase="fetching"/>

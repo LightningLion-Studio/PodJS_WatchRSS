@@ -150,9 +150,11 @@ export class WatchCloudSyncService {
    case 'ETIMEDOUT': message='连接云端超时，\n请重试'; break;
    default: message=this.networkFailure?'无法连接云端，\n请检查网络':'云同步未能完成，\n请重试';
   }
+  const status=typeof (error as {status?:unknown}|undefined)?.status==='number'?(error as {status:number}).status:undefined;
   const fastContinue=chunked||code==='projection_preparing'||code==='first_follow_pending';
   const heldBody=code==='body_channel_source_missing'||code==='body_channel_capacity_pending';
-  const terminal=heldBody||code==='replay_detected'||code==='cloud_v2_read_only'||code==='cloud_v2_pending'&&!chunked;
+  const clientRejected=status===400||code==='invalid_request'||code==='invalid_schema'||code==='upgrade_required'||code==='unsupported_feature';
+  const terminal=heldBody||clientRejected||code==='replay_detected'||code==='cloud_v2_read_only'||code==='cloud_v2_pending'&&!chunked;
   const retryAtMillis=terminal||code==='choice_pending'||code==='cloud_v2_repo_missing'?undefined:(this.ports.now??Date.now)()+(fastContinue?1000:30_000);
   this.value={...this.value,v2Failure:attention?undefined:true,v2Attention:attention,continuationReady:fastContinue?true:undefined,retryable:!terminal,retryAtMillis};
   this.set(attention?'idle':'error',message,member);

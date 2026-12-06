@@ -3,7 +3,7 @@ import type {HttpTransport} from '../cloud/types';
 import {watchAppVersion} from '../core/app-version';
 import {canonical, cidPattern, text, utf8, view, type Envelope} from './crypto';
 
-import {capability, capabilityHeader} from './capability';
+import {capability, capabilityHeader, revision, revisionHeader} from './capability';
 export type MigrationState = 'no_library' | 'not_started' | 'migrating' | 'v3_ready' | 'v2_retired';
 export type BlobTransport = {
   directUpload: boolean; directDownload: boolean;
@@ -11,7 +11,13 @@ export type BlobTransport = {
 };
 export type Status = {protocolVersion: 3; accountId: string; libraryId: string | null; headSeq: string;
   retentionFloor: string; activeKeyVersion: number; writable: boolean; migrationState: MigrationState;
+  serverTimeMs?: number;
   migration?: {retryAfterMillis?: number | null; adoptMode?: 'prune' | 'union'}; blobTransport?: BlobTransport};
+export type ReportCorruptResult = {
+  cid: string;
+  status: 'verified' | 'reverted' | 'stale' | 'uploading' | 'not_found';
+  wireBytes: number;
+};
 export type DirectUploadTarget = {method: string; url: string; headers: Record<string, string>};
 export type UploadIntentBlob = {cid: string; blobKind: number; wireBytes: number; contentMd5: string};
 export type UploadIntentItem =
@@ -28,6 +34,10 @@ export type Applied = {opId: string; status: 'applied' | 'duplicate_applied'; se
 export type Conflict = {opId: string; status: 'conflict'; currentVersion: string; currentSeq: string; latestEntity: Entity | null};
 // The server accepts at most 512 KiB. Leave room for JSON framing.
 const maxOpBatchBytes = 480 * 1024;
+export const defaultBootstrapLimit = 200;
+export const defaultBootstrapMaxBytes = 262_144;
+export const defaultUpdatesLimit = 100;
+export const defaultUpdatesMaxBytes = 262_144;
 export function splitOps(ops: Op[]) {
   const batches: Op[][] = [];
   let batch: Op[] = [], size = 10;
@@ -156,12 +166,16 @@ function putCached(cache: Map<string, CachedUrl>, id: string, entry: CachedUrl) 
   if (cache.size > 128) cache.delete(cache.keys().next().value!);
 }
 
+const reportCorruptCooldownMs = 60_000;
+
 export class SyncV3Http {
   private readonly b: string;
   private c: BlobTransport = defaultCaps();
   private readonly u = new Map<string, CachedUrl>();
+  private readonly reportedCorrupt = new Map<string, number>();
   private a?: string;
   private l?: string | null;
+  private maxBytesSupported = true;
   constructor(private readonly t: HttpTransport, baseUrl: string,
     private readonly cr: () => Promise<Credential>, private readonly n: () => number = Date.now) {
     const origin = baseUrl.replace(/\/+$/, '');
@@ -191,7 +205,7 @@ export class SyncV3Http {
     if (!auth.token || !auth.deviceId) throw Error('auth_required');
     const headers: Record<string, string> = {Authorization: 'Bearer ' + auth.token,
       'X-WatchRSS-Device-Id': auth.deviceId, 'X-WatchRSS-Cloud-Device-Id': auth.deviceId,
-      'X-WatchRSS-Platform': 'watch', [capabilityHeader]: capability,
+      'X-WatchRSS-Platform': 'watch', [capabilityHeader]: capability, [revisionHeader]: revision,
       'X-WatchRSS-App-Version': auth.appVersion || watchAppVersion};
     if (auth.appVersionCode !== undefined) headers['X-WatchRSS-App-Version-Code'] = String(auth.appVersionCode);
     if (libraryId !== undefined) {
@@ -233,16 +247,35 @@ export class SyncV3Http {
     return reply;
   }
   provision() { return this.json<Provision>('POST', '/provision', {}); }
-  bootstrap(cursor?: string, snapshotSeq?: string, libraryId?: string) {
+  async bootstrap(cursor?: string, snapshotSeq?: string, libraryId?: string, maxBytes = defaultBootstrapMaxBytes) {
     if ((cursor !== undefined) !== (snapshotSeq !== undefined) ||
-        (snapshotSeq !== undefined && !isDecimal(snapshotSeq))) throw badReq();
-    return this.json<{libraryId: string; snapshotSeq: string; hasMore: boolean; nextCursor: string | null; entities: Entity[]}>(
-      'GET', '/bootstrap?limit=20' + (cursor ? '&cursor=' + encodeURIComponent(cursor) + '&snapshotSeq=' + snapshotSeq : ''), undefined, libraryId);
+        (snapshotSeq !== undefined && !isDecimal(snapshotSeq)) || !posInt(maxBytes)) throw badReq();
+    const suffix = cursor ? '&cursor=' + encodeURIComponent(cursor) + '&snapshotSeq=' + snapshotSeq : '';
+    const send = (withMaxBytes: boolean) =>
+      this.json<{libraryId: string; snapshotSeq: string; hasMore: boolean; nextCursor: string | null; entities: Entity[]}>(
+        'GET', `/bootstrap?limit=${defaultBootstrapLimit}${withMaxBytes ? `&maxBytes=${maxBytes}` : ''}${suffix}`, undefined, libraryId);
+    if (!this.maxBytesSupported) return send(false);
+    try { return await send(true); } catch (error) {
+      if (error instanceof SyncV3Error && error.status === 400 && error.code === 'invalid_request') {
+        this.maxBytesSupported = false;
+        return send(false);
+      }
+      throw error;
+    }
   }
-  updates(after: string, libraryId?: string) {
-    if (!isDecimal(after)) throw badReq();
-    return this.json<{libraryId: string; headSeq: string; hasMore: boolean; nextAfter: string; ops: (Entity & {seq: string})[]}>(
-      'GET', '/updates?limit=6&after=' + after, undefined, libraryId);
+  async updates(after: string, libraryId?: string, maxBytes = defaultUpdatesMaxBytes) {
+    if (!isDecimal(after) || !posInt(maxBytes)) throw badReq();
+    const send = (withMaxBytes: boolean) =>
+      this.json<{libraryId: string; headSeq: string; hasMore: boolean; nextAfter: string; ops: (Entity & {seq: string})[]}>(
+        'GET', `/updates?limit=${defaultUpdatesLimit}${withMaxBytes ? `&maxBytes=${maxBytes}` : ''}&after=${after}`, undefined, libraryId);
+    if (!this.maxBytesSupported) return send(false);
+    try { return await send(true); } catch (error) {
+      if (error instanceof SyncV3Error && error.status === 400 && error.code === 'invalid_request') {
+        this.maxBytesSupported = false;
+        return send(false);
+      }
+      throw error;
+    }
   }
   protected postOps(path: '/ops' | '/migration/import', ops: Op[], libraryId?: string) {
     if (splitOps(ops).length !== 1) throw Error('invalid_op_batch');
@@ -304,7 +337,16 @@ export class SyncV3Http {
   async blob(id: string, range?: Range, libraryId?: string) {
     const cid = pathCid(id);
     if (range) formatRange(range);
-    const proxy = async () => (await this.send('GET', BLOBS + cid, undefined, libraryId, range)).body;
+    const proxy = async () => {
+      try {
+        return (await this.send('GET', BLOBS + cid, undefined, libraryId, range)).body;
+      } catch (e) {
+        if (e instanceof SyncV3Error && e.status === 422 && e.code === 'integrity_mismatch') {
+          await this.reportCorruptBlob(cid, libraryId).catch(() => null);
+        }
+        throw e;
+      }
+    };
     if (!this.c.directDownload) return proxy();
     this.sc(libraryId);
     const resolve = async (fresh: boolean): Promise<CachedUrl | undefined> => {
@@ -338,6 +380,17 @@ export class SyncV3Http {
   }
   putBlob(libraryId: string, id: string, wire: Uint8Array) {
     return this.send('PUT', BLOBS + pathCid(id), wire, libraryId);
+  }
+  async reportCorruptBlob(id: string, libraryId?: string): Promise<ReportCorruptResult | null> {
+    const cid = pathCid(id);
+    const now = this.n();
+    const last = this.reportedCorrupt.get(cid);
+    if (last !== undefined && now - last < reportCorruptCooldownMs) return null;
+    this.reportedCorrupt.delete(cid);
+    this.reportedCorrupt.set(cid, now);
+    if (this.reportedCorrupt.size > 128) this.reportedCorrupt.delete(this.reportedCorrupt.keys().next().value!);
+    this.u.delete(cid);
+    return this.json<ReportCorruptResult>('POST', BLOBS + cid + '/report-corrupt', {}, libraryId);
   }
   async uploadBlobs(libraryId: string, blobs: ReadonlyMap<string, Uint8Array>, skipCheck = false) {
     if (!blobs.size) return;

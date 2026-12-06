@@ -93,7 +93,7 @@ export async function migrateV2Head(options: Pick<Parameters<typeof openApplicat
       throw Error('client_migration_head_unavailable');
     },
     async *intents(){
-     for await(const intent of v2MetadataIntents(ctx,1,options.legacyDeviceId,rows())){
+     for await(const intent of v2MetadataIntents(ctx,options.legacyDeviceId,rows())){
       yield intent.entityType==='note'&&!intent.payload.deleted?await stageNoteBody(ctx,api,libraryId!,status.activeKeyVersion,intent):intent;
      }
     },

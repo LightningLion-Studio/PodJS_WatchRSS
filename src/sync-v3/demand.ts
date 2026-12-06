@@ -1,37 +1,37 @@
+import type {ArticleDownloadProgress} from '../ui/service';
 import {hex} from '@podjs/framework/crypto';
 import {decodeCatalogPage, entriesPerPage, type CatalogEntry} from './catalog';
 import type {BlockCache} from './bluetooth';
 import type {Context} from './crypto';
-import type {SyncV3Http} from './http';
-import {chunkRange, chunkSize, openManifest, openRecord, type BlobKind} from './wrc3';
+import {SyncV3Error, type SyncV3Http} from './http';
+import {chunkRange, chunkSize, cid, openManifest, openRecord, type BlobKind} from './wrc3';
 
 type OpenManifest = Awaited<ReturnType<typeof openManifest>>;
 export type BookLocation = {bodyManifestCid: string; catalogCid: string; chapterCount: number};
 type Job = {priority: number; run(): Promise<void>; cancel(): void};
 const preempted = 'client_preload_cancelled';
 
-type DemandHttp = Pick<SyncV3Http, 'blob'> & Partial<Pick<SyncV3Http, 'prefetchDownloadUrls'>>;
+type DemandHttp = Pick<SyncV3Http, 'blob'> & Partial<Pick<SyncV3Http, 'prefetchDownloadUrls' | 'reportCorruptBlob'>>;
 
 export class DemandReader {
   private readonly manifests = new Map<string, Promise<OpenManifest>>();
   private readonly jobs: Job[] = [];
   private active = 0;
-  private activePrefetch = 0;
   private generation = 0;
-  constructor(private readonly ctx: Context, private readonly http: DemandHttp, private readonly cache: BlockCache) {}
+  constructor(private readonly ctx: Context, private readonly http: DemandHttp, private readonly cache: BlockCache, private readonly neighbors = true) {}
 
   closeWindow() {
     this.generation++;
     this.manifests.clear();
     this.cancelQueuedPrefetch();
   }
-  private cancelQueuedPrefetch() {
+  private cancelQueuedPrefetch(minimumPriority = 1) {
     for (let i = this.jobs.length - 1; i >= 0; i--) {
-      if (this.jobs[i].priority > 0) this.jobs.splice(i, 1)[0].cancel();
+      if (this.jobs[i].priority >= minimumPriority) this.jobs.splice(i, 1)[0].cancel();
     }
   }
   private schedule<T>(priority: number, work: () => Promise<T>) {
-    if (priority === 0) this.cancelQueuedPrefetch();
+    if (priority === 0) this.cancelQueuedPrefetch(2);
     return new Promise<T>((resolve, reject) => {
       this.jobs.push({priority, cancel: () => reject(Error(preempted)), run: async () => {
         try { resolve(await work()); } catch (error) { reject(error); }
@@ -43,13 +43,11 @@ export class DemandReader {
   private drain() {
     while (this.active < 2 && this.jobs.length) {
       const next = this.jobs[0];
-      if (next.priority && this.activePrefetch) break;
+      if (next.priority && this.active) break;
       this.jobs.shift();
       this.active++;
-      if (next.priority) this.activePrefetch++;
       void next.run().finally(() => {
         this.active--;
-        if (next.priority) this.activePrefetch--;
         this.drain();
       });
     }
@@ -59,7 +57,7 @@ export class DemandReader {
     let promise = this.manifests.get(key);
     if (promise) this.manifests.delete(key);
     else {
-      promise = this.http.blob(id).then(wire => openManifest(this.ctx, wire, id, kind));
+      promise = this.loadManifest(id, kind);
       const current = promise;
       void promise.catch(() => { if (this.manifests.get(key) === current) this.manifests.delete(key); });
     }
@@ -67,7 +65,35 @@ export class DemandReader {
     if (this.manifests.size > 4) this.manifests.delete(this.manifests.keys().next().value!);
     return promise;
   }
-  private async block(source: OpenManifest, index: number) {
+  private async loadManifest(id: string, kind: BlobKind, background?: () => void) {
+    const load = async () => {
+      background?.();
+      try { return await this.http.blob(id); }
+      catch (error) {
+        if (error instanceof SyncV3Error && error.status === 422 && error.code === 'integrity_mismatch') {
+          await this.http.reportCorruptBlob?.(id).catch(() => null);
+        }
+        throw error;
+      }
+    };
+    const stored = await this.cache.manifests?.get(id).catch(() => undefined);
+    if (stored && await cid(this.ctx, stored) === id) return openManifest(this.ctx, stored, id, kind);
+    let wire = await load();
+    if (await cid(this.ctx, wire) !== id) {
+      wire = await load();
+      if (await cid(this.ctx, wire) !== id) {
+        await this.http.reportCorruptBlob?.(id).catch(() => null);
+        throw Error('client_chunk_corrupt');
+      }
+    }
+    const parsed = await openManifest(this.ctx, wire, id, kind);
+    background?.();
+    const write = this.cache.manifests?.put(id, wire, background);
+    if (background) await write;
+    else await write?.catch(() => {});
+    return parsed;
+  }
+  private async block(source: OpenManifest, index: number, background?: () => void) {
     const {manifest, keyVersion} = source;
     const {segment, start, end} = chunkRange(manifest, index);
     const accept = async (wire: Uint8Array) => {
@@ -81,13 +107,49 @@ export class DemandReader {
     const cached = await this.cache.get(manifest.blobId, index);
     if (cached) {
       try { return await accept(cached); }
-      catch { await this.cache.remove(manifest.blobId, index); }
+      catch { background?.(); await this.cache.remove(manifest.blobId, index); }
     }
-    const wire = await this.http.blob(segment.cid, {start, end, total: segment.wireBytes});
-    const plain = await accept(wire);
+    background?.();
+    let wire: Uint8Array;
+    try {
+      wire = await this.http.blob(segment.cid, {start, end, total: segment.wireBytes});
+    } catch (error) {
+      if (error instanceof SyncV3Error && error.status === 422 && error.code === 'integrity_mismatch') {
+        await this.http.reportCorruptBlob?.(segment.cid).catch(() => null);
+      }
+      throw error;
+    }
+    background?.();
+    let plain: Uint8Array;
+    try {
+      plain = await accept(wire);
+    } catch (error) {
+      if (!(error instanceof Error && error.message === 'client_key_unavailable') && this.http.reportCorruptBlob) {
+        try {
+          const full = await this.http.blob(segment.cid);
+          if (full.length !== segment.wireBytes || await cid(this.ctx, full) !== segment.cid) {
+            await this.http.reportCorruptBlob(segment.cid).catch(() => null);
+          }
+        } catch (verifyErr) {
+          if (verifyErr instanceof SyncV3Error && verifyErr.status === 422 && verifyErr.code === 'integrity_mismatch') {
+            await this.http.reportCorruptBlob(segment.cid).catch(() => null);
+          }
+        }
+      }
+      throw error;
+    }
     // A cache quota failure does not block the current read.
-    await this.cache.put(manifest.blobId, index, wire).catch(() => {});
+    background?.();
+    const write = this.cache.put(manifest.blobId, index, wire, background);
+    if (background) await write;
+    else await write.catch(() => {});
     return plain;
+  }
+  backgroundManifest(id: string, kind: BlobKind, check: () => void) {
+    return this.schedule(1, () => { check(); return this.loadManifest(id, kind, check); });
+  }
+  backgroundBlock(source: OpenManifest, index: number, check: () => void) {
+    return this.schedule(1, () => { check(); return this.block(source, index, check); });
   }
   private async prefetchUrls(cids: Iterable<string>) {
     if (!this.http.prefetchDownloadUrls) return;
@@ -117,8 +179,8 @@ export class DemandReader {
     const visible = this.schedule(0, () => this.page(book, page, neighbors));
     const generation = this.generation;
     void visible.then(() => {
-      if (generation !== this.generation) return;
-      for (const i of neighbors) void this.schedule(1, () => this.page(book, i)).catch(() => {});
+      if (!this.neighbors || generation !== this.generation) return;
+      for (const i of neighbors) void this.schedule(2, () => this.page(book, i)).catch(() => {});
     }, () => {});
     return visible;
   }
@@ -139,15 +201,22 @@ export class DemandReader {
       await onBlock(bytes.subarray(Math.max(0, entry.byteOffset - index * chunkSize), Math.min(bytes.length, end - index * chunkSize)));
     }
   }
-  chapter(book: BookLocation, ordinal: number, onBlock: (bytes: Uint8Array) => void | Promise<void>) {
+  chapter(book: BookLocation, ordinal: number, onBlock: (bytes: Uint8Array) => void | Promise<void>,
+    progress?: (event: ArticleDownloadProgress) => void) {
     if (!Number.isInteger(ordinal) || ordinal < 1 || ordinal > book.chapterCount) throw Error('invalid_ordinal');
     const page = Math.floor((ordinal - 1) / entriesPerPage);
     const generation = ++this.generation;
+    progress?.({stage: 'connecting', loadedChunks: 0, totalChunks: 0, percent: 0});
     const reading = this.schedule(0, async () => {
+      progress?.({stage: 'catalog', loadedChunks: 0, totalChunks: 0, percent: 0});
       const needManifests: string[] = [];
       if (!this.manifests.has('catalog:' + book.catalogCid)) needManifests.push(book.catalogCid);
       if (!this.manifests.has('book_body:' + book.bodyManifestCid)) needManifests.push(book.bodyManifestCid);
-      if (needManifests.length) await this.prefetchUrls(needManifests);
+      const missing = [];
+      for (const id of needManifests) {
+        if (!await this.cache.manifests?.has(id).catch(() => false)) missing.push(id);
+      }
+      await this.prefetchUrls(missing);
       const catalog = await this.manifest(book.catalogCid, 'catalog');
       const body = await this.manifest(book.bodyManifestCid, 'book_body');
       if (this.http.prefetchDownloadUrls) {
@@ -160,15 +229,26 @@ export class DemandReader {
       const directory = await this.page(book, page);
       const entry = directory[(ordinal - 1) % entriesPerPage];
       if (!entry) throw Error('invalid_catalog');
-      await this.chapterBlocks(body, entry, onBlock);
+      const {first, last} = this.entryRange(body, entry);
+      const totalChunks = last - first + 1;
+      let loadedChunks = 0;
+      const report = (stage: ArticleDownloadProgress['stage']) =>
+        progress?.({stage, loadedChunks, totalChunks, percent: Math.floor(100 * loadedChunks / totalChunks)});
+      report('body');
+      await this.chapterBlocks(body, entry, async bytes => {
+        await onBlock(bytes);
+        loadedChunks++;
+        report('body');
+      });
+      report('preparing');
       return {body, directory};
     });
     void reading.then(({body, directory}) => {
-      if (generation !== this.generation) return;
+      if (!this.neighbors || generation !== this.generation) return;
       const minPage = Math.floor((Math.max(1, ordinal - 5) - 1) / entriesPerPage);
       const maxPage = Math.floor((Math.min(book.chapterCount, ordinal + 15) - 1) / entriesPerPage);
       for (let i = minPage; i <= maxPage; i++) {
-        void this.schedule(1, async () => {
+        void this.schedule(2, async () => {
           const entries = i === page ? directory : await this.page(book, i);
           const next = entries.filter(entry => entry.ordinal > ordinal && entry.ordinal <= ordinal + 2);
           if (next.length && this.http.prefetchDownloadUrls) {
@@ -184,6 +264,6 @@ export class DemandReader {
         }).catch(() => {});
       }
     }, () => {});
-    return reading.then(() => {});
+    return reading.then(({directory}) => directory[(ordinal - 1) % entriesPerPage]);
   }
 }

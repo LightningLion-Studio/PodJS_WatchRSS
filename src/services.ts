@@ -244,7 +244,23 @@ function mapNote(row: Record<string, unknown>): Note {
 }
 const readerSpeech = new ReaderSpeech(new ConfiguredSpeechPort(new TtsConfigStore(),ttsTransport,()=>summaryAccountStore.read()),()=>delay(200).result);
 const sqlReadingProgress = new SqlReadingProgressStore({query:async(q,p)=>{await init();return db.query(q,p);},execute:async(q,p)=>{await init();return db.execute(q,p);},transaction:async(s)=>{await init();return db.transaction(s);},transactionChanges:async(s)=>{await init();return db.transactionChanges!(s);}},new ReadingProgressStore({get:async key=>kv.get<string>(key)??null,set:async(key,value)=>{kv.set(key,value);}}));
+type DownloadListener = (event: import('./ui/service').ArticleDownloadProgress) => void;
+const downloadListeners = new Map<string, Set<DownloadListener>>();
+const reportDownload = (id: string): DownloadListener => event => {
+  for (const listener of downloadListeners.get(id) ?? []) {
+    try { listener(event); } catch { /* UI observers cannot interrupt a read. */ }
+  }
+};
 export const services: AppServices = {
+  subscribeArticleDownloadProgress(id, listener) {
+    const listeners = downloadListeners.get(id) ?? new Set<DownloadListener>();
+    downloadListeners.set(id, listeners);
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+      if (!listeners.size && downloadListeners.get(id) === listeners) downloadListeners.delete(id);
+    };
+  },
   async readAccountStatus(){return accountStatusSnapshot(await summaryAccountStore.read(),Date.now(),readCloudAccountStatus());},
   subscribeAccountStatus(listener){const account=summaryAccountStore.subscribe(account=>listener({kind:"account",account})),cloud=subscribeCloudAccountStatus(()=>listener({kind:"cloud"}));return ()=>{account();cloud();};},
   readingProgress: sqlReadingProgress,
@@ -365,7 +381,7 @@ export const services: AppServices = {
   async getArticle(id,previous) {
     if(isSyncV3Book(id)){
       try{
-        const article=await (await openWatchV3Books())?.chapter(id);
+        const article=await (await openWatchV3Books())?.chapter(id, reportDownload(id));
         if(article?.rawContent)article.contentBlocks=await buildArticleBlocksAsync(article.rawContent,article);
         return article??null;
       }catch{ return {id,title:previous?.id===id?previous.title:'章节',link:previous?.id===id?previous.link:undefined,content:'',readerBodyState:'failed'}; }
@@ -375,7 +391,7 @@ export const services: AppServices = {
     await repairEncodedRssBodies(db,{id:Number(id)});
     const rows=await db.query("SELECT a.id,a.channel_id,a.title,a.pub_date,a.is_read,a.is_saved,a.link,a.image_url,a.audio_url,a.video_url,p.summary,p.image_url preview_image_url,CASE WHEN p.article_id IS NULL THEN substr(a.content,1,4096) END preview_content,EXISTS(SELECT 1 FROM article_saved_states w WHERE w.article_id=a.id AND w.save_type='watchLater' AND w.saved=1) is_watch_later,substr(a.description,1,2048) description,c.title channel_title FROM articles a JOIN channels c ON c.id=a.channel_id LEFT JOIN article_previews p ON p.article_id=a.id WHERE a.id=?",[Number(id)],"reader.metadata");
     if(!rows[0]) return null;
-    const body=await readReaderBody(db,importedTextStore,id,String(rows[0].link??""),()=>repo.getArticleBody(Number(id)),rows[0].description,itemId=>readSyncV3PendingBookChapter(db,itemId).catch(error=>{appLogger.w('DetailScreen',`sync_v3_pending_book_fallback_failed:${error instanceof Error?error.message:'unknown'}`);throw error;}));
+    const body=await readReaderBody(db,importedTextStore,id,String(rows[0].link??""),()=>repo.getArticleBody(Number(id)),rows[0].description,itemId=>readSyncV3PendingBookChapter(db,itemId,undefined,reportDownload(id)).catch(error=>{appLogger.w('DetailScreen',`sync_v3_pending_book_fallback_failed:${error instanceof Error?error.message:'unknown'}`);throw error;}));
     // Metadata mapping must not build a second whole-body plaintext string.
     rows[0].content="";
     const article=traceServiceWork("reader.mapArticle",()=>mapArticle(rows[0]));

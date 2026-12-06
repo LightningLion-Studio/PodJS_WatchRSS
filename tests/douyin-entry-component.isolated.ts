@@ -367,6 +367,27 @@ test('DYENTRY stock entry, reactivation and remount require an explicit play act
  press();expect(events).toEqual(['play','play']);
 });
 
+test('cold entry gives the first feed its full timeout after restoring credentials and inventory',async()=>{
+ const credentials=deferred<void>(),stock=deferred<any[]>();
+ const f=mount({historySeparate:true,secureGate:credentials.promise,stockGate:stock.promise});
+ await settle();
+ // The watch can deliver overdue timers together after startup work stalls.
+ for(const timer of retryTimers.filter(t=>!t.cancelled))timer.fire();
+ await settle();
+ expect(f.text()).not.toContain('重试');
+ expect(f.requests).toHaveLength(0);
+ stock.resolve([]);
+ credentials.resolve();
+ await requestReady(f);
+ expect(f.requests).toHaveLength(1);
+ expect(f.requests[0].request.headers?.Cookie).toBe('sessionid=fixture');
+ f.requests[0].reply.resolve(response(['cold-first']));
+ const end=Date.now()+2000;
+ while(f.button()?.props.accessibilityLabel!=='向上进入视频流'&&Date.now()<end)await settle();
+ f.press();
+ expect(f.plays[0]?.item.awemeId).toBe('cold-first');
+});
+
 for(const label of ['cloud worker secure lock','slow cookie read'])test(`DYWAIT ${label} cannot block an independent cached queue`,async()=>{
  const gate=deferred<void>();const f=mount({cacheCount:4,freshCache:true,hasMore:true,cursor:'c',historySeparate:true,secureGate:gate.promise});
  await cachedReady(f);f.press();expect(f.plays[0]?.item.awemeId).toBe('1');expect(f.requests).toHaveLength(0);

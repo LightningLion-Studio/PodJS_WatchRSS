@@ -26,6 +26,8 @@ let readerProps: any, rssProps: any;
 let detailStatus: () => { message?: string; retry?: () => void };
 const realHost = await import('@pocketjs/framework/host');
 mock.module('@pocketjs/framework/host', () => ({ ...realHost, getOps: () => ({ measureText: (text: string) => text.length * 12 }) }));
+// History navigation renders a title but does not need a native font atlas.
+mock.module('@podjs/framework/atlas-text', () => ({layoutAtlasText: (text: string) => ({lines: text.split('\n'), style: {}})}));
 mock.module('../src/ui/RssScreens.tsx', () => ({
   RssFeedScreen: (p: any) => {rssProps=p;return element('RssFeedScreen', { children: createMemo(() => p.items.map((a: any) => element('View', { onPress: () => p.onOpen(a), children: element('Text', { children: a.title }) }))) });},
   feedEmptyStateEntry: (title: string) => ({ height: 48, render: () => element('Text', { children: title }) }),

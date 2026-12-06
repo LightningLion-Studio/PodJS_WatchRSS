@@ -12,11 +12,11 @@ import {businessRevision, installBusinessRevision, sameBusinessRevision, type Bu
 import {watchMaterializer} from '../sync-v2/materializer';
 import {noteUpsert, upsert} from '../sync-v2/note-rows';
 import {SqlBusinessSource} from '../sync-v2/source';
-import {businessIntents, compactTombstone, watchHlc, type V2MetadataRow} from './business-model';
+import {businessIntents, compactTombstone, overlayUnknown, maxHlc, parseHlcMs, type V2MetadataRow} from './business-model';
 import {canonical, naturalId, randomOp, utf8, type Context, type EntityType} from './crypto';
 import type {ConflictOptions, Intent, Payload} from './engine';
 import type {Status, SyncV3Http} from './http';
-import {mergeBookProgress, mergeChannelCursor, type BookProgress, type ChannelCursor} from './merge';
+import {isBookProgressOrdinalRead, mergeBookProgress, mergeChannelCursor, type BookProgress, type ChannelCursor} from './merge';
 import {readNoteBlob, readNoteBody, stageNoteBlob, stageNoteBody} from './note-body';
 import {openManifest, type BlobKind} from './wrc3';
 import type {WatchSyncV3Store} from './store';
@@ -50,7 +50,7 @@ export class WatchV3Business {
 
   constructor(private readonly db: ProjectionSql, private readonly st: WatchSyncV3Store,
     private readonly cx: Context, private readonly ap: SyncV3Http, private readonly md: Metadata,
-    private readonly ss: Status, private readonly dv: string, private readonly fv: number,
+    private readonly ss: Status, private readonly dv: string,
     private readonly vp?: () => AsyncIterable<V2MetadataRow>) {
     this.l = ss.libraryId!;
     if (ss.blobTransport) ap.setBlobTransport(ss.blobTransport);
@@ -105,7 +105,7 @@ export class WatchV3Business {
 
   conflicts: ConflictOptions = {
     preserveDetachedCursorItems:true,
-    copyId: async () => (await randomOp(this.cx,{entityId:'copy',entityType:'note',hlc:watchHlc(0,this.dv),
+    copyId: async () => (await randomOp(this.cx,{entityId:'copy',entityType:'note',hlc:await this.st.nextHlc(this.dv),
       keyVersion:this.ss.activeKeyVersion})).opId,
     itemTimes: async id => {
       let times = this.t.get(id);
@@ -183,7 +183,7 @@ export class WatchV3Business {
       }
       for (const row of pending.values()) { localDirty.add(row.id); yield row; }
     }
-    for await (const intent of businessIntents(this.cx,this.fv,this.dv,local(),false))
+    for await (const intent of businessIntents(this.cx,this.dv,local(),false))
       await this.ci(intent,basis,localDirty,adopting);
     await this.st.markAdopted(this.l,basis);
     return basis;
@@ -196,7 +196,7 @@ export class WatchV3Business {
     const changed = dirty.has(id) || dirty.has(channelUrl(p));
     if (pending ? pending.hlc >= hlc : await this.st.hasIntent(kind,id)) return;
     if (p.deleted && !prior) return;
-    let next: Intent = {...local, expectedVersion: remote?.envelope.revision ?? '0'};
+    let next: Intent = {...local, expectedVersion: pending?.expectedVersion ?? remote?.envelope.revision ?? '0'};
     switch (kind) {
       case 'note': {
         const sameContent = prior?.contentSha256 === p.contentSha256 ||
@@ -258,7 +258,7 @@ export class WatchV3Business {
             }
           }
           next.payload = {...prior,...mergeChannelCursor(cursor,existing,times,true)};
-          if (canonical(next.payload) === canonical(prior)) return;
+          next.hlc = maxHlc(local.hlc, pending?.hlc ?? remote?.envelope.hlc ?? '');
         }
         break;
       case 'book':
@@ -271,12 +271,22 @@ export class WatchV3Business {
       case 'book_progress':
         if (prior && !prior.deleted) {
           next.payload = {...mergeBookProgress(p as unknown as BookProgress,prior as unknown as BookProgress)};
-          if (canonical(next.payload) === canonical(prior)) return;
+          next.hlc = maxHlc(local.hlc, pending?.hlc ?? remote?.envelope.hlc ?? '');
         } else {
           const owner = await this.st.project('book', id);
           if (!owner || owner.envelope.deleted) return;
         }
         break;
+    }
+    next = overlayUnknown(next,remote?.payload,prior);
+    if (prior && (kind === 'channel_cursor' || kind === 'book_progress') &&
+        canonical(next.payload) === canonical(overlayUnknown({...next,payload:prior},remote?.payload,prior).payload)) return;
+    const realHlc = await this.st.nextHlc(this.dv);
+    next.hlc = maxHlc(realHlc, next.hlc);
+    if (kind === 'bookmark') {
+      next.payload = {...next.payload, updatedHlc: next.hlc};
+    } else if (kind === 'book' && prior) {
+      next.payload = {...next.payload, updatedAtMs: parseHlcMs(next.hlc)};
     }
     await this.st.queue(compactTombstone(next),basis);
   }
@@ -307,7 +317,7 @@ export class WatchV3Business {
         after = str(row.url);
         let identity: string;
         try { identity = canonicalRssUrl(after,false); } catch { continue; }
-        if (await naturalId(this.cx,this.fv,'channel',identity) === id) return after;
+        if (await naturalId(this.cx,'channel',identity) === id) return after;
       }
     }
   }
@@ -426,9 +436,9 @@ export class WatchV3Business {
       let projecting = false;
       for (const alias of aliases) {
         const chapter = num(alias.chapter_index), stamps = progress.ordinalStamps[chapter];
-        const read = progress.extraRead.includes(chapter) || chapter <= progress.readMaxOrdinal && !progress.unreadExceptions.includes(chapter);
+        const read = isBookProgressOrdinalRead(progress, chapter);
         const starred = progress.starredOrdinals.includes(chapter), selected = progress.currentOrdinal === chapter;
-        const readHlc = stamps?.read ? stamps.read.hlc : (chapter <= progress.readMaxOrdinal ? progress.readMaxHlc : '');
+        const readHlc = stamps?.read ? stamps.read.hlc : (read ? progress.readMaxHlc : '');
         const readAt = millis(readHlc), cursorAt = selected ? millis(progress.cursorHlc) : 0;
         const clock = Math.max(readAt, cursorAt);
         const readSource = selected && cursorAt >= readAt

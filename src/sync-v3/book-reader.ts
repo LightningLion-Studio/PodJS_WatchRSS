@@ -7,25 +7,27 @@ import {parseBookChapter, parseBookHeader} from '../books/package';
 import type {NovelChapter} from '../reader/novel';
 import {normalizeReadingProgress} from '../reader/progress';
 import type {ReadingProgress} from '../reader/types';
-import type {Article, Channel} from '../ui/service';
+import type {Article, ArticleDownloadProgress, Channel} from '../ui/service';
 import {entriesPerPage, type CatalogEntry} from './catalog';
 import {cidPattern, concat, text, utf8} from './crypto';
+import {BookPrefetch, type PrefetchBook} from './prefetch';
 import {DemandReader, type BookLocation} from './demand';
 import {SyncV3Error} from './http';
 import {restoreLegacy} from './legacy';
-import type {BookProgress} from './merge';
-import {watchHlc} from './business-model';
+import {isOrdinalRead, normalizeReadRanges, stateToReadRanges, subtractOrdinalsFromRanges, type BookProgress} from './merge';
+import {overlayUnknown, watchHlc} from './business-model';
 import type {SyncV3ReaderHttp} from './reader-http';
 import type {WatchV3Runtime} from './watch-runtime';
 
 import {bookIdPrefix as idPrefix, bookUrlPrefix as urlPrefix, syncV3ChapterId as chapterId} from './book-id';
 
 type Book = {id: string; title: string; chapterCount: number; sourceHash?: string; body?: BookLocation;
-  legacy?: {carrierId: string; packageBytes: number}; progress?: BookProgress};
+  legacy?: {carrierId: string; packageBytes: number}; progress?: BookProgress; progressRevision: string};
 type LegacyIndex = {path: string; entries: CatalogEntry[]};
 const zeroHlc = '0000000000000-0000-0';
 
 export class WatchV3Books {
+  private readonly prefetch: BookPrefetch;
   private readonly demand: DemandReader;
   private readonly files: ReturnType<typeof createBookFiles>;
   private legacy?: {library: string; carrier: string; hash: string; index: LegacyIndex};
@@ -39,7 +41,9 @@ export class WatchV3Books {
     this.demand = new DemandReader(runtime.context, {
       blob: (id,range) => this.read(() => runtime.api.blob(id,range,this.library)),
       prefetchDownloadUrls: cids => this.read(() => runtime.api.prefetchDownloadUrls(cids,this.library)),
-    }, cache);
+      reportCorruptBlob: id => this.read(() => runtime.api.reportCorruptBlob(id,this.library)),
+    }, cache, false);
+    this.prefetch = new BookPrefetch(this.demand);
     this.files = createBookFiles(host);
   }
 
@@ -61,7 +65,42 @@ export class WatchV3Books {
     }
   }
 
+  cancelPrefetch() { this.prefetch.cancel(); }
+
+  startPrefetch() {
+    return this.prefetch.start(async check => {
+      const cursor = await this.runtime.store.cursor();
+      check();
+      if (!cursor) return [];
+      if (this.library !== cursor.libraryId) {
+        this.resetWindow();
+        this.library = cursor.libraryId;
+      }
+      const result: PrefetchBook[] = [];
+      let after = '';
+      for (;;) {
+        check();
+        const rows = await this.runtime.store.books(after);
+        if (!rows.length) break;
+        for (const {envelope} of rows) {
+          check();
+          const book = await this.book(envelope.entityId);
+          if (book?.body) result.push({...book.body, currentOrdinal: book.progress?.currentOrdinal ?? 0,
+            updatedAt: book.progress ? Number(book.progress.cursorHlc.slice(0, 13)) : undefined});
+        }
+        after = rows.at(-1)!.envelope.entityId;
+      }
+      await this.check();
+      return result;
+    });
+  }
+
   close() {
+    this.cancelPrefetch();
+    this.resetWindow();
+  }
+
+  private resetWindow() {
     this.demand.closeWindow();
     this.runtime.api.clearDirectCache();
     this.loaded=undefined;
@@ -86,10 +125,12 @@ export class WatchV3Books {
       chapterCount < 1 || chapterCount > 100000) throw Error('invalid_book_metadata');
     const pending = await this.runtime.store.intent('book_progress', id);
     const saved = await this.runtime.store.project('book_progress', id);
-    const progress = (pending?.payload ?? saved?.payload) as BookProgress | undefined;
+    const progressIntent = pending && overlayUnknown(pending,saved?.payload,pending.payload);
+    const progress = (progressIntent?.payload ?? saved?.payload) as BookProgress | undefined;
     const body = typeof bodyManifestCid === 'string' && typeof catalogCid === 'string' &&
       cidPattern.test(bodyManifestCid) && cidPattern.test(catalogCid) ? {bodyManifestCid,catalogCid,chapterCount} : undefined;
     return {id,title,chapterCount,body,sourceHash:typeof sourceHash === 'string' ? sourceHash : undefined,
+      progressRevision: pending?.expectedVersion ?? saved?.envelope.revision ?? '0',
       legacy:legacyBody as Book['legacy'],progress: progress?.bookId === id && !saved?.envelope.deleted ? progress : undefined};
   }
 
@@ -178,7 +219,7 @@ export class WatchV3Books {
     const {ordinal,title} = entry, progress = book.progress;
     return {id:idPrefix+book.id+':'+ordinal,channelId:idPrefix+book.id,channelTitle:book.title,title,
       link:urlPrefix+book.id+'/chapter/'+ordinal,content:'',
-      read:!!progress && (progress.extraRead.includes(ordinal) || ordinal<=progress.readMaxOrdinal && !progress.unreadExceptions.includes(ordinal)),
+      read: !!progress && isOrdinalRead(progress, ordinal),
       saved:progress?.starredOrdinals.includes(ordinal),
       readingPositionChangedAt: progress?.currentOrdinal===ordinal ? Number(progress.cursorHlc.slice(0,13)) : 0};
   }
@@ -219,20 +260,23 @@ export class WatchV3Books {
     return this.entries(book,first,3);
   }
 
-  async chapter(id: string): Promise<Article | null> {
+  async chapter(id: string, progress?: (event: ArticleDownloadProgress) => void): Promise<Article | null> {
     const route = chapterId(id);
     if (!route) return null;
     const book = await this.book(route.book), ordinal = route.ordinal;
     if (!book || ordinal > book.chapterCount || book.progress?.deletedOrdinals.includes(ordinal)) return null;
-    const [entry] = await this.entries(book,ordinal,1);
-    if (!entry) return null;
+    let entry: NovelChapter;
     const library=this.library;
     let raw: string;
     if (book.body) {
       const parts: Uint8Array[] = [];
-      await this.demand.chapter(book.body,ordinal,bytes => { parts.push(bytes); });
+      const row = await this.demand.chapter(book.body,ordinal,bytes => { parts.push(bytes); }, progress);
+      entry = this.article(book, row);
       raw = text(concat(...parts));
     } else {
+      const [chapter] = await this.entries(book,ordinal,1);
+      if (!chapter) return null;
+      entry = chapter;
       raw = await this.legacyWork(async () => {
         const {path,entries} = await this.legacyIndex(book), {byteOffset,byteLength} = entries[ordinal-1];
         const bytes = new Uint8Array(byteLength);
@@ -271,29 +315,50 @@ export class WatchV3Books {
       const book = await this.book(bookId);
       if (!book || ordinal > book.chapterCount || book.progress?.deletedOrdinals.includes(ordinal)) return;
       const at = 'progress' in change ? change.progress.updatedAt : Date.now();
-      const hlc = watchHlc(at,this.deviceId);
+      const hlc = typeof this.runtime.store.nextHlc === 'function'
+        ? await this.runtime.store.nextHlc(this.deviceId, at)
+        : watchHlc(at, this.deviceId);
       const old = book.progress;
       const progress: BookProgress = old ? structuredClone(old) : {
         bookId,cursorHlc:zeroHlc,currentOrdinal:0,currentOffsetBytes:0,currentProgressMicros:0,
         readMaxOrdinal:0,readMaxHlc:zeroHlc,unreadExceptions:[],extraRead:[],starredOrdinals:[],deletedOrdinals:[],ordinalStamps:{},
       };
       if ('read' in change) {
-        const key = ordinal<=progress.readMaxOrdinal ? 'unreadExceptions' : 'extraRead';
-        const include = key==='extraRead' ? change.read : !change.read;
-        if (progress[key].includes(ordinal)===include) return;
-        const ordinals = progress[key].filter(n=>n!==ordinal);
-        if (include) ordinals.push(ordinal);
-        if (ordinals.length>2048) throw Error('client_progress_exception_limit');
-        progress[key]=ordinals.sort((a,b)=>a-b);
-        (progress.ordinalStamps[ordinal]??={}).read={hlc,v:change.read?1:0};
-        while(progress.extraRead[0]===progress.readMaxOrdinal+1){
-          const next=progress.extraRead.shift()!;
-          progress.readMaxOrdinal=next;
-          const stamps=progress.ordinalStamps[next];
-          if(stamps?.read){
-            if(stamps.read.hlc>progress.readMaxHlc)progress.readMaxHlc=stamps.read.hlc;
-            delete stamps.read;
-            if(!Object.keys(stamps).length)delete progress.ordinalStamps[next];
+        if (isOrdinalRead(progress, ordinal) === change.read) return;
+        const applyAsRanges = () => {
+          const base = stateToReadRanges(progress);
+          const nextRanges = change.read
+            ? normalizeReadRanges([...base, [ordinal, ordinal]])
+            : subtractOrdinalsFromRanges(base, [ordinal]);
+          if (nextRanges.length > 2048) throw Error('client_state_limit');
+          progress.readRanges = nextRanges;
+          progress.readMaxOrdinal = nextRanges[0]?.[0] === 1 ? nextRanges[0][1] : 0;
+          progress.unreadExceptions = [];
+          progress.extraRead = [];
+          (progress.ordinalStamps[ordinal] ??= {}).read = {hlc, v: change.read ? 1 : 0};
+        };
+        if (Array.isArray(progress.readRanges)) {
+          applyAsRanges();
+        } else {
+          const key = ordinal<=progress.readMaxOrdinal ? 'unreadExceptions' : 'extraRead';
+          const include = key==='extraRead' ? change.read : !change.read;
+          const ordinals = progress[key].filter(n=>n!==ordinal);
+          if (include) ordinals.push(ordinal);
+          if (ordinals.length>2048) {
+            applyAsRanges();
+          } else {
+            progress[key]=ordinals.sort((a,b)=>a-b);
+            (progress.ordinalStamps[ordinal]??={}).read={hlc,v:change.read?1:0};
+            while(progress.extraRead[0]===progress.readMaxOrdinal+1){
+              const next=progress.extraRead.shift()!;
+              progress.readMaxOrdinal=next;
+              const stamps=progress.ordinalStamps[next];
+              if(stamps?.read){
+                if(stamps.read.hlc>progress.readMaxHlc)progress.readMaxHlc=stamps.read.hlc;
+                delete stamps.read;
+                if(!Object.keys(stamps).length)delete progress.ordinalStamps[next];
+              }
+            }
           }
         }
       } else {
@@ -302,8 +367,8 @@ export class WatchV3Books {
         progress.currentProgressMicros=Math.round(change.progress.progress*1_000_000);
         progress.currentOffsetBytes=Math.round(change.progress.progress*(this.loaded?.id===id?this.loaded.bytes:0));
       }
-      const revision = (await this.runtime.store.project('book_progress',bookId))?.envelope.revision ?? '0';
-      await this.runtime.store.queue({entityType:'book_progress',entityId:bookId,expectedVersion:revision,hlc,payload:{...progress}});
+      await this.runtime.store.queue({entityType:'book_progress',entityId:bookId,
+        expectedVersion:book.progressRevision,hlc,payload:{...progress}});
       this.changed();
       return true;
     });
@@ -344,6 +409,7 @@ export async function readSyncV3PendingBookChapter(
   db: {query(sql: string, params?: readonly unknown[]): Promise<Record<string, unknown>[]>},
   itemId: number,
   openBooks: () => Promise<Pick<WatchV3Books, 'chapter'> | undefined> = openWatchV3Books,
+  progress?: (event: ArticleDownloadProgress) => void,
 ): Promise<{rawContent: string; content?: string; contentBlocks?: Article['contentBlocks']} | null> {
   const books = await openBooks();
   if (!books) return null;
@@ -354,7 +420,7 @@ export async function readSyncV3PendingBookChapter(
   const alias = rows[0];
   if (!alias?.book_id || !Number.isInteger(Number(alias.chapter_index))) return null;
   try {
-    const chapter = await books.chapter(idPrefix + String(alias.book_id) + ':' + Number(alias.chapter_index));
+    const chapter = await books.chapter(idPrefix + String(alias.book_id) + ':' + Number(alias.chapter_index), progress);
     if (!chapter) return null;
     return {rawContent: chapter.rawContent ?? '', content: chapter.content, contentBlocks: chapter.contentBlocks};
   } catch (error) {
