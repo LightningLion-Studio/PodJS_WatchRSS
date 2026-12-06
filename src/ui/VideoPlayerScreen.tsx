@@ -222,8 +222,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     if(state()?.sourceGeneration!==undefined&&state()!.sourceGeneration!==value.sourceGeneration)return;
     if(!value.hasRenderedFirstFrame&&!value.hasCachedFirstFrame)return;
     batch(()=>{setFirstFrame(true);setState(previous=>({...previous,...value}));setSpinnerDue(false);});
-    captureFrame();
-    if(resourcePrepareGeneration!==generation&&resourceRetry?.source!==props.source&&(detailReload?.source!==props.source||liveFrame(value)))void warmForward().catch(()=>{});
+    scheduleStartupWork(resourcePrepareGeneration!==generation&&resourceRetry?.source!==props.source&&(detailReload?.source!==props.source||liveFrame(value)));
   }));
   let playbackTrace:VideoPlaybackTrace|undefined;
   createEffect(()=>{const value=state();if(value)playbackTrace?.sample(value,props.active&&(!usingSessions()||(value as {presented?:boolean}).presented===true));});
@@ -869,6 +868,17 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     backwardWarm=pending;
     void pending.catch(()=>{});
   };
+  let startupWorkTimer: HostOperation<unknown> | undefined;
+  const scheduleStartupWork = (shouldWarm: boolean) => {
+    const ownGen = generation;
+    startupWorkTimer?.cancel();
+    startupWorkTimer = delay(700);
+    void startupWorkTimer.result.then(() => {
+      if (disposed || ownGen !== generation || !props.active || videoSessionOwner !== sessionOwner) return;
+      captureFrame();
+      if (shouldWarm) void warmForward().catch(() => {});
+    }).catch(() => {});
+  };
   const warmForward=():Promise<DouyinPreparedSource|undefined>=>{
     if(usingSessions()&&props.onAdjacentKey){
       const keys=[props.onAdjacentKey("next",1),sessionPool!.canPrewarmPreviousFrame?props.onAdjacentKey("previous",1):undefined];
@@ -1058,7 +1068,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
             void painted.result.then(()=>{
               if(disposed||ownGeneration!==generation||videoSessionOwner!==sessionOwner)return;
               checkpointPosition=next.positionMs;checkpointDuration=next.durationMs;
-              void warmForward().catch(()=>{});emitCheckpoint('ready',next.positionMs,next.durationMs);captureFrame();void requestTransform();void poll(ownGeneration);
+              scheduleStartupWork(true);emitCheckpoint('ready',next.positionMs,next.durationMs);void requestTransform();void poll(ownGeneration);
             }).catch(()=>{});
           }).catch(value=>{if(!disposed&&ownGeneration===generation&&!cancelledSessionError(value))void degradeSessions(value,'promote');});
         }else{
@@ -1348,9 +1358,15 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     setVolumeVisible(true);volumeTimer?.cancel();volumeTimer=delay(900);
     void volumeTimer.result.then(()=>setVolumeVisible(false)).catch(()=>{});
   };
+  const [optimisticVolume, setOptimisticVolume] = createSignal<{ target: number; muted: boolean } | undefined>(undefined);
+  const CROWN_VOLUME_TICKS_PER_STEP = 3;
+  let crownTickDirection: -1 | 1 | 0 = 0;
+  let crownTickCount = 0;
+  let crownTickAt = 0;
   const volumeInputReady = () => props.active && !disposed && videoSessionOwner === sessionOwner && ready() && preparedSource === props.source;
   const submitVolume = async (command: VolumeCommand) => {
     virtualVolume = command.target;
+    setOptimisticVolume({ target: command.target, muted: command.target <= 0 });
     volumeDirty = command;
     if (volumeRunningGeneration !== undefined) return;
 
@@ -1359,15 +1375,19 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
       const pending = volumeDirty;
       volumeDirty = undefined;
       const isCurrent = () => props.active && ownsGeneration(pending.generation) && pending.source === props.source;
-      if (!isCurrent()) continue;
+      if (!isCurrent()) { setOptimisticVolume(undefined); continue; }
       volumeRunningGeneration = pending.generation;
       try {
         const next = await media.setVolume(pending.target, pending.direction);
-        if (!isCurrent()) continue;
+        if (!isCurrent()) { setOptimisticVolume(undefined); continue; }
         observedVolume = next.volume;
-        if (!volumeDirty) setState(previous => previous ? { ...previous, volume: next.volume, volumeMax: next.volumeMax,
-          volumeIndex: next.volumeIndex, muted: next.muted, appliedVolume: next.appliedVolume, ringerMode: next.ringerMode, silenced: next.silenced } : previous);
+        if (!volumeDirty) {
+          setOptimisticVolume(undefined);
+          setState(previous => previous ? { ...previous, volume: next.volume, volumeMax: next.volumeMax,
+            volumeIndex: next.volumeIndex, muted: next.muted, appliedVolume: next.appliedVolume, ringerMode: next.ringerMode, silenced: next.silenced } : previous);
+        }
       } catch (value) {
+        setOptimisticVolume(undefined);
         if (isCurrent()) failed(value);
       } finally {
         volumeRunningGeneration = undefined;
@@ -1377,8 +1397,17 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   const crownVolume = (direction: -1 | 1) => {
     const current = virtualVolume;
     if (current === undefined || !volumeInputReady()) return;
+    const now = Date.now();
+    if (direction !== crownTickDirection || now - crownTickAt > 600) {
+      crownTickDirection = direction;
+      crownTickCount = 0;
+    }
+    crownTickAt = now;
+    crownTickCount += 1;
+    if (crownTickCount < CROWN_VOLUME_TICKS_PER_STEP) return;
+    crownTickCount = 0;
     const maxSteps = Math.max(1, state()?.volumeMax ?? 15);
-    const guarded = guardedCrownVolume(current, direction / maxSteps, maxSteps, props.source.volumeGuard === true, crownGuard, Date.now());
+    const guarded = guardedCrownVolume(current, direction / maxSteps, maxSteps, props.source.volumeGuard === true, crownGuard, now);
     crownGuard = guarded.state;
     void submitVolume({ source: props.source, generation, target: guarded.volume, direction });
   };
@@ -1529,6 +1558,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     pollTimer?.cancel();
     tapTimer?.cancel();
     volumeTimer?.cancel();
+    startupWorkTimer?.cancel();
     releaseOwnedPlayback();
   });
   // Round screens: while the crown capsule shows, control rows in the (rotatable) layer move off it or leave it blank.
@@ -1540,7 +1570,12 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   const dx = (row: () => { dx: number[] } | undefined, i: number) => row()?.dx[i] ?? 0, hidden = (row: () => { hidden: boolean[] } | undefined, i: number) => row()?.hidden[i] ?? false;
   const portraitVideo = createMemo(() => { const w = state()?.width ?? props.source.videoWidth ?? 0, h = state()?.height ?? props.source.videoHeight ?? 0; return w > 0 && h > 0 ? h > w : props.source.platform === "douyin"; });
   const detailCover = createMemo(() => props.source.posterUrl ? { url: props.source.posterUrl, bucket: props.source.platform === "bili" ? "bili-preview" as const : undefined, portrait: portraitVideo() } : undefined, undefined, { equals: (a, b) => a?.url === b?.url && a?.portrait === b?.portrait && a?.bucket === b?.bucket });
-  const volumePercent = () => systemVolumePercent(state()?.volumeIndex ?? Math.round((state()?.volume??0)*(state()?.volumeMax??1)),state()?.volumeMax??1);
+  const volumePercent = () => {
+    const opt = optimisticVolume(), maxSteps = Math.max(1, state()?.volumeMax ?? 15);
+    if (opt !== undefined) return systemVolumePercent(Math.round(opt.target * maxSteps), maxSteps);
+    return systemVolumePercent(state()?.volumeIndex ?? Math.round((state()?.volume??0)*(state()?.volumeMax??1)),state()?.volumeMax??1);
+  };
+  const volumeMuted = () => optimisticVolume()?.muted ?? (state()?.muted === true);
   const uiScale = () => Math.min(props.width / 233, props.height / 233), uiLeft = () => (props.width - 233) / 2, uiTop = () => (props.height - 233) / 2;
   const errorWidth=()=>Math.max(170,props.width-62);
   const errorLines=createMemo(()=>measuredLines(props.onReload?error():'播放失败',errorWidth()-16,text=>getOps().measureText(text,0),3));
@@ -1592,7 +1627,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
       <PlayerButton left={47.5 + dx(bottomRow, 0)} hidden={hidden(bottomRow, 0)} top={186} size={44} icon="rewind" iconSize={24} enabled={props.active && !detailShown() && prepared()} onPress={() => void seekTo(-4000)} onHold={elapsed => void seekTo(seekHoldStep(elapsed, -1))} /><PlayerButton left={91.5 + dx(bottomRow, 1)} hidden={hidden(bottomRow, 1)} top={183} size={50} icon={state()?.state === "playing" ? "pause" : "play"} iconSize={28} enabled={props.active && !detailShown() && prepared()} onPress={() => void toggle()} /><PlayerButton left={141.5 + dx(bottomRow, 2)} hidden={hidden(bottomRow, 2)} top={186} size={44} icon="forward" iconSize={24} enabled={props.active && !detailShown() && prepared()} onPress={() => void seekTo(4000)} onHold={elapsed => void seekTo(seekHoldStep(elapsed, 1))} />
     </View></Show>
     <Show when={props.active && controlsVisible() && !error() && !networkPrompt() && !detailShown() && !(props.round && volumeVisible())}><PlayerDetailArrow left={uiLeft()} top={uiTop()} scale={uiScale()} rotation={displayRotation()} round={props.round} onOpen={() => { if (canOpenDetail()) slide.open(); }} /></Show>
-    <Show when={volumeVisible() && props.round && !detailShown()}><VolumeArcCapsule width={props.width} height={props.height} percent={volumePercent()} muted={state()?.muted === true} /></Show>
+    <Show when={volumeVisible() && props.round && !detailShown()}><VolumeArcCapsule width={props.width} height={props.height} percent={volumePercent()} muted={volumeMuted()} /></Show>
     <Show when={detailShown()}><View class="absolute overflow-hidden" style={{
       insetL: detailViewport().x, insetT: detailViewport().y - top(), width: detailViewport().width,
       height: detailViewport().height, radius: detailViewport().radius,

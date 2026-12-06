@@ -69,11 +69,17 @@ export function volumeArcOutline(layout: VolumeArcLayout, rotateDeg = 0, stepDeg
   return points;
 }
 
+const extentCache = new Map<string, { minX: number; maxX: number } | undefined>();
+
 /** Horizontal extent of the capsule within the band y0..y1, or undefined when it does not reach the band. */
 export function volumeArcExtent(layout: VolumeArcLayout, y0: number, y1: number, rotateDeg = 0): { minX: number; maxX: number } | undefined {
+  const key = `${layout.side}:${layout.radius}:${layout.thickness}:${layout.startDeg}:${layout.endDeg}:${y0}:${y1}:${rotateDeg}`;
+  if (extentCache.has(key)) return extentCache.get(key);
   let minX = Infinity, maxX = -Infinity;
   for (const p of volumeArcOutline(layout, rotateDeg)) if (p.y >= y0 && p.y <= y1) { minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); }
-  return minX <= maxX ? { minX, maxX } : undefined;
+  const result = minX <= maxX ? { minX, maxX } : undefined;
+  if (extentCache.size < 128) extentCache.set(key, result);
+  return result;
 }
 
 /** Icons of a horizontal control row, as icon rects (not hit boxes). */
