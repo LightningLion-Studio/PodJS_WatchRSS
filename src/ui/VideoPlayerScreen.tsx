@@ -10,6 +10,8 @@ import {VideoReloadPolicy,VideoBufferedStallWait,videoSourceExpired} from './vid
 import {PlayerLoadingIndicator,PlayerSpinner} from './PlayerLoadingIndicator.tsx';
 import {playbackWork} from '../core/playback-work';
 import {PlayerAnimationDiagnostics} from './player-animation-diagnostics.ts';
+import {LogUploadController,type LogUploadState} from '../logs/upload.ts';
+import {createHostLogUploadOptions} from '../logs/host.ts';
 import {playerFailureCode,playerFailureFields,formatPlayerFailure,closedPlayerState,videoResourceUnavailable} from '../media/player-errors.ts';
 import type {FailureStage} from '@podjs/framework/benchmark';
 import {benchmark,type VideoBenchmarkAction} from '@podjs/framework/benchmark';
@@ -38,7 +40,7 @@ import { onFrame } from "@pocketjs/framework/lifecycle";
 import { hasCapability, lifecycle, onLifecycleChange, normalizedRelativeAxisStep } from "@podjs/framework/watch";
 import * as videoServices from '@podjs/framework/services';
 import { video, onVideoStateChanged, onVideoAudioChanged, onVideoFirstFrame, delay, type HostOperation, type VideoPrepare, type VideoBounds, type VideoState } from "@podjs/framework/services";
-import { formatPlayerTime, systemVolumePercent, holdStepCount, guardedCrownVolume, nextScaleMode, playerPanRange, progressWidth, seekHoldStep, type CrownVolumeGuardState, type PlayerScaleMode } from "./video-player.ts";
+import { formatPlayerTime, systemVolumePercent, holdStepCount, guardedCrownVolume, nextScaleMode, playerPanRange, progressWidth, seekHoldStep, errorPanelHeight, type CrownVolumeGuardState, type PlayerScaleMode } from "./video-player.ts";
 import { DouyinVideoSessionPool, douyinPagerDelta, douyinPagerReleaseVelocity, douyinPagerProgress, douyinPagerSettleDuration, douyinPagerSettleProgress, shouldFallbackFromVideoSessions, shouldSettleDouyinPager, shouldUseDouyinVideoSessions, type DouyinPagerDirection, type DouyinPreparedSource } from "./douyin/video-sessions.ts";
 import { RemoteImage } from "./RemoteImage.tsx";
 import { createHoldPress } from "./hold-press.ts";
@@ -109,6 +111,12 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   const pauseOnDetail = () => douyinPlayer() && props.pauseOnDetail !== false;
   const controlsCoverRoute = () => douyinPlayer() && props.coveredByDouyinControls === true;
   const [state, setState] = createSignal<ExtendedVideoState | null>(null), [error, setError] = createSignal("");
+  const [reportState,setReportState]=createSignal<LogUploadState|null>(null);
+  let reportController:LogUploadController|undefined;
+  const startReport=()=>{if(reportController)return;reportController=new LogUploadController(createHostLogUploadOptions(),setReportState);void reportController.start(true);};
+  const retryReport=()=>{reportController?.dispose();reportController=undefined;setReportState(null);startReport();};
+  const reportCode=()=>{const current=reportState();return current?.phase==='success'?current.receipt.code.split('').join(' '):'';};
+  onCleanup(()=>reportController?.dispose());
   createEffect(()=>{if(props.active&&workForeground()&&!error()){const release=playbackWork.hold();onCleanup(release);}});
   const playbackActive=createMemo(()=>props.active&&state()?.state==='playing'&&!state()?.isBuffering&&!error());
   createEffect(()=>{
@@ -1545,7 +1553,9 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   const errorWidth=()=>Math.max(170,props.width-62);
   const errorLines=createMemo(()=>measuredLines(props.onReload?error():'播放失败',errorWidth()-16,text=>getOps().measureText(text,0),3));
   const errorTextHeight=()=>Math.max(1,errorLines().length)*14;
-  const errorHeight=()=>errorTextHeight()+14+32;
+  const reportTextHeight=()=>reportState()?.phase==='success'?28:14;
+  const reportTop=()=>errorTextHeight()+14+32+6;
+  const errorHeight=()=>errorPanelHeight(errorLines().length,reportState()?.phase==='success'?2:1);
   const buffering = () => state()?.state === "buffering" || state()?.buffered === false || state()?.isBuffering === true;
   const prepared = () => ready() && !!state()?.durationMs;
   // The resume cover bridges a released decoder. Ordinary pager previews
@@ -1576,6 +1586,25 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
       <Show when={props.active && error() && !networkPrompt()}><View class="absolute rounded-[24] bg-[#000000cc]" style={{insetL:(props.width-errorWidth())/2,insetT:(props.height-errorHeight())/2,width:errorWidth(),height:errorHeight()}}>
         <Text class="absolute text-xs text-[#b6b6b6] text-center" style={{insetL:8,insetT:0,width:errorWidth()-16,height:errorTextHeight(),lineHeight:14}}>{errorLines().join('\n')}</Text>
         <View class="absolute rounded-[16] bg-[#2a2a2a] items-center justify-center active:scale-96" style={{insetL:(errorWidth()-72)/2,insetT:errorTextHeight()+14,width:72,height:32}} onPress={() => void retry()} focusable><Text class="text-xs text-white">重试</Text></View>
+        <Show when={reportState()===null} fallback={
+          <Show when={reportState()!.phase!=='success'} fallback={
+            <View class="absolute flex-col items-center" style={{insetL:8,insetT:reportTop(),width:errorWidth()-16,height:reportTextHeight()}}>
+              <Text class="text-[11px] text-[#b6b6b6]" style={{height:14,lineHeight:14}}>排查码 {reportCode()}</Text>
+              <Text class="text-[10px] text-[#8a8a8a]" style={{height:14,lineHeight:14}}>24 小时内有效</Text>
+            </View>
+          }>
+            <View focusable accessibilityRole="button" onPress={() => {if(reportState()!.phase==='uploading'||reportState()!.phase==='encrypting'||reportState()!.phase==='loading')return;retryReport();}} class="absolute items-center justify-center" style={{insetL:8,insetT:reportTop(),width:errorWidth()-16,height:reportTextHeight()}}>
+              <Text class="text-[11px] text-[#b6b6b6] text-center" style={{height:reportTextHeight(),lineHeight:14}}>
+                {reportState()!.phase==='uploading'||reportState()!.phase==='encrypting'||reportState()!.phase==='loading'?'正在上传…':'上传失败，点此重试'}
+              </Text>
+            </View>
+          </Show>
+        }>
+          <View focusable accessibilityRole="checkbox" accessibilityState={{checked:false}} accessibilityLabel="同意上传诊断日志" onPress={startReport} class="absolute flex-row items-center justify-center gap-[6]" style={{insetL:8,insetT:reportTop(),width:errorWidth()-16,height:reportTextHeight()}}>
+            <View class="w-[14] h-[14] rounded-[2] border-2 border-[#b6b6b6]" />
+            <Text class="text-[11px] text-[#b6b6b6]">同意上传诊断日志</Text>
+          </View>
+        </Show>
       </View></Show>
       <Show when={volumeVisible() && !props.round}><View class="absolute left-[72] right-[72] h-[50] rounded-[25] bg-[#111111dd] items-center justify-center" style={{ insetT: (props.height - 51) / 2 }}><Text class="text-[21px] leading-[26] text-white">{volumePercent()}%</Text></View></Show>
       <Show when={(props.round || !volumeVisible()) && loopHint()}>{hint => <View class="absolute left-[52] right-[52] h-[50] rounded-[25] bg-[#111111dd] items-center justify-center" style={{ insetT: (props.height - 51) / 2 }}><Text class="text-base leading-[20] text-white">{hint()}</Text></View>}</Show>

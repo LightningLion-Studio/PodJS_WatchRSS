@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatPlayerTime, guardedCrownVolume, nextScaleMode, playerPanRange, playerScale, progressWidth, seekHoldStep } from "../src/ui/video-player.ts";
+import { centeredRectFitsCircle, errorPanelHeight, formatPlayerTime, guardedCrownVolume, nextScaleMode, playerPanRange, playerScale, progressWidth, seekHoldStep } from "../src/ui/video-player.ts";
 
 describe("video player helpers", () => {
   test("cycles the Android scale modes", () => {
@@ -29,6 +29,13 @@ describe("video player helpers", () => {
     expect(playerPanRange("expanded", 233, 233, 1920, 1080)).toEqual({ axis: "x", range: expect.any(Number) });
     expect(playerPanRange("standard", 233, 233, 1080, 1920)).toEqual({ axis: "y", range: 0 });
     expect(playerPanRange("expanded", 233, 233, 1920, 1080, 90).axis).toBe("y");
+  });
+  test("keeps the expanded upload receipt panel inside the round watch face", () => {
+    const width = Math.max(170, 233 - 62);
+    const height = errorPanelHeight(3, 2);
+    expect(height).toBe(122);
+    expect(centeredRectFitsCircle(233, 233, width, height)).toBe(true);
+    expect(centeredRectFitsCircle(233, 233, width, height + 40)).toBe(false);
   });
   test("caps the first continuous crown raise from low volume", () => {
     const first = guardedCrownVolume(.1, .3, 16, true, { lastEventMs: Number.NEGATIVE_INFINITY }, 1_000);

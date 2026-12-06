@@ -17,6 +17,17 @@ export function seekHoldStep(elapsedMs: number, direction: -1 | 1): number {
   return Math.min(60_000, Math.round(4_000 * multiplier)) * direction;
 }
 
+/** Error panel includes one consent/status row below the playback retry pill. */
+export function errorPanelHeight(titleLines: number, reportLines: number): number {
+  return Math.max(1, titleLines) * 14 + 14 + 32 + 6 + Math.max(1, reportLines) * 14;
+}
+
+/** True when every corner of a centered rectangle stays inside a round viewport. */
+export function centeredRectFitsCircle(viewportWidth: number, viewportHeight: number, rectWidth: number, rectHeight: number): boolean {
+  if (viewportWidth <= 0 || viewportHeight <= 0 || rectWidth < 0 || rectHeight < 0) return false;
+  return Math.hypot(rectWidth / 2, rectHeight / 2) <= Math.min(viewportWidth, viewportHeight) / 2;
+}
+
 /** Discrete steps for one hold tick: 1 at first, growing exactly like seekHoldStep (×1.35 per second). */
 export function holdStepCount(elapsedMs: number): number {
   return Math.max(1, Math.round(seekHoldStep(elapsedMs, 1) / seekHoldStep(0, 1)));
