@@ -395,6 +395,31 @@ test('the foreground service uses v2, active v3, and authenticated rollback with
   } finally { sql.close(); }
 });
 
+test('foreground service treats Sync v3 HTTP 400 invalid_request as terminal without a 30s retry loop', async () => {
+  const f = await cloudFixture(), sql = new Database();
+  try {
+    const store = new WatchSyncV3Store(database(sql), 'service-400', cipher, async () => { throw Error('unexpected body'); });
+    const api = new SyncV3Http({request: async req => {
+      const path = req.url.split('/v3')[1];
+      if (path === '/status') return {status:200,headers:{},body:utf8(canonical({...status,migrationState:'v3_ready',libraryId:id}))};
+      return {status:400,headers:{},body:utf8(canonical({error:{code:'invalid_request',message:'bad request'}}))};
+    }}, 'https://sync.example', async () => ({token:'test',deviceId:'watch'}));
+    const service = new WatchCloudSyncService({
+      primaryV2:true, open:async()=>({...f.session,syncV3:{
+        route:()=>routeWatchSync(ctx,api,store),store,
+        sync: async meta => { await new SyncV3Pull(ctx,api,store).pull(meta); },
+      }}),
+      exclusive:work=>work(), network:async()=>f.network,hash:snapshotCrypto.sha256,uuid:async()=>id,
+    },enabled);
+    const result = await service.syncNowResult();
+    expect(result.ok).toBe(false);
+    expect(result.retryable).toBe(false);
+    expect(result.retryAtMillis).toBeUndefined();
+    expect(service.status).toMatchObject({phase:'error',retryable:false});
+    expect(service.status.retryAtMillis).toBeUndefined();
+  } finally { sql.close(); }
+});
+
 test('server-elected metadata driver imports a legacy pointer and compressed reading state without uploading book bytes', async () => {
   const carrier = 'a'.repeat(32), bookId = 'b'.repeat(64), sourceHash = 'c'.repeat(64);
   const sequence: Entity[] = [];

@@ -175,6 +175,7 @@ export class SyncV3Http {
   private readonly reportedCorrupt = new Map<string, number>();
   private a?: string;
   private l?: string | null;
+  private maxBytesSupported = true;
   constructor(private readonly t: HttpTransport, baseUrl: string,
     private readonly cr: () => Promise<Credential>, private readonly n: () => number = Date.now) {
     const origin = baseUrl.replace(/\/+$/, '');
@@ -246,17 +247,35 @@ export class SyncV3Http {
     return reply;
   }
   provision() { return this.json<Provision>('POST', '/provision', {}); }
-  bootstrap(cursor?: string, snapshotSeq?: string, libraryId?: string, maxBytes = defaultBootstrapMaxBytes) {
+  async bootstrap(cursor?: string, snapshotSeq?: string, libraryId?: string, maxBytes = defaultBootstrapMaxBytes) {
     if ((cursor !== undefined) !== (snapshotSeq !== undefined) ||
         (snapshotSeq !== undefined && !isDecimal(snapshotSeq)) || !posInt(maxBytes)) throw badReq();
-    return this.json<{libraryId: string; snapshotSeq: string; hasMore: boolean; nextCursor: string | null; entities: Entity[]}>(
-      'GET', `/bootstrap?limit=${defaultBootstrapLimit}&maxBytes=${maxBytes}` +
-        (cursor ? '&cursor=' + encodeURIComponent(cursor) + '&snapshotSeq=' + snapshotSeq : ''), undefined, libraryId);
+    const suffix = cursor ? '&cursor=' + encodeURIComponent(cursor) + '&snapshotSeq=' + snapshotSeq : '';
+    const send = (withMaxBytes: boolean) =>
+      this.json<{libraryId: string; snapshotSeq: string; hasMore: boolean; nextCursor: string | null; entities: Entity[]}>(
+        'GET', `/bootstrap?limit=${defaultBootstrapLimit}${withMaxBytes ? `&maxBytes=${maxBytes}` : ''}${suffix}`, undefined, libraryId);
+    if (!this.maxBytesSupported) return send(false);
+    try { return await send(true); } catch (error) {
+      if (error instanceof SyncV3Error && error.status === 400 && error.code === 'invalid_request') {
+        this.maxBytesSupported = false;
+        return send(false);
+      }
+      throw error;
+    }
   }
-  updates(after: string, libraryId?: string, maxBytes = defaultUpdatesMaxBytes) {
+  async updates(after: string, libraryId?: string, maxBytes = defaultUpdatesMaxBytes) {
     if (!isDecimal(after) || !posInt(maxBytes)) throw badReq();
-    return this.json<{libraryId: string; headSeq: string; hasMore: boolean; nextAfter: string; ops: (Entity & {seq: string})[]}>(
-      'GET', `/updates?limit=${defaultUpdatesLimit}&maxBytes=${maxBytes}&after=` + after, undefined, libraryId);
+    const send = (withMaxBytes: boolean) =>
+      this.json<{libraryId: string; headSeq: string; hasMore: boolean; nextAfter: string; ops: (Entity & {seq: string})[]}>(
+        'GET', `/updates?limit=${defaultUpdatesLimit}${withMaxBytes ? `&maxBytes=${maxBytes}` : ''}&after=${after}`, undefined, libraryId);
+    if (!this.maxBytesSupported) return send(false);
+    try { return await send(true); } catch (error) {
+      if (error instanceof SyncV3Error && error.status === 400 && error.code === 'invalid_request') {
+        this.maxBytesSupported = false;
+        return send(false);
+      }
+      throw error;
+    }
   }
   protected postOps(path: '/ops' | '/migration/import', ops: Op[], libraryId?: string) {
     if (splitOps(ops).length !== 1) throw Error('invalid_op_batch');

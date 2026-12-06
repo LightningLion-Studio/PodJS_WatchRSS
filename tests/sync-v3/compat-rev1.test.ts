@@ -168,3 +168,27 @@ test('K7 migrated channel and bookmark read key 1 in a rotated key ring', async 
   expect(ids).toEqual(['8fbc363294b17607e8bbd00cf119ccad','b4815d0fa2357ab908694782dff98786']);
   expect(versions).toEqual([1,1,1]);
 });
+
+test('SyncV3Http omits maxBytes and retries once when an older backend rejects maxBytes with 400 invalid_request', async () => {
+  const urls: string[] = [];
+  const api = new SyncV3Http({request: async req => {
+    urls.push(req.url);
+    if (req.url.includes('maxBytes=')) {
+      return {status: 400, headers: {}, body: utf8(canonical({error: {code: 'invalid_request', message: 'unknown field maxBytes'}}))};
+    }
+    if (req.url.includes('/bootstrap')) {
+      return {status: 200, headers: {}, body: utf8(canonical({libraryId: account, snapshotSeq: '10', hasMore: false, nextCursor: null, entities: []}))};
+    }
+    return {status: 200, headers: {}, body: utf8(canonical({libraryId: account, headSeq: '12', hasMore: false, nextAfter: '12', ops: []}))};
+  }}, 'https://api.example.com', async () => ({token: 'token', deviceId: 'watch'}));
+
+  const upd = await api.updates('10', account);
+  expect(upd.nextAfter).toBe('12');
+  const boot = await api.bootstrap(undefined, undefined, account);
+  expect(boot.snapshotSeq).toBe('10');
+  expect(urls).toEqual([
+    'https://api.example.com/functions/v1/sync/v3/updates?limit=100&maxBytes=262144&after=10',
+    'https://api.example.com/functions/v1/sync/v3/updates?limit=100&after=10',
+    'https://api.example.com/functions/v1/sync/v3/bootstrap?limit=200',
+  ]);
+});
