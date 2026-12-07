@@ -44,6 +44,12 @@ const S_INS = 'INSERT INTO ';
 const S_OC = ' ON CONFLICT(';
 const S_DO = ') DO UPDATE SET ';
 
+const bookmarkProjectionKey = (p: Payload, starred: boolean, clock: number) =>
+  canonical([str(p.url), starred, !!p.readLater, clock]);
+const bookmarkPayload = (local: Payload, prior?: Payload): Payload => prior ? {...local,
+  highlights:prior.highlights ?? [],deletedHighlightIds:prior.deletedHighlightIds ?? [],
+  bodyManifestCid:prior.bodyManifestCid ?? null} : local;
+
 export class WatchV3Business {
   private t = new Map<string, Record<string,number>>();
   private readonly l: string;
@@ -183,10 +189,40 @@ export class WatchV3Business {
       }
       for (const row of pending.values()) { localDirty.add(row.id); yield row; }
     }
-    for await (const intent of businessIntents(this.cx,this.dv,local(),false))
+    let bookmarkProjections: Map<string, Row | null> | undefined;
+    for await (const intent of businessIntents(this.cx,this.dv,local(),false)) {
+      const p = intent.payload;
+      // The native phone-imports container marks every article independent
+      // and can derive a different article ID from the original bookmark.
+      // Match the projected save registers before treating it as a Watch edit.
+      if (!adopting && previous?.epoch === basis.epoch && intent.entityType === 'bookmark' &&
+          p.independent && !p.deleted && !localDirty.has(str(p.articleId)) && p.url) {
+        bookmarkProjections ??= await this.bookmarkProjections();
+        const projection = bookmarkProjections.get(bookmarkProjectionKey(p, !!p.starred, num(p.savedAtMs)));
+        if (projection) {
+          const prior = projection.envelope.entityId === intent.entityId ? projection : undefined;
+          const pending = await this.st.intent('bookmark',intent.entityId);
+          if (pending?.expectedVersion === (prior?.envelope.revision ?? '0') &&
+              canonical({...pending.payload,updatedHlc:p.updatedHlc}) === canonical(bookmarkPayload(p,prior?.payload)))
+            await this.st.discardUnpreparedIntent(pending,basis);
+          continue;
+        }
+      }
       await this.ci(intent,basis,localDirty,adopting);
+    }
     await this.st.markAdopted(this.l,basis);
     return basis;
+  }
+
+  private async bookmarkProjections() {
+    const result = new Map<string, Row | null>();
+    for await (const row of this.st.businessRows('bookmark')) {
+      const {envelope,payload:p} = row;
+      if (envelope.deleted || !p.url) continue;
+      const key = bookmarkProjectionKey(p, !!(p.starred || p.independent), millis(p.updatedHlc ?? envelope.hlc));
+      result.set(key,result.has(key) ? null : row);
+    }
+    return result;
   }
 
   private async ci(local: Intent, basis: BusinessRevision, dirty: Set<string>, adopting: boolean) {
@@ -240,8 +276,7 @@ export class WatchV3Business {
       case 'bookmark':
         if (prior && ['starred','readLater','independent','deleted'].every(key=>!!prior[key]===!!p[key])) return;
         if (prior && str(prior.updatedHlc) >= str(p.updatedHlc)) return;
-        next.payload = {...p, ...(prior ? {highlights:prior.highlights ?? [],deletedHighlightIds:prior.deletedHighlightIds ?? [],
-          bodyManifestCid:prior.bodyManifestCid ?? null} : {})};
+        next.payload = bookmarkPayload(p,prior);
         next = {...next,...await this.rf(next)};
         break;
       case 'channel_cursor':

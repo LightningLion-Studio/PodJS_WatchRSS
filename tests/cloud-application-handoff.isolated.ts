@@ -20,6 +20,7 @@ const store=new WatchAccountStore({
  get:key=>accounts.get(key)??null,set:(key,value)=>{accounts.set(key,value);},remove:key=>{accounts.delete(key);},
 });
 let faultFor:string|undefined,faults=0;
+const libraryChanges:(string|undefined)[]=[];
 const manualCalls:{scope?:string;account:string|undefined;token:string|undefined}[]=[];
 mock.module('@podjs/framework/watch',()=>({lifecycle:()=>life,onLifecycleChange:(fn:any)=>{lifecycleListeners.add(fn);return()=>lifecycleListeners.delete(fn);}}));
 mock.module('@podjs/framework/services',()=>({fileChunks:{readBytes:async()=>{throw Error('Unexpected archived book read');}},
@@ -36,7 +37,7 @@ mock.module('../src/cloud/host.ts',()=>({initializeCloudHost:async()=>true}));
 mock.module('../src/cloud/gate.ts',()=>({cloudGate:{allowed:true,require(){}}}));
 mock.module('../src/llm/runtime.ts',()=>({summaryAccountStore:store}));
 mock.module('../src/core/library-mutations.ts',()=>({subscribeLibraryMutations:()=>()=>{}}));
-mock.module('../src/services.ts',()=>({getLibrarySyncRepository:async()=>({}),notifyNotesChanged(){},notifyLibraryChanged(){},services:{subscribeChannel:()=>()=>{}}}));
+mock.module('../src/services.ts',()=>({getLibrarySyncRepository:async()=>({}),notifyNotesChanged(){},notifyLibraryChanged(origin?:string){libraryChanges.push(origin);},services:{subscribeChannel:()=>()=>{}}}));
 let cloudStatus:()=>AccountCloudStatus|undefined=()=>undefined;
 mock.module('../src/cloud/status.ts',()=>({connectCloudAccountStatus:(read:typeof cloudStatus)=>{cloudStatus=read;return()=>{cloudStatus=()=>undefined;};},notifyCloudAccountStatus(){}}));
 mock.module('../src/cloud/runtime.ts',()=>({createCloudRuntime:(...args:any[])=>({
@@ -112,5 +113,20 @@ for(const retry of ['credential event','manual request'])test('an account switch
   expect(await manual).toMatchObject({ok:true});
   expect(secure.has(MANUAL_INTENT_KEY)).toBe(false);
   expect(cloudStatus()?.accountRevision).toBe(generation);
+ }finally{stopApplicationCloudSync();await flush();}
+});
+
+
+test('account readiness invalidates the Home shelf without a completed sync',async()=>{
+ accounts.clear();secure.clear();libraryChanges.length=0;
+ life='active';display={interactive:true,resumed:true};
+ await store.save({...account,userId:'8ee4dc9a-6f28-447d-9734-f003bdc5a266'});
+ const app=startApplicationCloudSync();
+ try{
+  await app.ready;await flush();
+  expect(libraryChanges).toContain('remote');
+  libraryChanges.length=0;
+  await store.clear();await flush();
+  expect(libraryChanges).toContain('remote');
  }finally{stopApplicationCloudSync();await flush();}
 });

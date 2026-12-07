@@ -8,7 +8,7 @@ import type {LocalCipher} from './store';
 export const LOCAL_SEAL_LIMIT=768*1024;
 /** Reuses the approved host's AES-GCM API for LOCAL storage only. Its generated
  * nonce is outside AAD; this is never the v2 sealed-object wire operation. */
-export function localProjectionCipher(host:CloudHostRequest,accountScope:string):LocalCipher {
+export function localProjectionCipher(host:CloudHostRequest,accountScope:string,encode:(value:unknown)=>Uint8Array=jsonBytes):LocalCipher {
  const keyName='watchrss.syncv2.local-key.'+digest(accountScope);
  let pending:Promise<string>|undefined;
  const key=(create:boolean)=>pending??=(async()=>{
@@ -26,7 +26,7 @@ export function localProjectionCipher(host:CloudHostRequest,accountScope:string)
  return {
   blocks,
   async nativeKey(){return {keyBase64:await key(false),aadJson:true};},
-  async seal(aad,value){const input=jsonBytes(value);if(input.length>LOCAL_SEAL_LIMIT)throw Error('object_too_large');if(input.length>CHUNKED_AEAD_BLOCK_BYTES)return sealChunked(blocks,jsonBytes(aad),input);const out=await host<{nonceBase64:string;ciphertextBase64:string}>('crypto.aesGcmEncrypt',{keyBase64:await key(true),aadBase64:encodeBase64(jsonBytes(aad)),dataBase64:encodeBase64(input)});return canonical(out);},
+  async seal(aad,value){const input=encode(value);if(input.length>LOCAL_SEAL_LIMIT)throw Error('object_too_large');if(input.length>CHUNKED_AEAD_BLOCK_BYTES)return sealChunked(blocks,jsonBytes(aad),input);const out=await host<{nonceBase64:string;ciphertextBase64:string}>('crypto.aesGcmEncrypt',{keyBase64:await key(true),aadBase64:encodeBase64(jsonBytes(aad)),dataBase64:encodeBase64(input)});return canonical(out);},
   async open(aad,sealed){if(isChunkedEnvelope(sealed))return parseCanonicalJson(await openChunked(reader,jsonBytes(aad),sealed,LOCAL_SEAL_LIMIT));const value=JSON.parse(sealed),out=await host<{dataBase64:string}>('crypto.aesGcmDecrypt',{keyBase64:await key(false),aadBase64:encodeBase64(jsonBytes(aad)),nonceBase64:value.nonceBase64,ciphertextBase64:value.ciphertextBase64});return parseCanonicalJson(decodeBase64(out.dataBase64));},
  };
 }

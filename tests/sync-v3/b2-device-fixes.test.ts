@@ -1,5 +1,6 @@
 import {Database} from 'bun:sqlite';
 import {expect, test} from 'bun:test';
+import {decodeBase64, encodeBase64} from '@podjs/framework/bytes';
 import {hex, unhex} from '@podjs/framework/crypto';
 import {BookSyncActions} from '../../src/books/actions';
 import {bookFingerprint, bookId as makeBookId, chapterHash, mergeBookReading, type BookReading, type BookState} from '../../src/books/protocol';
@@ -14,19 +15,20 @@ import {initializeMemoSchema} from '../../src/notes/schema';
 import {readReaderBody} from '../../src/reader/body-state';
 import {ImportedTextStore} from '../../src/reader/imported-text';
 import {deviceOrder} from '../../src/sync/saved-state';
+import {stableArticleId} from '../../src/sync/local-manifest';
 import {installBusinessRevision} from '../../src/sync-v2/business-revision';
 import {WatchBlockCache} from '../../src/sync-v3/block-cache';
-import {watchHlc} from '../../src/sync-v3/business-model';
+import {businessIntents, watchHlc} from '../../src/sync-v3/business-model';
 import {WatchV3Business} from '../../src/sync-v3/business-sync';
 import {createSyncV3ReaderKeyResolver, readSyncV3PendingBookChapter, WatchV3Books} from '../../src/sync-v3/book-reader';
 import {mergeBookShelf} from '../../src/sync-v3/book-shelf';
 import {encodeCatalogPage} from '../../src/sync-v3/catalog';
-import {canonical, concat, context, randomOp, sealOp, utf8} from '../../src/sync-v3/crypto';
+import {canonical, concat, context, naturalId, randomOp, sealOp, utf8} from '../../src/sync-v3/crypto';
 import {SyncV3Http, type Entity, type Status} from '../../src/sync-v3/http';
 import type {BookProgress} from '../../src/sync-v3/merge';
 import {SyncV3ReaderHttp} from '../../src/sync-v3/reader-http';
 import {WatchSyncV3Store} from '../../src/sync-v3/store';
-import {syncWatchV3Business} from '../../src/sync-v3/watch-runtime';
+import {createWatchSyncV3, syncWatchV3Business} from '../../src/sync-v3/watch-runtime';
 import {blobIdentity, catalogGzip, cid, sealManifest, sealRecord, type BlobKind} from '../../src/sync-v3/wrc3';
 import {fixture as bleFixture} from '../sync/ble-v2-fixture';
 import {crypto} from './crypto-fixture';
@@ -564,5 +566,104 @@ test('P2-B-e2e: legacy body_pending=1 book chapter reads end-to-end via Sync v3 
     expect(bootstrapCount).toBe(1);
     expect(restoredCold.readerBodyState).toBeUndefined();
     expect(restoredCold.content).toBe('第1章真实正文内容');
+  } finally { f.sql.close(); }
+});
+
+
+test('an RSS refresh does not capture projected phone bookmarks as new watch saves', async () => {
+  const f = await bleFixture();
+  try {
+    await initializeMemoSchema(f.db);
+    const libraryId = '11111111-1111-4111-8111-111111111111';
+    const deviceId = 'watch';
+    const status: Status = {protocolVersion:3, accountId:ctx.accountId, libraryId, headSeq:'1',
+      retentionFloor:'0', activeKeyVersion:1, writable:true, migrationState:'v3_ready'};
+    const api = new SyncV3Http({request: async () => {throw Error('unexpected network request');}},
+      'https://sync.example', async () => ({token:'test',deviceId}));
+    const store = new WatchSyncV3Store(f.db,'capture',cipher,async()=>{throw Error('unexpected local blob');});
+    const hlc = watchHlc(200, 'phone');
+    const business = new WatchV3Business(f.db,store,ctx,api,f.repo,status,deviceId);
+    const basis = await business.capture();
+    const bookmarks = await Promise.all([false,true].map(async sameId=>{
+      const url = 'https://example.com/phone-bookmark/'+sameId;
+      const nativeId = await stableArticleId(url,f.ports.text.parseUri,f.codec);
+      const itemId = sameId ? nativeId : 'f'.repeat(64);
+      const bookmarkId = await naturalId(ctx,'bookmark','\n'+itemId);
+      const routing = await randomOp(ctx,{entityType:'bookmark',entityId:bookmarkId,keyVersion:1,hlc});
+      return {envelope:{...routing,revision:'1',lastSeq:'1',deleted:false,ciphertext:''},
+        payload:{bookmarkId,channelId:null,itemId,articleId:itemId,url,title:'Phone bookmark',publishedAtMs:100,
+          starred:true,readLater:false,independent:false,updatedHlc:hlc,savedAtMs:200}};
+    }));
+    await store.apply(libraryId,'1',bookmarks);
+    await business.project(basis);
+    const locals = await f.db.query('SELECT id,is_saved FROM articles ORDER BY link');
+    expect(locals.map(row=>row.is_saved)).toEqual([1,1]);
+    // The previous build queued both same-ID edits and new duplicates.
+    for (const [index,local] of locals.entries()) {
+      const {articles:[article]} = await f.repo.cloudRestoreMetadata({itemIds:[Number(local.id)]},undefined,true);
+      async function* nativeArticle() {
+        yield {kind:'article' as const,id:article.articleId,value:{...article,importedAt:0},deleted:false};
+      }
+      for await (const echo of businessIntents(ctx,deviceId,nativeArticle(),false)) {
+        const sameId = echo.entityId === bookmarks[index].envelope.entityId;
+        expect(sameId).toBe(index===1);
+        const queuedHlc = watchHlc(300,deviceId);
+        await store.queue({...echo,expectedVersion:sameId?'1':'0',hlc:queuedHlc,payload:{...echo.payload,updatedHlc:queuedHlc}});
+      }
+    }
+    await f.db.execute("INSERT INTO channels(id,url,title,created_at) VALUES(50,'https://example.org/feed','RSS',1)");
+    await f.db.transaction(Array.from({length:128},(_,index)=>({
+      sql:'INSERT INTO articles(channel_id,title,link,dedup_key,fetched_at) VALUES(50,?,?,?,1)',
+      params:['RSS item','https://example.org/item/'+index,'item-'+index],
+    })));
+    await business.capture();
+    expect((await store.pending()).filter(intent=>intent.entityType==='bookmark')).toEqual([]);
+
+    await f.db.execute("INSERT INTO article_saved_states VALUES(?,'watchLater',1,400,-400)",[locals[0].id]);
+    await business.capture();
+    expect((await store.pending()).filter(intent=>intent.entityType==='bookmark')).toMatchObject([
+      {payload:{readLater:true}},
+    ]);
+  } finally { f.sql.close(); }
+});
+
+test('RSS read cursor capture seals a null-prototype map in the production outbox', async () => {
+  const f = await bleFixture();
+  try {
+    await initializeMemoSchema(f.db);
+    const deviceId = 'watch', libraryId = '11111111-1111-4111-8111-111111111111';
+    const account = {userId:ctx.accountId,backendBaseUrl:'https://sync.example',watchDeviceToken:'fixture'};
+    const localKey = encodeBase64(accountKey);
+    const host = (async (method,args) => {
+      if (method === 'sql.query') return f.db.query(args.sql as string,args.params as unknown[]);
+      if (method === 'sql.transaction') return f.db.transaction(args.statements as Parameters<typeof f.db.transaction>[0]);
+      if (method === 'secure.get') return {exists:true,value:localKey};
+      if (method === 'crypto.aesGcmEncrypt') {
+        const nonce = await crypto.random(12);
+        const bytes = await crypto.encrypt(accountKey,nonce,decodeBase64(String(args.dataBase64)),decodeBase64(String(args.aadBase64)));
+        return {nonceBase64:encodeBase64(nonce),ciphertextBase64:encodeBase64(bytes)};
+      }
+      if (method === 'crypto.aesGcmDecrypt') {
+        const bytes = await crypto.decrypt(accountKey,decodeBase64(String(args.nonceBase64)),decodeBase64(String(args.ciphertextBase64)),decodeBase64(String(args.aadBase64)));
+        return {dataBase64:encodeBase64(bytes)};
+      }
+      throw Error(method);
+    }) as import('../../src/cloud/host-primitives').CloudHostRequest;
+    const runtime = createWatchSyncV3({host,guard:{require(){}},account,deviceId,
+      session:async()=>account,key:async()=>accountKey,transport:{request:async()=>{throw Error('unexpected network request');}}});
+    const status: Status = {protocolVersion:3,accountId:ctx.accountId,libraryId,headSeq:'0',
+      retentionFloor:'0',activeKeyVersion:1,writable:true,migrationState:'v3_ready'};
+    const business = new WatchV3Business(f.db,runtime.store,ctx,runtime.api,f.repo,status,deviceId);
+    await business.capture();
+    await f.db.execute("INSERT INTO channels(id,url,title,created_at) VALUES(50,'https://example.org/feed','RSS',1)");
+    await f.db.execute("INSERT INTO articles(id,channel_id,title,link,dedup_key,fetched_at,is_read) VALUES(50,50,'read','https://example.org/item','read',1,1)");
+    await f.db.execute("INSERT INTO article_reading_state(article_id,progress,changed_at,position_bytes,position_hash) VALUES(50,1,100,0,'')");
+    const basis = await business.capture();
+    expect(await runtime.store.adoption()).toMatchObject(basis);
+    const cursor = (await runtime.store.pending()).find(intent=>intent.entityType==='channel_cursor');
+    expect(cursor?.payload.extraReadItemIds).toHaveLength(1);
+    expect(Object.values(cursor!.payload.itemStamps as Record<string,unknown>)).toEqual([
+      {read:{hlc:watchHlc(100,deviceId),v:1}},
+    ]);
   } finally { f.sql.close(); }
 });

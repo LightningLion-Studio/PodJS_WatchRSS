@@ -306,6 +306,14 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
     if (basis) await writeBusiness(this.d, basis, statements);
     else await this.d.transaction(statements);
   }
+  async discardUnpreparedIntent(intent: Intent, basis: BusinessRevision) {
+    const row = await exact(this.d,this.s,this.c,intent);
+    if (!row || row.op !== null || Number(row.shelve_attempts) !== 0) return;
+    await writeBusiness(this.d,basis,[{
+      sql: `${DEL}${T_OUTBOX}${WK} AND value=? AND op IS NULL AND shelve_attempts=0 AND legacy_blocked=0`,
+      params: [this.s,intent.entityType,intent.entityId,row.value],
+    }]);
+  }
   async pending(nowMs: number = Date.now(), appVersion: string = this.appVersion): Promise<Intent[]> {
     await this.initialize();
     const due = await this.d.query(

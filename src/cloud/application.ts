@@ -429,6 +429,7 @@ function start(){
     await handoff?.restore(false);
     if(!current())return;
     accountReady=true;
+    if(SYNC_V2_PRODUCT.syncV2&&uuidAccount.test(accountId))notifyLibraryChanged('remote');
    })().finally(()=>{
     if(accountInitialization?.task===task)accountInitialization=undefined;
    });
@@ -441,6 +442,7 @@ function start(){
    if(disposed||read!==accountRead)return;
    const changed=next!==identity;
    if(changed){
+    const hadBookShelf=accountReady&&SYNC_V2_PRODUCT.syncV2&&uuidAccount.test(accountId);
     accountGeneration=++nextAccountGeneration;
     accountReady=false;
     clearReader();
@@ -452,6 +454,7 @@ function start(){
     runtime!.service.reset();
     approvals?.reset();approver?.reset();
     syncV2Ready=undefined;clearV2Keys();
+    if(hadBookShelf)notifyLibraryChanged('remote');
    }
    const generation=accountGeneration;
    if(!changed){

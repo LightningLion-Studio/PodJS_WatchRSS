@@ -196,7 +196,7 @@ export class WatchCloudSyncService {
    this.set('error','请升级腕上RSS以继续云同步');
    return false;
   }
-  if(this.ports.primaryV2&&(this.failureStage==='sync_v2'||isTransportFailure(original)||failure==='timeout')&&failure!=='suspended'&&!isLibraryOwnerMismatch(original)){
+  if(this.ports.primaryV2&&(this.failureStage==='sync_v2'||this.failureStage==='sync_v3'||isTransportFailure(original)||failure==='timeout')&&failure!=='suspended'&&!isLibraryOwnerMismatch(original)){
    this.failV2(original,undefined,v2Chunked);
    return false;
   }
@@ -313,6 +313,7 @@ export class WatchCloudSyncService {
     return true;
    }
    if(route?.track==='v3'){
+    this.failureStage='sync_v3';
     this.value={...this.value,syncProtocol:3};
     this.set('downloading','正在同步云端资料',member);
     await s.syncV3!.sync(route.status);

@@ -1,3 +1,4 @@
+import {recordFailureDiagnostic} from './cloud/record-diagnostic';
 import {mergeBookShelf} from './sync-v3/book-shelf';
 import {openWatchV3Books,readSyncV3PendingBookChapter} from "./sync-v3/book-reader.ts";
 import {bookIdPrefix,isSyncV3Book,syncV3BookSource} from "./sync-v3/book-id.ts";
@@ -308,7 +309,7 @@ export const services: AppServices = {
     FROM channels c LEFT JOIN source_preferences p ON p.channel_id=c.id
     LEFT JOIN sync_source_states s ON s.url=c.url AND s.deleted=0
     ORDER BY c.is_pinned DESC,logical_sort_order DESC,c.created_at DESC`,[],"home.channels")).map(r => ({ id:String(r.id),title:String(r.title),url:String(r.url),description:r.description == null ? null : String(r.description),imageUrl:r.image_url == null ? null : String(r.image_url),isPinned:Boolean(Number(r.is_pinned)),sortOrder:Number(r.logical_sort_order),createdAt:Number(r.created_at),useOriginalContent:Boolean(Number(r.use_original_content)),lastFetchedAt:r.last_fetched_at == null ? null : Number(r.last_fetched_at),unreadCount:Number(r.unread_count) }));
-    const cloud=await openWatchV3Books().then(books=>books?.shelf()).catch(()=>undefined);
+    const cloud=await openWatchV3Books().then(books=>books?.shelf()).catch(error=>{appLogger.w('CloudShelf',recordFailureDiagnostic(error));return undefined;});
     return cloud?mergeBookShelf(db,local,cloud):local;
   },
   async listNovelChapters(source:string,around?:string) {

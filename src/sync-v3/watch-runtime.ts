@@ -9,7 +9,7 @@ import {watchAppVersion} from '../core/app-version';
 import {versionCode} from '../../pod.config.json';
 import {pendingV2Rows} from './v2-pending';
 import {WatchV3Business} from './business-sync';
-import {context, watchCrypto, type Context} from './crypto';
+import {canonical, context, utf8, watchCrypto, type Context} from './crypto';
 import {flushOps, SyncV3Pull, type AllowProvision} from './engine';
 import {SyncV3Error, SyncV3Http, type Status} from './http';
 import {routeWatchSync} from './round';
@@ -44,7 +44,7 @@ export function createWatchSyncV3<Api extends SyncV3Http = SyncV3Http>(options: 
   const api = new (client ?? SyncV3Http)(transport, account.backendBaseUrl, async () => ({
     token: (await check()).watchDeviceToken, deviceId, appVersionCode: versionCode, appVersion: watchAppVersion,
   }));
-  const store = new WatchSyncV3Store(projectionSql(currentHost), scope, localProjectionCipher(currentHost, 'v3:' + scope),
+  const store = new WatchSyncV3Store(projectionSql(currentHost), scope, localProjectionCipher(currentHost, 'v3:' + scope, value => utf8(canonical(value))),
     async () => { throw Error('client_blob_unavailable'); });
   const invalidate = async (error: unknown) => {
     if (error instanceof SyncV3Error && error.code === 'library_changed') await store.invalidateLegacy();
