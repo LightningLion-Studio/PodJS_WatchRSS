@@ -1,5 +1,7 @@
 import {Database} from 'bun:sqlite';
 import {expect, test} from 'bun:test';
+import {SyncV2Lifetime} from '../../src/sync-v2/lifetime';
+import {OfflineQueue} from '../../src/sync-v3/offline-queue';
 import {hex} from '@podjs/framework/crypto';
 import type {RequestLifetime} from '../../src/cloud/types';
 import {WatchV3Books} from '../../src/sync-v3/book-reader';
@@ -29,7 +31,7 @@ async function fixture(budget?: number) {
       db.transaction(() => statements.forEach(({sql, params}) => db.run(sql, (params ?? []) as string[])))();
     },
   }, {read: async path => files.get(path), writeAtomic: async (path, bytes) => { files.set(path, bytes); },
-    remove: async path => { files.delete(path); }}, 'test', budget);
+    remove: async path => { files.delete(path); }, size: async path => files.get(path)?.length}, 'test', budget);
   async function blob(name: string, kind: BlobKind, pages: Uint8Array[]) {
     const plain = concat(...pages), hash = await crypto.sha256(plain);
     const identity = await blobIdentity(ctx, 1, kind, hash);
@@ -69,7 +71,7 @@ async function fixture(budget?: number) {
     return objects.get(key)!;
   }}, cache, false);
   const prefetch = new BookPrefetch(reader);
-  return {books, hooks, calls, reader, files, cache, names, objects, prefetch, start: () => prefetch.start(async () => books), close: () => db.close()};
+  return {books, blob, hooks, calls, reader, files, cache, names, objects, prefetch, start: () => prefetch.start(async () => books), close: () => db.close()};
 }
 
 test('metadata precedes bodies and every book warms one chapter before bulk blocks', async () => {
@@ -186,4 +188,83 @@ test('a Watch directory read cancels the active prefetch request and resumes whe
     await books.startPrefetch();
     f.close();
   }
+});
+
+test('a complete offline book requires catalog, manifests, and every body chunk on disk', async () => {
+  const f = await fixture();
+  try {
+    const book = f.books[0];
+    expect(await f.reader.bookOffline(book)).toBe(false);
+    await f.reader.chapter(book, 101, () => {});
+    expect(await f.reader.bookOffline(book, 101)).toBe(true);
+    expect(await f.reader.bookOffline(book)).toBe(false);
+    const events = [0];
+    await f.reader.downloadBook(book, new SyncV2Lifetime(), value => events.push(value));
+    expect(events).toEqual([0, 2/7, 3/7, 4/7, 5/7, 6/7, 1]);
+    expect(await f.reader.bookOffline(book)).toBe(true);
+    const path = [...f.files.keys()].find(path => path.endsWith('-2.bin'))!;
+    f.files.delete(path); // The index still contains the row.
+    expect(await f.reader.bookOffline(book)).toBe(false);
+    expect(await f.reader.bookOffline(book, 101)).toBe(false);
+  } finally { f.close(); }
+});
+
+test('explicit offline download at cache capacity can reclaim unrelated bulk chunks', async () => {
+  const f = await fixture(205_000);
+  try {
+    await f.start();
+    const first = f.books[0];
+    expect(await f.reader.bookOffline(first)).toBe(false);
+    await f.reader.downloadBook(first, new SyncV2Lifetime(), () => {});
+    expect(await f.reader.bookOffline(first)).toBe(true);
+    expect(await f.reader.bookOffline(f.books[1])).toBe(false);
+  } finally { f.close(); }
+});
+
+test('explicit RSS download persists the complete body and can read it with the network down', async () => {
+  const f = await fixture();
+  try {
+    const id = await f.blob('RSS', 'rss_body', [new Uint8Array(chunkSize).fill(65), new Uint8Array([66])]);
+    const progress:number[] = [];
+    expect(await f.reader.articleOffline(id)).toBe(false);
+    await f.reader.downloadArticle(id, new SyncV2Lifetime(), p => progress.push(p));
+    expect(progress).toEqual([1/3, 2/3, 1]);
+    expect(await f.reader.articleOffline(id)).toBe(true);
+    f.hooks.fetch = async () => { throw Error('network down'); };
+    expect(concat(...await f.reader.articleBody(id)).at(-1)).toBe(66);
+  } finally { f.close(); }
+});
+
+test('explicit jobs stop bulk, yield immediately to foreground and wait for catalog sync before resuming', async () => {
+  const events: string[] = [];
+  const explicitStarted = gate(), foregroundDone = gate();
+  let bulkActive = true, attempts = 0;
+  const queue = new OfflineQueue(() => {
+    if (queue.busy && bulkActive) { events.push('bulk cancelled'); bulkActive = false; }
+    if (!queue.busy && !bulkActive) { events.push('bulk resumed'); bulkActive = true; }
+  });
+  const first = queue.enqueue(async lifetime => {
+    events.push('explicit first ' + ++attempts);
+    if (attempts !== 1) return;
+    explicitStarted.resolve();
+    await new Promise<never>((_, reject) => lifetime.onCancel(() => {
+      events.push('explicit cancelled');
+      reject(Error('cancelled'));
+    }));
+  });
+  const next = queue.enqueue(async () => { events.push('explicit second'); });
+  await explicitStarted.wait;
+  const foreground = queue.foreground(async () => {
+    events.push('foreground');
+    await foregroundDone.wait;
+  });
+  queue.setCatalogActive(true);
+  foregroundDone.resolve();
+  await foreground;
+  expect(events).toEqual(['bulk cancelled','explicit first 1','explicit cancelled','foreground']);
+  queue.setCatalogActive(false);
+  await Promise.all([first,next]);
+  await Promise.resolve();
+  expect(events).toEqual(['bulk cancelled','explicit first 1','explicit cancelled','foreground',
+    'explicit first 2','explicit second','bulk resumed']);
 });

@@ -1,3 +1,4 @@
+import {OfflineBadge, OFFLINE_BADGE_SPACE} from "./OfflineBadge.tsx";
 import {DeleteConfirmDialog} from "./DeleteConfirmDialog.tsx";
 import {isDeletableLocalContentChannel} from "../core/imported-content.ts";
 import {shareActionEnabled} from "../sharing/policy.ts";
@@ -70,7 +71,7 @@ export function RssFeedScreen(props:{width:number;height:number;title:string;act
     const indices=new Map<string,number>();
     let top=0;
     const rows=props.items.map((article,index)=>{
-      const geometry=articleGeometry.get(article,width,font,unreadIndent);
+      const geometry=articleGeometry.get(article,width,font,unreadIndent,article.offlineCandidate?OFFLINE_BADGE_SPACE:0);
       const previousRow=previous?.entries[index];
       const previousData=previousRow?.data as ArticleRowData|undefined;
       const sameData=previousData?.article===article && previousData.geometry===geometry && previousData.imageUrl===article.imageUrl;
@@ -93,8 +94,9 @@ export function RssFeedScreen(props:{width:number;height:number;title:string;act
       <Show when={image()}>{url=><RemoteImage url={url()} width={props.width-36} height={geometry().height} fit="cover" class="absolute left-[0] top-[0]"/>}</Show>
       <Show when={image()}><View class="absolute inset-0 bg-gradient-to-b from-transparent to-[#0b1211b3]"/></Show>
       <Show when={!article().read}><View class="absolute w-[7] h-[7] rounded-full bg-[#ff6026]" style={{insetL:geometry().padding,insetT:geometry().top+6}}/></Show>
-      <For each={geometry().title}>{(line,index)=><Text class="absolute text-sm leading-[18] text-[#f5f5f5]" style={{insetL:geometry().padding+(index()===0?geometry().firstIndent:0),insetR:geometry().padding,insetT:geometry().top+index()*18}}>{line}</Text>}</For>
-      <Text class={image()?"absolute text-[9px] leading-[9.9] text-[#b6b6b6cc]":"absolute text-[9px] leading-[9.9] text-[#b6b6b6b3]"} style={{insetL:geometry().padding,insetR:geometry().padding,insetT:geometry().top+2+geometry().title.length*18}}>{geometry().summary}</Text>
+      <For each={geometry().title}>{(line,index)=><Text class="absolute text-sm leading-[18] text-[#f5f5f5]" style={{insetL:geometry().padding+(index()===0?geometry().firstIndent:0),insetR:geometry().rightPadding,insetT:geometry().top+index()*18}}>{line}</Text>}</For>
+      <Text class={image()?"absolute text-[9px] leading-[9.9] text-[#b6b6b6cc]":"absolute text-[9px] leading-[9.9] text-[#b6b6b6b3]"} style={{insetL:geometry().padding,insetR:geometry().rightPadding,insetT:geometry().top+2+geometry().title.length*18}}>{geometry().summary}</Text>
+      <OfflineBadge kind="article" id={article().offlineCandidate ? id() : undefined}/>
     </SwipeCard>;
   }
   const footer=createMemo<ScrollEntry[]>(()=>[

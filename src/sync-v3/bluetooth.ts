@@ -35,16 +35,19 @@ export function decodeHeader(header: Uint8Array, strictControl = false) {
       size <= 36 + maxRecordSize || type === FrameType.Ack && size === 16)) throw Error('invalid_wrb3');
   return {type, flags: header[5], streamId: data.getUint16(6), size, crc: data.getUint32(12)};
 }
+export type CacheWriteGuard = (() => void) & {canEvict?: (path: string) => boolean};
+
 export interface BlockCache {
   manifests?: {
     has(cid: string): Promise<boolean>;
     get(cid: string): Promise<Uint8Array | undefined>;
-    put(cid: string, wire: Uint8Array, background?: () => void): Promise<void>;
+    put(cid: string, wire: Uint8Array, background?: CacheWriteGuard): Promise<void>;
   };
   has(blobId: string, index: number): Promise<boolean>;
+  hasAll?(blobId: string, range: [number, number]): Promise<boolean>;
   hasMany?(blobId: string, range: [number, number]): Promise<Set<number>>;
   get(blobId: string, index: number): Promise<Uint8Array | undefined>;
-  put(blobId: string, index: number, wire: Uint8Array, background?: () => void): Promise<void>;
+  put(blobId: string, index: number, wire: Uint8Array, background?: CacheWriteGuard): Promise<void>;
   remove(blobId: string, index: number): Promise<void>;
 }
 type FrameIO = {read(maxBytes: number, timeoutMs: number): Promise<Uint8Array | null>;

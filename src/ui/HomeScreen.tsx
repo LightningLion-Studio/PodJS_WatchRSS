@@ -1,3 +1,5 @@
+import {OfflineBadge, OFFLINE_BADGE_SPACE} from "./OfflineBadge.tsx";
+import {isSyncV3Book} from "../sync-v3/book-id.ts";
 import {idleHit} from '../diagnostics/idle-counters';
 import { For, Show, createMemo, createSignal } from "solid-js";
 import { Text, View } from "@pocketjs/framework/components";
@@ -83,8 +85,8 @@ export default function HomeScreen(props: HomeScreenProps) {idleHit(3);
   // Native HomeDefaultItem: 14dp start / 6dp end / 14.5dp vertical padding, title maxLines 1,
   // summary maxLines 2 (one Text, "\n"-separated), unread dot 6dp after a 4dp gap, offset -4dp.
   const cardWidth = () => props.width - 36;
-  const card = (opts: {title: string; summary: string; onPress?: () => void; summaryLines: 1 | 2; pinned?: boolean; titleSize: 16 | 17; dot?: boolean}): ScrollEntry => {
-    const columnWidth = cardWidth() - 14 - 6 - (opts.dot ? 10 : 0);
+  const card = (opts: {title: string; summary: string; onPress?: () => void; summaryLines: 1 | 2; pinned?: boolean; titleSize: 16 | 17; dot?: boolean; offlineBook?: string}): ScrollEntry => {
+    const columnWidth = cardWidth() - 14 - 6 - (opts.dot ? 10 : 0) - (opts.offlineBook ? OFFLINE_BADGE_SPACE : 0);
     const titleSlot = opts.titleSize === 16 ? 2 : 22;
     const height = 14.5 * 2 + 19 + 17 * opts.summaryLines;
     return {height, render: () => {
@@ -96,13 +98,14 @@ export default function HomeScreen(props: HomeScreenProps) {idleHit(3);
       class={opts.pinned ? "absolute inset-0 rounded-[16] bg-[#23272a]" : "absolute inset-0 rounded-[16] bg-[#1c1f21]"}>
       <Text style={{fontSlot: titleSlot, width: columnWidth}} class={opts.titleSize === 16 ? "absolute left-[14] top-[14.5] h-[19] overflow-hidden text-base leading-[19] text-[#f5f5f5]" : "absolute left-[14] top-[14.5] h-[19] overflow-hidden text-[17px] leading-[19] text-[#f5f5f5]"}>{title}</Text>
       <Text style={{width: columnWidth, height: 17 * opts.summaryLines}} class="absolute left-[14] top-[33.5] overflow-hidden text-sm leading-[17] text-[#b6b6b6]">{summary}</Text>
-      <Show when={opts.dot}><View class="absolute w-[6] h-[6] rounded-full bg-[#ff6026]" style={{insetL: cardWidth() - 10 - 6, insetT: (height - 6) / 2}}/></Show>
+      <Show when={opts.dot}><View class="absolute w-[6] h-[6] rounded-full bg-[#ff6026]" style={{insetL: cardWidth() - 10 - 6 - (opts.offlineBook ? OFFLINE_BADGE_SPACE : 0), insetT: (height - 6) / 2}}/></Show>
+      <OfflineBadge kind="book" id={opts.offlineBook} center/>
     </View>;}};
   };
   const channelCard=(channel:Channel):ScrollEntry=>{
     const builtin=channel.url==="builtin:bili"||channel.url==="builtin:douyin";
     return card({title:channel.title,summary:homeChannelSummary(channel,props.platformLoginState,formatTime),onPress:()=>props.onChannel(channel),
-      summaryLines:2,pinned:!!channel.isPinned,titleSize:16,dot:!builtin&&(channel.unreadCount??0)>0});
+      summaryLines:2,offlineBook:isSyncV3Book(channel.id)?channel.id:undefined,pinned:!!channel.isPinned,titleSize:16,dot:!builtin&&(channel.unreadCount??0)>0});
   };
   const speechCard=():ScrollEntry|undefined=>{
     const model=homeSpeechCard(props.speechState);

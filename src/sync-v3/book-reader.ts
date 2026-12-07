@@ -1,5 +1,9 @@
+import {hex} from '@podjs/framework/crypto';
+import {invalidateOfflineStatus} from '../reader/offline-download';
+import {OfflineQueue} from './offline-queue';
 import {decodeBase64, encodeBase64} from '@podjs/framework/bytes';
 import type {RequestLifetime} from '../cloud/types';
+import {canonicalRssUrl} from '../cloud/rss-identity';
 import type {WatchCloudCodec} from '../cloud/codec';
 import type {BlockCache} from './bluetooth';
 import type {CloudHostRequest} from '../cloud/host-ports';
@@ -10,7 +14,7 @@ import {normalizeReadingProgress} from '../reader/progress';
 import type {ReadingProgress} from '../reader/types';
 import type {Article, ArticleDownloadProgress, Channel} from '../ui/service';
 import {entriesPerPage, type CatalogEntry} from './catalog';
-import {cidPattern, concat, text, utf8} from './crypto';
+import {cidPattern, concat, naturalId, text, utf8} from './crypto';
 import {BookPrefetch, type PrefetchBook} from './prefetch';
 import {DemandReader, type BookLocation} from './demand';
 import {SyncV3Error} from './http';
@@ -34,22 +38,25 @@ export class WatchV3Books {
   private legacy?: {library: string; carrier: string; hash: string; index: LegacyIndex};
   private legacyTail: Promise<unknown> = Promise.resolve();
   private library?: string;
+  private rssIndex?: {key: string; entries: Promise<Map<string, Map<string, string | null>>>};
   private edits: Promise<unknown> = Promise.resolve();
-  private foregroundReads = 0;
+  private readonly offlineQueue = new OfflineQueue(() => this.pauseOrResumePrefetch());
   private resumePrefetch = false;
   private loaded?: {id:string;bytes:number};
 
   constructor(private readonly runtime: Pick<WatchV3Runtime,'context'|'store'> & {api:SyncV3ReaderHttp}, private readonly host: CloudHostRequest,
     cache:BlockCache, private readonly codec:WatchCloudCodec, private readonly deviceId: string, private readonly check: () => Promise<unknown>, private readonly changed: () => void,
     private readonly prefetchEligible: () => boolean = () => true,
-    backgroundApi?: (lifetime: RequestLifetime) => SyncV3ReaderHttp) {
+    private readonly backgroundApi?: (lifetime: RequestLifetime) => SyncV3ReaderHttp) {
     const api = (lifetime?: RequestLifetime) => lifetime && backgroundApi ? backgroundApi(lifetime) : runtime.api;
     this.demand = new DemandReader(runtime.context, {
       blob: (id,range,_library,lifetime) => this.read(() => api(lifetime).blob(id,range,this.library)),
       prefetchDownloadUrls: cids => this.read(() => runtime.api.prefetchDownloadUrls(cids,this.library)),
       reportCorruptBlob: (id,_library,lifetime) => this.read(() => api(lifetime).reportCorruptBlob(id,this.library)),
     }, cache, false);
-    this.prefetch = new BookPrefetch(this.demand);
+    this.prefetch = new BookPrefetch(this.demand, id => {
+      if (id) invalidateOfflineStatus({kind: 'book', id: idPrefix + id});
+    });
     this.files = createBookFiles(host);
   }
 
@@ -76,25 +83,26 @@ export class WatchV3Books {
     this.prefetch.cancel();
   }
 
-  private async foreground<T>(work: () => Promise<T>) {
-    this.foregroundReads++;
-    if (this.prefetch.active) {
-      this.resumePrefetch = true;
-      this.prefetch.cancel();
-    }
-    try { return await work(); }
-    finally {
-      this.foregroundReads--;
-      if (!this.foregroundReads && this.resumePrefetch) {
-        this.resumePrefetch = false;
-        void this.startPrefetch();
+  private pauseOrResumePrefetch() {
+    if (this.offlineQueue.busy) {
+      if (this.prefetch.active) {
+        this.resumePrefetch = true;
+        this.prefetch.cancel();
       }
+    } else if (this.resumePrefetch) {
+      this.resumePrefetch = false;
+      void this.startPrefetch();
     }
   }
 
+  setCatalogSyncActive(active: boolean) { this.offlineQueue.setCatalogActive(active); }
+  enqueueOffline(work: (lifetime: RequestLifetime) => Promise<void>) { return this.offlineQueue.enqueue(work); }
+
+  foreground<T>(work: () => Promise<T>) { return this.offlineQueue.foreground(work); }
+
   startPrefetch() {
     if (!this.prefetchEligible()) return;
-    if (this.foregroundReads) {
+    if (this.offlineQueue.busy) {
       this.resumePrefetch = true;
       return;
     }
@@ -115,7 +123,7 @@ export class WatchV3Books {
         for (const {envelope} of rows) {
           check();
           const book = await this.book(envelope.entityId);
-          if (book?.body) result.push({...book.body, currentOrdinal: book.progress?.currentOrdinal ?? 0,
+          if (book?.body) result.push({...book.body, id: envelope.entityId, currentOrdinal: book.progress?.currentOrdinal ?? 0,
             updatedAt: Math.max(Number(envelope.hlc.slice(0, 13)), Number(book.progress?.cursorHlc.slice(0, 13) ?? 0))});
         }
         after = rows.at(-1)!.envelope.entityId;
@@ -126,18 +134,20 @@ export class WatchV3Books {
   }
 
   close() {
+    this.offlineQueue.close();
     this.cancelPrefetch();
     this.resetWindow();
   }
 
   private resetWindow() {
+    this.rssIndex = undefined;
     this.demand.closeWindow();
     this.runtime.api.clearDirectCache();
     this.loaded=undefined;
     void this.legacyWork(async () => {
       const saved = this.legacy;
       this.legacy = undefined;
-      if (saved) await this.files.remove(saved.index.path);
+      if (saved?.index.path.includes('/.pod-write-')) await this.files.remove(saved.index.path);
     }).catch(() => {});
   }
 
@@ -182,44 +192,146 @@ export class WatchV3Books {
     return result;
   }
 
+  private async offlineBook(id: string) {
+    const chapter = chapterId(id);
+    const book = await this.book(chapter?.book ?? id.slice(idPrefix.length));
+    return {book, ordinal: chapter?.ordinal};
+  }
+
+  async bookOffline(id: string) {
+    const {book, ordinal} = await this.offlineBook(id);
+    if (!book || ordinal !== undefined && ordinal > book.chapterCount) return undefined;
+    if (book.body) return this.demand.bookOffline(book.body, ordinal).catch(() => false);
+    if (!book.legacy || !book.sourceHash) return undefined;
+    return !!await this.localLegacyPath(book);
+  }
+
+  async downloadBookOffline(id: string, progress: (ratio: number) => void, lifetime: RequestLifetime) {
+    const {book, ordinal} = await this.offlineBook(id);
+    if (!book || ordinal !== undefined && ordinal > book.chapterCount) throw Error('book_body_unavailable');
+    const library = this.library;
+    if (!lifetime.isCurrent()) throw Error('client_preload_cancelled');
+    if (book.body) await this.demand.downloadBook(book.body, lifetime, progress, ordinal);
+    else await this.legacyWork(() => this.legacyIndex(book, lifetime, progress));
+    const latest = (await this.offlineBook(id)).book;
+    if (!latest || library !== this.library || latest.body?.bodyManifestCid !== book.body?.bodyManifestCid ||
+        latest.body?.catalogCid !== book.body?.catalogCid || latest.legacy?.carrierId !== book.legacy?.carrierId) {
+      throw Error('book_body_changed');
+    }
+    if (ordinal !== undefined) invalidateOfflineStatus({kind:'book', id:idPrefix + book.id});
+  }
+
+  private async indexRssBodies() {
+    const result = new Map<string, Map<string, string | null>>();
+    for await (const {envelope,payload} of this.runtime.store.businessRows('bookmark')) {
+      const {url,channelId,bodyManifestCid:id} = payload;
+      if (envelope.deleted || typeof url !== 'string' || typeof id !== 'string' || !cidPattern.test(id)) continue;
+      const channel = typeof channelId === 'string' ? channelId : '';
+      const entries = result.get(url) ?? new Map<string,string | null>();
+      entries.set(channel, !entries.has(channel) || entries.get(channel) === id ? id : null);
+      result.set(url,entries);
+    }
+    return result;
+  }
+
+  async rssManifest(link: string, source: string) {
+    const cursor = await this.runtime.store.cursor();
+    if (!cursor) return;
+    const key = cursor.libraryId + ':' + cursor.after;
+    if (this.rssIndex?.key !== key) {
+      const entries = this.indexRssBodies();
+      this.rssIndex = {key,entries};
+      void entries.catch(() => { if (this.rssIndex?.entries === entries) this.rssIndex = undefined; });
+    }
+    const matches = (await this.rssIndex.entries).get(link);
+    if (!matches) return;
+    await this.check();
+    let channel = '';
+    try { channel = await naturalId(this.runtime.context,'channel',canonicalRssUrl(source,false)); }
+    catch { /* Standalone articles use a null channel in Sync v3. */ }
+    return (matches.has(channel) ? matches.get(channel) : matches.get('')) ?? undefined;
+  }
+
+  async rssOffline(manifest: string) { return this.demand.articleOffline(manifest).catch(() => false); }
+
+  private async prepareRss() {
+    const current = await this.runtime.store.cursor();
+    if (!current) throw Error('cloud_account_busy');
+    if (current.libraryId !== this.library) {
+      this.resetWindow();
+      this.library = current.libraryId;
+    }
+  }
+
+  async downloadArticleOffline(manifest: string, progress: (ratio: number) => void, lifetime: RequestLifetime) {
+    await this.prepareRss();
+    await this.demand.downloadArticle(manifest, lifetime, progress);
+    await this.check();
+  }
+
+  readRssArticle(manifest: string) {
+    return this.foreground(async () => {
+      await this.prepareRss();
+      return text(concat(...await this.demand.articleBody(manifest)));
+    });
+  }
+
+  private async legacyStorageId(book: Book) {
+    if (!this.library || !book.sourceHash || !cidPattern.test(book.sourceHash)) throw Error('invalid_legacy_book');
+    return hex(await this.runtime.context.crypto.sha256(utf8(this.runtime.context.accountId + ':' + this.library + ':' + book.id)));
+  }
+
+  private async localLegacyPath(book: Book) {
+    const target = 'books/' + await this.legacyStorageId(book) + '-' + book.sourceHash + '.jsonl';
+    const stat = await this.files.stat(target).catch(() => undefined);
+    return stat?.exists && stat.size === book.legacy?.packageBytes ? target : undefined;
+  }
+
   private legacyWork<T>(work: () => Promise<T>) {
     const task = this.legacyTail.catch(() => {}).then(work);
     this.legacyTail = task;
     return task;
   }
 
-  private async legacyIndex(book: Book) {
+  private async legacyIndex(book: Book, lifetime?: RequestLifetime, progress?: (ratio: number) => void) {
     if (!book.legacy || !book.sourceHash || !this.library) throw Error('book_body_unavailable');
     const {carrierId, packageBytes} = book.legacy, library = this.library, sourceHash = book.sourceHash;
-    if (this.legacy?.carrier === carrierId && this.legacy.hash === sourceHash && this.legacy.library === library)
+    const check = async () => {
+      if (lifetime && !lifetime.isCurrent() || library !== this.library) throw Error('client_preload_cancelled');
+      await this.check();
+    };
+    const local = await this.localLegacyPath(book);
+    if ((!lifetime || local) && this.legacy?.carrier === carrierId && this.legacy.hash === sourceHash && this.legacy.library === library)
       return this.legacy.index;
     if (this.legacy) {
-      await this.files.remove(this.legacy.index.path);
+      if (this.legacy.index.path.includes('/.pod-write-')) await this.files.remove(this.legacy.index.path);
       this.legacy = undefined;
     }
-    const {path} = await this.host<{path: string}>('file.createTemp', {directory:'books'});
+    let path = local ?? (await this.host<{path: string}>('file.createTemp', {directory:'books'})).path;
+    const api = lifetime && this.backgroundApi ? this.backgroundApi(lifetime) : this.runtime.api;
     try {
-      await this.read(() => restoreLegacy(this.runtime.context, this.codec, {
-        legacyDescriptor:id=>this.runtime.api.legacyDescriptor(id,library),
-        legacyObject:(id,digest,range)=>this.runtime.api.legacyObject(id,digest,range,library),
+      if (!local) await this.read(() => restoreLegacy(this.runtime.context, this.codec, {
+        legacyDescriptor:async id=>{await check();return api.legacyDescriptor(id,library);},
+        legacyObject:async (id,digest,range)=>{await check();return api.legacyObject(id,digest,range,library);},
       }, {
         legacyBody:{carrierId,packageBytes},sourceHash,bookId:book.id,
       }, {
         append: async (offset, bytes) => {
           for (let at = 0; at < bytes.length; at += 32768) {
-            await this.check();
+            await check();
             const part = bytes.subarray(at, at+32768);
             const result = await this.host<{size:number}>('file.write', {path,append:true,expectedOffset:offset+at,dataBase64:encodeBase64(part)});
             if (result.size !== offset+at+part.length) throw Error('client_chunk_corrupt');
+            progress?.(Math.min(.99, result.size / packageBytes));
           }
         },
-        commit: async () => { await this.check(); },
+        commit: check,
         discard: async () => {}, // The enclosing catch owns the scratch file.
       }));
       const entries: CatalogEntry[] = [];
       let byteOffset = 0, header = false;
       for await (const line of this.files.lines(path)) {
-        await this.check();
+        await check();
         const byteLength = utf8(line).length + 1;
         if (!header) {
           header = true;
@@ -232,11 +344,19 @@ export class WatchV3Books {
         byteOffset += byteLength;
       }
       if (byteOffset !== packageBytes || entries.length !== book.chapterCount) throw Error('invalid_legacy_book');
+      if (lifetime && !local) {
+        const storageId=await this.legacyStorageId(book);
+        await check();
+        const info = await this.files.publish({path, sha256:sourceHash, size:packageBytes}, storageId);
+        await this.files.remove(path).catch(() => {});
+        path = info.path;
+        progress?.(1);
+      }
       const index = {entries,path};
       this.legacy = {index, library, carrier:carrierId,hash:sourceHash};
       return index;
     } catch (error) {
-      await this.files.remove(path).catch(() => {});
+      if (path.includes('/.pod-write-')) await this.files.remove(path).catch(() => {});
       throw error;
     }
   }
@@ -249,7 +369,7 @@ export class WatchV3Books {
   private article(book: Book, entry: CatalogEntry): NovelChapter {
     const {ordinal,title} = entry, progress = book.progress;
     return {id:idPrefix+book.id+':'+ordinal,channelId:idPrefix+book.id,channelTitle:book.title,title,
-      link:urlPrefix+book.id+'/chapter/'+ordinal,content:'',
+      link:urlPrefix+book.id+'/chapter/'+ordinal,offlineCandidate:true,content:'',
       read: !!progress && isOrdinalRead(progress, ordinal),
       saved:progress?.starredOrdinals.includes(ordinal),
       readingPositionChangedAt: progress?.currentOrdinal===ordinal ? Number(progress.cursorHlc.slice(0,13)) : 0};
@@ -300,7 +420,11 @@ export class WatchV3Books {
   }
 
   chapter(id: string, progress?: (event: ArticleDownloadProgress) => void): Promise<Article | null> {
-    return this.foreground(() => this.readChapter(id, progress));
+    return this.foreground(() => this.readChapter(id, progress)).finally(() => {
+      invalidateOfflineStatus({kind: 'article', id});
+      const route = chapterId(id);
+      if (route) invalidateOfflineStatus({kind: 'book', id: idPrefix + route.book});
+    });
   }
 
   private async readChapter(id: string, progress?: (event: ArticleDownloadProgress) => void): Promise<Article | null> {

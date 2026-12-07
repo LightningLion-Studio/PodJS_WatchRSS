@@ -1,3 +1,6 @@
+import {bindOfflineDownloads, invalidateOfflineStatus} from "./reader/offline-download.ts";
+import {OfflineQueue} from "./sync-v3/offline-queue.ts";
+import {importedReaderHandle} from "./reader/imported-speech.ts";
 import {recordFailureDiagnostic} from './cloud/record-diagnostic';
 import {mergeBookShelf} from './sync-v3/book-shelf';
 import {openWatchV3Books,readSyncV3PendingBookChapter} from "./sync-v3/book-reader.ts";
@@ -233,9 +236,92 @@ async function hydrateStoredContent(text:string):Promise<string>{
   return chunks.join("");
 }
 
+const pendingBody = "EXISTS(SELECT 1 FROM article_register_state r WHERE r.item_id=a.id AND r.body_pending=1)";
+const localBody = "(length(a.content)>0 OR EXISTS(SELECT 1 FROM article_body_chunks b WHERE b.article_id=a.id AND b.chunk_index=0))";
+const originalBody = "EXISTS(SELECT 1 FROM article_original_meta m JOIN article_original_chunks o ON o.article_id=m.article_id AND o.chunk_index=0 WHERE m.article_id=a.id)";
+const offlineCandidate = `CASE WHEN ${pendingBody} OR
+  (a.link LIKE 'https://watchrss.local/import-%' AND a.content LIKE 'watchrss-watch-content:%') OR
+  (NOT COALESCE(${localBody},0) AND a.link LIKE 'http%') OR
+  (COALESCE((SELECT use_original_content FROM source_preferences WHERE channel_id=a.channel_id),0)=1
+    AND a.link LIKE 'http%' AND NOT ${originalBody})
+  THEN 1 ELSE 0 END offline_candidate`;
+
+async function localArticleState(id: string) {
+  await init();
+  return (await db.query(`SELECT a.link,c.url source,${pendingBody} pending,${localBody} native_body,${originalBody} original_body,
+    COALESCE((SELECT use_original_content FROM source_preferences WHERE channel_id=a.channel_id),0) original_mode
+    FROM articles a JOIN channels c ON c.id=a.channel_id WHERE a.id=?`, [Number(id)]))[0];
+}
+
+const localOfflineQueue = new OfflineQueue();
+async function bookChapterForItem(id: string) {
+  const [row] = await db.query('SELECT book_id,chapter_index FROM sync_book_aliases WHERE item_id=? ORDER BY book_id,chapter_index LIMIT 1',[Number(id)]);
+  return row ? bookIdPrefix + String(row.book_id) + ':' + Number(row.chapter_index) : undefined;
+}
+
+bindOfflineDownloads({
+  async status({kind,id}) {
+    if (kind === 'book' || isSyncV3Book(id)) {
+      const complete = await (await openWatchV3Books())?.bookOffline(id);
+      return complete === undefined ? 'unavailable' : complete ? 'offline' : 'cloud';
+    }
+    const row = await localArticleState(id);
+    if (!row) return 'unavailable';
+    const link = String(row.link ?? '');
+    if (Number(row.pending) || isImportedContentUrl(link)) {
+      if (!Number(row.pending)) {
+        const marker = await importedReaderHandle(db,importedTextStore,id);
+        if (marker.hasMarker ? !!marker.handle?.byteLength : Number(row.native_body)) return 'offline';
+      }
+      const chapter = await bookChapterForItem(id);
+      if (chapter && await (await openWatchV3Books())?.bookOffline(chapter)) return 'offline';
+    } else if (Number(row.original_body) || Number(row.native_body) && !Number(row.original_mode)) return 'offline';
+    const books = await openWatchV3Books();
+    const manifest = await books?.rssManifest(link,String(row.source));
+    if (manifest && await books?.rssOffline(manifest)) return 'offline';
+    return 'cloud';
+  },
+  async download({kind,id},report) {
+    let milestone = -1;
+    const progress=(ratio:number)=>{
+      report(ratio);
+      const step=Math.floor(ratio*4);
+      if(step>milestone){
+        milestone=step;
+        appLogger.d('OfflineDownload',`${kind} progress=${Math.floor(ratio*100)}`);
+      }
+    };
+    appLogger.d('OfflineDownload',`${kind} queued`);
+    const books = await openWatchV3Books().catch(() => undefined);
+    const enqueue = books ? books.enqueueOffline.bind(books) : localOfflineQueue.enqueue.bind(localOfflineQueue);
+    try { await enqueue(async lifetime => {
+      if (kind === 'book' || isSyncV3Book(id)) {
+        if (!books) throw Error('cloud_account_busy');
+        return books.downloadBookOffline(id,progress,lifetime);
+      }
+      const row = await localArticleState(id);
+      if (!row || !lifetime.isCurrent()) throw Error('client_preload_cancelled');
+      const link = String(row.link ?? '');
+      if (Number(row.pending) || isImportedContentUrl(link)) {
+        const chapter = await bookChapterForItem(id);
+        if (chapter && books) return books.downloadBookOffline(chapter,progress,lifetime);
+      }
+      const manifest = await books?.rssManifest(link,String(row.source));
+      if (manifest && books) return books.downloadArticleOffline(manifest,progress,lifetime);
+      if (Number(row.pending) || isImportedContentUrl(link)) throw Error('article_body_unavailable');
+      await originalCache.get(id,lifetime,progress);
+    });
+      appLogger.d('OfflineDownload',`${kind} persisted`);
+    } catch (error) {
+      appLogger.d('OfflineDownload',`${kind} failed`);
+      throw error;
+    }
+  },
+});
+
 function mapArticle(row: Record<string, unknown>): Article {
   const preview=articlePreview(row.preview_content==null?undefined:String(row.preview_content),row.description==null?undefined:String(row.description),String(row.image_url??""),String(row.link??""));
-  return { id: String(row.id), channelId: String(row.channel_id), channelTitle: String(row.channel_title ?? "RSS"),
+  return { offlineCandidate: Number(row.offline_candidate) === 1, id: String(row.id), channelId: String(row.channel_id), channelTitle: String(row.channel_title ?? "RSS"),
     title: String(row.title),enclosureImageUrl:row.image_url?String(row.image_url):undefined,videoUrl:row.video_url?String(row.video_url):undefined,audioUrl:row.audio_url?String(row.audio_url):undefined, content: htmlToText(String(row.content ?? row.description ?? "")), savedAt:row.saved_at==null?undefined:Number(row.saved_at),saveSortOrder:row.save_sort_order==null?undefined:Number(row.save_sort_order),
     excerpt: String(row.summary ?? preview.summary ?? ""), link: String(row.link ?? ""), imageUrl: String(row.preview_image_url ?? preview.imageUrl ?? ""), watchLater: !!Number(row.is_watch_later),
     publishedAt: String(row.pub_date ?? ""), read: !!row.is_read, saved: !!row.is_saved };
@@ -337,7 +423,7 @@ export const services: AppServices = {
     const pageSize = Math.max(1,Math.min(201,Math.floor(query.pageSize ?? 30)));
     const offset = Math.max(0,Math.floor(query.offset ?? Math.max(0,Math.floor(query.page ?? 0))*pageSize));
     params.push(pageSize,offset);
-    return (await db.query(`SELECT a.id,a.channel_id,a.title,a.pub_date,a.is_read,a.is_saved,a.link,a.image_url,a.audio_url,a.video_url,p.summary,p.image_url preview_image_url,CASE WHEN p.article_id IS NULL THEN substr(a.content,1,4096) END preview_content,EXISTS(SELECT 1 FROM article_saved_states w WHERE w.article_id=a.id AND w.save_type='watchLater' AND w.saved=1) is_watch_later,substr(a.description,1,2048) description,c.title channel_title${saveType ? ",COALESCE(t.created_at,s.changed_at) saved_at,s.sort_order save_sort_order" : ""} FROM articles a JOIN channels c ON c.id=a.channel_id LEFT JOIN article_previews p ON p.article_id=a.id ${saveType ? "JOIN article_saved_states s ON s.article_id=a.id LEFT JOIN article_saved_entry_times t ON t.article_id=s.article_id AND t.save_type=s.save_type" : ""} ${conditions.length ? "WHERE "+conditions.join(" AND "):""} ORDER BY ${saveType ? "s.sort_order,s.changed_at DESC," : ""} a.fetched_at DESC,a.id DESC LIMIT ? OFFSET ?`, params)).map(mapArticle);
+    return (await db.query(`SELECT a.id,a.channel_id,a.title,a.pub_date,a.is_read,a.is_saved,a.link,a.image_url,a.audio_url,a.video_url,p.summary,p.image_url preview_image_url,CASE WHEN p.article_id IS NULL THEN substr(a.content,1,4096) END preview_content,EXISTS(SELECT 1 FROM article_saved_states w WHERE w.article_id=a.id AND w.save_type='watchLater' AND w.saved=1) is_watch_later,substr(a.description,1,2048) description,c.title channel_title,${offlineCandidate}${saveType ? ",COALESCE(t.created_at,s.changed_at) saved_at,s.sort_order save_sort_order" : ""} FROM articles a JOIN channels c ON c.id=a.channel_id LEFT JOIN article_previews p ON p.article_id=a.id ${saveType ? "JOIN article_saved_states s ON s.article_id=a.id LEFT JOIN article_saved_entry_times t ON t.article_id=s.article_id AND t.save_type=s.save_type" : ""} ${conditions.length ? "WHERE "+conditions.join(" AND "):""} ORDER BY ${saveType ? "s.sort_order,s.changed_at DESC," : ""} a.fetched_at DESC,a.id DESC LIMIT ? OFFSET ?`, params)).map(mapArticle);
   },
   async searchArticles(channelId,keyword){
     await init();const term=keyword.trim();if(!term||!channelId)return [];
@@ -350,7 +436,7 @@ export const services: AppServices = {
       SELECT a.id,a.channel_id,a.title,a.pub_date,a.is_read,a.is_saved,a.link,a.image_url,a.audio_url,a.video_url,
       substr(p.summary,1,256) summary,p.image_url preview_image_url,substr(a.content,1,256) preview_content,
       EXISTS(SELECT 1 FROM article_saved_states w WHERE w.article_id=a.id AND w.save_type='watchLater' AND w.saved=1) is_watch_later,
-      substr(a.description,1,256) description,c.title channel_title,
+      substr(a.description,1,256) description,c.title channel_title,${offlineCandidate},
       CASE WHEN a.description LIKE q.pattern ESCAPE '\\' THEN substr(a.description,max(1,instr(lower(a.description),lower(q.term))-35),210) END description_match,
       CASE WHEN a.content LIKE q.pattern ESCAPE '\\' THEN substr(a.content,max(1,instr(lower(a.content),lower(q.term))-35),210) END content_match,
       CASE WHEN p.summary LIKE q.pattern ESCAPE '\\' THEN substr(p.summary,max(1,instr(lower(p.summary),lower(q.term))-35),210) END summary_match,
@@ -392,7 +478,29 @@ export const services: AppServices = {
     await repairEncodedRssBodies(db,{id:Number(id)});
     const rows=await db.query("SELECT a.id,a.channel_id,a.title,a.pub_date,a.is_read,a.is_saved,a.link,a.image_url,a.audio_url,a.video_url,p.summary,p.image_url preview_image_url,CASE WHEN p.article_id IS NULL THEN substr(a.content,1,4096) END preview_content,EXISTS(SELECT 1 FROM article_saved_states w WHERE w.article_id=a.id AND w.save_type='watchLater' AND w.saved=1) is_watch_later,substr(a.description,1,2048) description,c.title channel_title FROM articles a JOIN channels c ON c.id=a.channel_id LEFT JOIN article_previews p ON p.article_id=a.id WHERE a.id=?",[Number(id)],"reader.metadata");
     if(!rows[0]) return null;
-    const body=await readReaderBody(db,importedTextStore,id,String(rows[0].link??""),()=>repo.getArticleBody(Number(id)),rows[0].description,itemId=>readSyncV3PendingBookChapter(db,itemId,undefined,reportDownload(id)).catch(error=>{appLogger.w('DetailScreen',`sync_v3_pending_book_fallback_failed:${error instanceof Error?error.message:'unknown'}`);throw error;}));
+    const link=String(rows[0].link??"");
+    const cloudBody=async()=>{
+      const row=await localArticleState(id);
+      if(!row)return null;
+      const books=await openWatchV3Books();
+      const manifest=await books?.rssManifest(link,String(row.source));
+      if(!manifest || !books)return null;
+      const rawContent=await books.readRssArticle(manifest);
+      invalidateOfflineStatus({kind:'article',id});
+      return rawContent;
+    };
+    const body=await readReaderBody(db,importedTextStore,id,link,async()=>{
+      const native=await repo.getArticleBody(Number(id));
+      if(native?.trim())return native;
+      const cached=await originalCache.readCached(Number(id));
+      if(cached)return hydrateStoredContent(cached);
+      return cloudBody().catch(()=>null);
+    },rows[0].description,async itemId=>{
+      const chapter=await readSyncV3PendingBookChapter(db,itemId,undefined,reportDownload(id));
+      if(chapter)return chapter;
+      const rawContent=await cloudBody();
+      return rawContent?{rawContent}:null;
+    });
     // Metadata mapping must not build a second whole-body plaintext string.
     rows[0].content="";
     const article=traceServiceWork("reader.mapArticle",()=>mapArticle(rows[0]));
@@ -518,7 +626,7 @@ const originalCache=new OriginalContentCache(db,async(sourceUrl,job)=>{
     job.cancel=()=>request.cancel();if(job.cancelled)request.cancel();
     const response=await request.result;
     const bytes=new Uint8Array(response.size);let offset=0;
-    while(offset<bytes.length){if(job.cancelled)throw new Error("原文请求已取消");const chunk=await fileChunks.read(path,offset);const data=base64ToBytes(chunk.dataBase64);if(!data.length||data.length>bytes.length-offset||chunk.size!==bytes.length)throw new Error("原文下载不完整");bytes.set(data,offset);offset+=data.length;}
+    while(offset<bytes.length){if(job.cancelled)throw new Error("原文请求已取消");const chunk=await fileChunks.read(path,offset);const data=base64ToBytes(chunk.dataBase64);if(!data.length||data.length>bytes.length-offset||chunk.size!==bytes.length)throw new Error("原文下载不完整");bytes.set(data,offset);offset+=data.length;job.progress?.(.95*offset/bytes.length);}
     appLogger.d('Network',`download bytes=${bytes.length}`);
     return decodeUtf8Async(bytes,{cancelled:()=>job.cancelled,yield:()=>delay(1).result});
   }finally{await fileChunks.remove(path).catch(()=>{});}
@@ -533,7 +641,11 @@ async function loadOriginalArticle(id:string):Promise<Article>{
  appLogger.d('DetailScreen','Load original article');
   const article=await services.getArticle(id);if(!article)throw new Error("文章不存在");
   if(article.importedText||isImportedContentUrl(article.link))return article;
-  const cached=await originalCache.get(id),sourceUrl=cached.sourceUrl,html=await hydrateStoredContent(cached.html);
+  const books=await openWatchV3Books().catch(()=>undefined);
+  const load=()=>originalCache.get(id);
+  const cached=await (books?books.foreground(load):localOfflineQueue.foreground(load));
+  invalidateOfflineStatus({kind:'article',id});
+  const sourceUrl=cached.sourceUrl,html=await hydrateStoredContent(cached.html);
   const contentBlocks=await buildArticleBlocksAsync(html,article);return {...article,rawContent:html,contentBlocks,content:contentText(contentBlocks),link:sourceUrl};
 }
 
@@ -591,7 +703,7 @@ async function cleanupRemovedContent(content:RemovedLibraryContent):Promise<void
 }
 
 /** Notify visible collections after a completed phone-library action. */
-export function notifyLibraryChanged(origin:"local"|"remote"="local"){emitChannel({id:"*",kind:"library",origin});}
+export function notifyLibraryChanged(origin:"local"|"remote"="local"){invalidateOfflineStatus();emitChannel({id:"*",kind:"library",origin});}
 
 export function notifyNotesChanged(){emitChannel({id:"*",kind:"notes"});}
 

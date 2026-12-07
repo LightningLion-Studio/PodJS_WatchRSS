@@ -6,13 +6,14 @@ import {chunkSize} from './wrc3';
 const WARM_CHAPTER_BLOCKS=4;
 
 export interface PrefetchBook extends BookLocation {
+  id?: string;
   currentOrdinal: number;
   updatedAt?: number;
 }
 
 export class BookPrefetch {
   private run?: {lifetime: SyncV2Lifetime; task: Promise<void>};
-  constructor(private readonly reader: DemandReader) {}
+  constructor(private readonly reader: DemandReader, private readonly completed?: (id?: string) => void) {}
 
   get active() { return !!this.run; }
 
@@ -71,6 +72,7 @@ export class BookPrefetch {
       for (let i = last - first + 1; i < count; i++) {
         await this.reader.backgroundBlock(body, (first + i) % count, check, lifetime);
       }
+      this.completed?.(book.id);
     }
   }
 }

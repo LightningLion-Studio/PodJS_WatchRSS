@@ -1,3 +1,4 @@
+import {OfflineBadge, OFFLINE_BADGE_SPACE} from "./OfflineBadge.tsx";
 import {createEffect,createMemo,createSignal,onCleanup} from "solid-js";
 import {Image,Text,View} from "@pocketjs/framework/components";
 import {getOps} from "@pocketjs/framework/host";
@@ -45,20 +46,22 @@ export function RssSearchScreen(props:{width:number;height:number;active:boolean
   createEffect(()=>{if(!props.active&&editing())closeInput();});
   onCleanup(()=>{disposed=true;closeInput();});
   const contentWidth=()=>Math.max(1,props.width-2*SAFE-2*CARD_PADDING);
-  const titleLines=(value:string)=>measuredLines(value,contentWidth(),text=>getOps().measureText(text,TITLE_SLOT),2);
-  const summaryLines=(value:string)=>measuredLines(value||"暂无摘要",contentWidth(),text=>getOps().measureText(text,SUMMARY_SLOT),2);
+  const titleLines=(value:string,width:number)=>measuredLines(value,width,text=>getOps().measureText(text,TITLE_SLOT),2);
+  const summaryLines=(value:string,width:number)=>measuredLines(value||"暂无摘要",width,text=>getOps().measureText(text,SUMMARY_SLOT),2);
   const card=(item:Article):ScrollEntry=>{
     const summaryText=item.searchSnippet||"暂无摘要";
-    const title=titleLines(item.title),summary=summaryLines(summaryText);
+    const width=contentWidth()-(item.offlineCandidate?OFFLINE_BADGE_SPACE:0);
+    const title=titleLines(item.title,width),summary=summaryLines(summaryText,width);
     const titleHighlights=searchHighlightLines(item.title,title,props.keyword,text=>getOps().measureText(text,TITLE_SLOT));
     const summaryHighlights=searchHighlightLines(summaryText,summary,props.keyword,text=>getOps().measureText(text,SUMMARY_SLOT));
     const summaryTop=CARD_PADDING+title.length*TITLE_LINE+2;
     return {height:summaryTop+summary.length*SUMMARY_LINE+CARD_PADDING+1,render:()=>
       <View onPress={()=>{closeInput();props.onOpen(item);}} focusable accessibilityRole="button" accessibilityLabel={`文章：${item.title}，${item.searchSnippet||"暂无摘要"}`} class="absolute inset-0 rounded-[16] bg-[#1c1f21]">
-        <View class="absolute left-[9] right-[9]" style={{insetT:CARD_PADDING,height:summaryTop+summary.length*SUMMARY_LINE}}>
+        <View class="absolute left-[9] right-[9]" style={{insetT:CARD_PADDING,height:summaryTop+summary.length*SUMMARY_LINE,width}}>
           {title.map((line,index)=><HighlightedLine text={line} segments={titleHighlights[index]} slot={TITLE_SLOT} top={index*TITLE_LINE} color="#f5f5f5" lineHeight={TITLE_LINE}/>)}
           {summary.map((line,index)=><HighlightedLine text={line} segments={summaryHighlights[index]} slot={SUMMARY_SLOT} top={summaryTop-CARD_PADDING+index*SUMMARY_LINE} color="#b6b6b6" lineHeight={SUMMARY_LINE}/>)}
         </View>
+        <OfflineBadge kind="article" id={item.offlineCandidate?item.id:undefined}/>
       </View>};
   };
   const entries=createMemo<ScrollEntry[]>(()=>[

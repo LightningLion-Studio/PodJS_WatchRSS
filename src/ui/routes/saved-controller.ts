@@ -46,6 +46,7 @@ export function createSavedRouteController(
         key: `rss:${article.id}`,
         kind: "rss",
         articleId: article.id,
+        offlineCandidate: article.offlineCandidate,
         title: article.title,
         summary: article.excerpt ?? "暂无摘要",
         channelTitle: article.channelTitle ?? "RSS",

@@ -4,7 +4,7 @@ import {projectionSql} from '../sync-v2/host';
 import {hex, sha256Hex} from '@podjs/framework/crypto';
 import type {CloudBlobStore} from '../cloud/cache';
 import type {SqlDatabase} from '../core/types';
-import type {BlockCache} from './bluetooth';
+import type {BlockCache, CacheWriteGuard} from './bluetooth';
 import {cidPattern, hexId, utf8} from './crypto';
 import {manifestIndex, readHeader} from './wrc3';
 
@@ -22,7 +22,7 @@ export class WatchBlockCache implements BlockCache {
   private readonly pendingUsed = new Map<string, number>();
   private lastFlushAt = 0;
   constructor(private readonly db: Pick<SqlDatabase, 'query' | 'transaction'>, private readonly files: Files,
-    accountScope: string, private readonly budget = maxCacheBytes, private readonly now = Date.now) {
+    accountScope: string, private readonly budget = maxCacheBytes, private readonly now = Date.now, private readonly removed?: () => void) {
     if (!Number.isSafeInteger(budget) || budget < 0 || budget > maxCacheBytes) throw Error('invalid_cache_budget');
     this.root = cacheRoot + '/' + sha256Hex(utf8(accountScope));
   }
@@ -66,7 +66,7 @@ export class WatchBlockCache implements BlockCache {
   readonly manifests = {
     has: (cid: string) => this.hasPath(this.manifestPath(cid)),
     get: (cid: string) => this.getPath(this.manifestPath(cid)),
-    put: (cid: string, wire: Uint8Array, background?: () => void) => this.putPath(this.manifestPath(cid), wire, background),
+    put: (cid: string, wire: Uint8Array, background?: CacheWriteGuard) => this.putPath(this.manifestPath(cid), wire, background),
   };
   async has(blob: string, index: number) {
     return this.hasPath(this.path(blob, index));
@@ -76,7 +76,13 @@ export class WatchBlockCache implements BlockCache {
     const [row] = await this.db.query('SELECT bytes FROM sync3_watch_chunks WHERE path=?', [path]);
     return !!row && (!this.files.size || await this.files.size(path) === row.bytes);
   }
-  async hasMany(blob: string, range: [number, number]): Promise<Set<number>> {
+  async hasAll(blob: string, range: [number, number]) {
+    return (await this.presentIndices(blob, range, true)).size === range[1] - range[0] + 1;
+  }
+  async hasMany(blob: string, range: [number, number]) {
+    return this.presentIndices(blob, range, false);
+  }
+  private async presentIndices(blob: string, range: [number, number], requireAll: boolean): Promise<Set<number>> {
     if (!hexId.test(blob) || !Array.isArray(range) || range.length !== 2 ||
         !range.every(Number.isInteger) || range[0] < 0 || range[1] < range[0] || range[1] >= 4096) {
       throw Error('invalid_block_key');
@@ -88,6 +94,7 @@ export class WatchBlockCache implements BlockCache {
       [this.root, prefix + '%'],
     );
     const present = new Set<number>();
+    if (requireAll && rows.length < range[1] - range[0] + 1) return present;
     for (const row of rows) {
       const path = String(row.path);
       if (!path.startsWith(prefix) || !path.endsWith('.bin')) continue;
@@ -121,12 +128,12 @@ export class WatchBlockCache implements BlockCache {
       return bytes;
     });
   }
-  async put(blob: string, index: number, wire: Uint8Array, background?: () => void) {
+  async put(blob: string, index: number, wire: Uint8Array, background?: CacheWriteGuard) {
     const header = readHeader(wire);
     if (header.index !== index || header.index === manifestIndex || hex(header.id) !== blob) throw Error('invalid_block_key');
     return this.putPath(this.path(blob, index), wire, background);
   }
-  private async putPath(path: string, wire: Uint8Array, background?: () => void) {
+  private async putPath(path: string, wire: Uint8Array, background?: CacheWriteGuard) {
     if (wire.length > this.budget) throw Error('cache_storage_full');
     await this.lock(async () => {
       await this.initialize();
@@ -134,14 +141,21 @@ export class WatchBlockCache implements BlockCache {
         [path]);
       background?.();
       let used = Number(total.bytes);
-      if (background && used + wire.length > this.budget) throw Error('cache_storage_full');
+      if (background && !background.canEvict && used + wire.length > this.budget) throw Error('cache_storage_full');
       if (used + wire.length > this.budget) {
         await this.flushUsedLocked(this.now());
       }
       while (used + wire.length > this.budget) {
-        const [oldest] = await this.db.query('SELECT path,bytes FROM sync3_watch_chunks WHERE path<>? ORDER BY used,path LIMIT 1',
-          [path]);
-        if (!oldest || !/^watch-cloud-cache\/sync3\/[0-9a-f]{64}\/(?:[0-9a-f]{32}-[0-9]+|manifest-[0-9a-f]{64})\.bin$/.test(String(oldest.path))) throw Error('invalid_cache_index');
+        let oldest: Record<string, unknown> | undefined;
+        for (let offset = 0; !oldest; offset += 32) {
+          const rows = await this.db.query('SELECT path,bytes FROM sync3_watch_chunks WHERE path<>? ORDER BY used,path LIMIT 32 OFFSET ?',
+            [path, offset]);
+          oldest = rows.find(row => !background?.canEvict || background.canEvict(String(row.path)));
+          if (rows.length < 32) break;
+        }
+        background?.();
+        if (!oldest) throw Error('cache_storage_full');
+        if (!/^watch-cloud-cache\/sync3\/[0-9a-f]{64}\/(?:[0-9a-f]{32}-[0-9]+|manifest-[0-9a-f]{64})\.bin$/.test(String(oldest.path))) throw Error('invalid_cache_index');
         await this.removePath(String(oldest.path));
         used -= Number(oldest.bytes);
       }
@@ -158,6 +172,7 @@ export class WatchBlockCache implements BlockCache {
     this.pendingUsed.delete(path);
     await this.files.remove(path);
     await this.db.transaction([{sql: 'DELETE FROM sync3_watch_chunks WHERE path=?', params: [path]}]);
+    this.removed?.();
   }
   async remove(blob: string, index: number) {
     await this.initialize();
@@ -166,7 +181,7 @@ export class WatchBlockCache implements BlockCache {
 }
 
 export function createWatchBlockCache(host: CloudHostRequest, guard: CloudGuard, scope: string,
-  check: () => Promise<unknown>) {
+  check: () => Promise<unknown>, removed?: () => void) {
   const {files} = createCloudHostPorts(host, guard);
   return new WatchBlockCache(projectionSql(host), {
     read: async path => { await check(); return files.read(path); },
@@ -177,5 +192,5 @@ export function createWatchBlockCache(host: CloudHostRequest, guard: CloudGuard,
       const stat = await host<{exists: boolean; file: boolean; size: number}>('file.stat', {path});
       return stat.exists && stat.file ? stat.size : undefined;
     },
-  }, scope);
+  }, scope, undefined, undefined, removed);
 }

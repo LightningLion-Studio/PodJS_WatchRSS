@@ -17,6 +17,7 @@ let scroll:any,measurements=0;
 mock.module("@pocketjs/framework/host",()=>({getOps:()=>({measureText:(text:string)=>{measurements++;return Array.from(text).length*10;}})}));
 mock.module("../src/ui/ScrollEntries.tsx",()=>({ScrollEntries:(props:any)=>{scroll=props;return null;}}));
 mock.module("../src/ui/DeleteConfirmDialog.tsx",()=>({DeleteConfirmDialog:()=>null}));
+mock.module("../src/ui/OfflineBadge.tsx",()=>({OfflineBadge:()=>null,OFFLINE_BADGE_SPACE:40}));
 const {default:HomeScreen}=await import("../src/ui/HomeScreen.tsx");
 test("home measures mounted cards while retaining offscreen card heights and wrapping",()=>{
  let stop=()=>{};

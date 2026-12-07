@@ -2,7 +2,7 @@ import type {RequestLifetime} from '../cloud/types';
 import type {ArticleDownloadProgress} from '../ui/service';
 import {hex} from '@podjs/framework/crypto';
 import {decodeCatalogPage, entriesPerPage, type CatalogEntry} from './catalog';
-import type {BlockCache} from './bluetooth';
+import type {BlockCache, CacheWriteGuard} from './bluetooth';
 import type {Context} from './crypto';
 import {SyncV3Error, type SyncV3Http} from './http';
 import {chunkRange, chunkSize, cid, openManifest, openRecord, type BlobKind} from './wrc3';
@@ -69,7 +69,7 @@ export class DemandReader {
     if (this.manifests.size > 4) this.manifests.delete(this.manifests.keys().next().value!);
     return promise;
   }
-  private async loadManifest(id: string, kind: BlobKind, background?: () => void, lifetime?: RequestLifetime) {
+  private async loadManifest(id: string, kind: BlobKind, background?: CacheWriteGuard, lifetime?: RequestLifetime) {
     const load = async () => {
       background?.();
       try { return await this.http.blob(id, undefined, undefined, lifetime); }
@@ -97,7 +97,7 @@ export class DemandReader {
     else await write?.catch(() => {});
     return parsed;
   }
-  private async block(source: OpenManifest, index: number, background?: () => void, lifetime?: RequestLifetime) {
+  private async block(source: OpenManifest, index: number, background?: CacheWriteGuard, lifetime?: RequestLifetime) {
     const {manifest, keyVersion} = source;
     const {segment, start, end} = chunkRange(manifest, index);
     const accept = async (wire: Uint8Array) => {
@@ -149,10 +149,126 @@ export class DemandReader {
     else await write.catch(() => {});
     return plain;
   }
-  backgroundManifest(id: string, kind: BlobKind, check: () => void, lifetime: RequestLifetime) {
+  private async localManifest(id: string, kind: BlobKind) {
+    const stored = await this.cache.manifests?.get(id);
+    if (stored && await cid(this.ctx, stored) === id) return openManifest(this.ctx, stored, id, kind);
+  }
+
+  private async hasRange(source: OpenManifest, first: number, last: number) {
+    if (last < first) return true;
+    if (this.cache.hasAll) return this.cache.hasAll(source.manifest.blobId, [first, last]);
+    if (this.cache.hasMany) {
+      return (await this.cache.hasMany(source.manifest.blobId, [first, last])).size === last - first + 1;
+    }
+    for (let index = first; index <= last; index++) {
+      if (!await this.cache.has(source.manifest.blobId, index)) return false;
+    }
+    return true;
+  }
+
+  async bookOffline(book: BookLocation, ordinal?: number) {
+    const catalog = await this.localManifest(book.catalogCid, 'catalog');
+    if (!catalog || catalog.manifest.chunkCount !== Math.ceil(book.chapterCount / entriesPerPage)) return false;
+    const body = await this.localManifest(book.bodyManifestCid, 'book_body');
+    if (!body) return false;
+    if (ordinal === undefined) {
+      return await this.hasRange(catalog, 0, catalog.manifest.chunkCount - 1)
+        && await this.hasRange(body, 0, body.manifest.chunkCount - 1);
+    }
+    const page = Math.floor((ordinal - 1) / entriesPerPage);
+    if (!await this.hasRange(catalog, page, page)) return false;
+    const entry = this.catalogEntry(await this.block(catalog, page, () => { throw Error('offline_cache_missing'); }),
+      catalog, book, page, ordinal);
+    const {first, last} = this.entryRange(body, entry);
+    return this.hasRange(body, first, last);
+  }
+
+  private catalogEntry(bytes: Uint8Array, catalog: OpenManifest, book: BookLocation, page: number, ordinal: number) {
+    const last = page === catalog.manifest.chunkCount - 1;
+    const entries = decodeCatalogPage(bytes, page, last);
+    if (last && page * entriesPerPage + entries.length !== book.chapterCount) throw Error('invalid_catalog');
+    const entry = entries[(ordinal - 1) % entriesPerPage];
+    if (!entry) throw Error('invalid_catalog');
+    return entry;
+  }
+
+  async downloadBook(book: BookLocation, lifetime: RequestLifetime, progress: (ratio: number) => void, ordinal?: number) {
+    const protectedPaths = new Set(['manifest-' + book.catalogCid + '.bin', 'manifest-' + book.bodyManifestCid + '.bin']);
+    const protectedBlobs = new Set<string>();
+    const check = this.offlineWriteGuard(lifetime, protectedPaths, protectedBlobs);
+    const catalog = await this.backgroundManifest(book.catalogCid, 'catalog', check, lifetime);
+    protectedBlobs.add(catalog.manifest.blobId);
+    const body = await this.backgroundManifest(book.bodyManifestCid, 'book_body', check, lifetime);
+    protectedBlobs.add(body.manifest.blobId);
+    if (catalog.manifest.chunkCount !== Math.ceil(book.chapterCount / entriesPerPage)) throw Error('invalid_catalog');
+    const ranges = [{source: catalog, first: 0, last: catalog.manifest.chunkCount - 1},
+      {source: body, first: 0, last: body.manifest.chunkCount - 1}];
+    let done = 2; // Manifests are durable before backgroundManifest resolves.
+    if (ordinal !== undefined) {
+      const page = Math.floor((ordinal - 1) / entriesPerPage);
+      const bytes = await this.backgroundBlock(catalog, page, check, lifetime);
+      const entry = this.catalogEntry(bytes, catalog, book, page, ordinal);
+      ranges.shift();
+      Object.assign(ranges[0], this.entryRange(body, entry));
+      done++;
+    }
+    const total = done + ranges.reduce((sum, {first, last}) => sum + last - first + 1, 0);
+    progress(done / total);
+    for (const {source, first, last} of ranges) {
+      for (let index = first; index <= last; index++) {
+        await this.backgroundBlock(source, index, check, lifetime);
+        check();
+        progress(++done / total);
+      }
+    }
+    if (!await this.bookOffline(book, ordinal)) throw Error('offline_cache_missing');
+    check();
+  }
+
+  async articleOffline(id: string) {
+    const source = await this.localManifest(id, 'rss_body');
+    return !!source && await this.hasRange(source, 0, source.manifest.chunkCount - 1);
+  }
+
+  private offlineWriteGuard(lifetime: RequestLifetime, paths: Set<string>, blobs: Set<string>): CacheWriteGuard {
+    const check: CacheWriteGuard = () => { if (!lifetime.isCurrent()) throw Error(preempted); };
+    check.canEvict = path => {
+      const name = path.slice(path.lastIndexOf('/') + 1);
+      return !paths.has(name) && !blobs.has(name.slice(0, 32));
+    };
+    return check;
+  }
+
+  downloadArticle(id: string, lifetime: RequestLifetime, progress: (ratio: number) => void) {
+    const blobs = new Set<string>();
+    const check = this.offlineWriteGuard(lifetime, new Set(['manifest-' + id + '.bin']), blobs);
+    return this.backgroundManifest(id, 'rss_body', check, lifetime).then(async source => {
+      blobs.add(source.manifest.blobId);
+      const count = source.manifest.chunkCount;
+      progress(1 / (count + 1));
+      for (let index = 0; index < count; index++) {
+        await this.backgroundBlock(source, index, check, lifetime);
+        check();
+        progress((index + 2) / (count + 1));
+      }
+      if (!await this.articleOffline(id)) throw Error('offline_cache_missing');
+      check();
+    });
+  }
+
+  articleBody(id: string) {
+    return this.schedule(0, async () => {
+      const source = await this.manifest(id, 'rss_body');
+      const parts: Uint8Array[] = [];
+      for (let index = 0; index < source.manifest.chunkCount; index++) parts.push(await this.block(source, index));
+      return parts;
+    });
+  }
+
+  backgroundManifest(id: string, kind: BlobKind, check: CacheWriteGuard, lifetime: RequestLifetime) {
     return this.schedule(1, () => { check(); return this.loadManifest(id, kind, check, lifetime); });
   }
-  backgroundBlock(source: OpenManifest, index: number, check: () => void, lifetime: RequestLifetime) {
+  backgroundBlock(source: OpenManifest, index: number, check: CacheWriteGuard, lifetime: RequestLifetime) {
     return this.schedule(1, () => { check(); return this.block(source, index, check, lifetime); });
   }
   private async prefetchUrls(cids: Iterable<string>) {

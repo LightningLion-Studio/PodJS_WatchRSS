@@ -1,3 +1,4 @@
+import {OfflineBadge, OFFLINE_BADGE_SPACE} from "./OfflineBadge.tsx";
 import {Image,Text,View} from "@pocketjs/framework/components";
 import {createEffect,createMemo,createSignal,Show} from "solid-js";
 import {createGesture} from "@pocketjs/framework/gesture";
@@ -17,6 +18,7 @@ export interface SavedDisplayItem {
   savedAt:number;
   sortOrder:number;
   articleId?:string;
+  offlineCandidate?:boolean;
   awemeId?:string;
 }
 
@@ -80,14 +82,18 @@ export function SavedItemsScreen(props:{width:number;height:number;active:boolea
     (!!dragKey() && !!scroller && (touchY<42 || touchY>props.height-42)));
   const lines=(text:string,size:number,width:number,maxLines:number)=>measuredLines(text,width,t=>getOps().measureText(t,size===17?22:size===14?1:0),maxLines).join("\n");
   const oneLine=(text:string,size:number,width:number)=>lines(text,size,width,1);
-  const card=(item:SavedDisplayItem,floating=false)=><View onPress={floating?undefined:()=>{if(!dragKey()&&!swipeKey())props.onOpen(item);}} focusable={!floating} accessibilityHidden={floating} accessibilityRole="button" accessibilityLabel={`文章：${item.title}，${item.channelTitle} · ${savedTime(item.savedAt)}，${item.summary||"暂无摘要"}`} accessibilityHint="长按可拖动排序，左滑移除" class="absolute inset-0 rounded-[16]" style={{translateX:floating?0:swipeKey()===item.key?swipeOffset():0,bgColor:floating?"#2a2a2a":"#1c1f21"}}><Text class="absolute left-[14] right-[6] top-[14] text-[17px] leading-[21] text-[#f5f5f5]">{oneLine(item.title,17,props.width-2*SAFE-20)}</Text><Text class="absolute left-[14] right-[6] top-[35] text-sm leading-[17] text-[#b6b6b6]">{oneLine(`${item.channelTitle} · ${savedTime(item.savedAt)}`,14,props.width-2*SAFE-20)}{"\n"}{oneLine(item.summary||"暂无摘要",14,props.width-2*SAFE-20)}</Text></View>;
+  const card=(item:SavedDisplayItem,floating=false)=>{
+    const badgeId = !floating && item.offlineCandidate ? item.articleId : undefined;
+    const textWidth = props.width-2*SAFE-20-(badgeId ? OFFLINE_BADGE_SPACE : 0);
+    return <View onPress={floating?undefined:()=>{if(!dragKey()&&!swipeKey())props.onOpen(item);}} focusable={!floating} accessibilityHidden={floating} accessibilityRole="button" accessibilityLabel={`文章：${item.title}，${item.channelTitle} · ${savedTime(item.savedAt)}，${item.summary||"暂无摘要"}`} accessibilityHint="长按可拖动排序，左滑移除" class="absolute inset-0 rounded-[16]" style={{translateX:floating?0:swipeKey()===item.key?swipeOffset():0,bgColor:floating?"#2a2a2a":"#1c1f21"}}><Text class="absolute left-[14] right-[6] top-[14] text-[17px] leading-[21] text-[#f5f5f5]">{oneLine(item.title,17,textWidth)}</Text><Text class="absolute left-[14] right-[6] top-[35] text-sm leading-[17] text-[#b6b6b6]">{oneLine(`${item.channelTitle} · ${savedTime(item.savedAt)}`,14,textWidth)}{"\n"}{oneLine(item.summary||"暂无摘要",14,textWidth)}</Text><OfflineBadge kind="article" id={badgeId} center/></View>;
+  };
   const skeleton=(index:number):ScrollEntry=>({height:ROW_HEIGHT,render:()=> <View class="absolute inset-0 rounded-[16] bg-[#1c1f21]" style={{opacity:skeletonAlpha()}}>
     <View class="absolute left-[10] top-[11] h-[10] rounded-[6] bg-[#484b4d]" style={{width:(props.width-2*SAFE-20)*(index%2===0?.78:.66)}}/>
     <View class="absolute left-[10] top-[35] h-[8] rounded-[6] bg-[#3a3d3f]" style={{width:(props.width-2*SAFE-20)*(index%3===0?.72:index%3===1?.64:.81)}}/>
     <View class="absolute left-[10] top-[48] h-[8] rounded-[6] bg-[#3a3d3f]" style={{width:(props.width-2*SAFE-20)*(index%3===0?.88:index%3===1?.82:.58)}}/>
   </View>});
   const entries=createMemo<ScrollEntry[]>(()=>[
-    {height:HEADER_HEIGHT,render:()=> <View class="absolute inset-0"><Text accessibilityRole="header" class="absolute left-[0] right-[0] top-[3] text-center text-[21px] leading-[26] text-[#f5f5f5]">{title()}</Text><Text class="absolute left-[4] right-[4] top-[30] text-xs leading-[17] text-[#b6b6b6]">{lines("保存在本地，离线可读，长按可拖动排序",12,props.width-2*SAFE-8,2)}</Text></View>},
+    {height:HEADER_HEIGHT,render:()=> <View class="absolute inset-0"><Text accessibilityRole="header" class="absolute left-[0] right-[0] top-[3] text-center text-[21px] leading-[26] text-[#f5f5f5]">{title()}</Text><Text class="absolute left-[4] right-[4] top-[30] text-xs leading-[17] text-[#b6b6b6]">{lines("长按可拖动排序",12,props.width-2*SAFE-8,2)}</Text></View>},
     ...(!props.loading?[{height:PROMPT_HEIGHT,render:()=> <View class="absolute inset-0">
       <View onPress={props.onSync} focusable={!!props.onSync} accessibilityRole="button" accessibilityLabel={`开始${operation()}`} class="absolute left-[0] right-[0] top-[0] h-[48] rounded-[24] bg-[#2a2a2a] items-center justify-center active:scale-96"><Text class="text-[17px] leading-[21] text-[#f5f5f5]">开始{operation()}</Text></View>
       <View onPress={()=>setDownload(true)} focusable accessibilityRole="button" accessibilityLabel="下载手机端App" class="absolute left-[0] right-[0] top-[56] h-[52] items-center justify-center active:scale-96"><Text class="text-xs leading-[17] text-[#b6b6b6]">下载手机端App以完成{operation()}</Text></View>

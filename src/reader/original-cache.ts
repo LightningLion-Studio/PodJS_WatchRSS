@@ -1,9 +1,10 @@
+import type {RequestLifetime} from "../cloud/types";
 import type { SqlDatabase } from "../core/types.ts";
 import { resolveUrl } from "../core/parser.ts";
 import { articlePreview } from "../core/preview.ts";
 import { extractReadableHtmlAsync } from "./content.ts";
 
-export interface OriginalDownload { cancelled:boolean; cancel?:()=>void }
+export interface OriginalDownload { cancelled:boolean; cancel?:()=>void; progress?:(ratio:number)=>void }
 export interface OriginalContent { html:string; sourceUrl:string }
 type Identity={id:number;channelId:number;channelUrl:string;link:string;key:string};
 type Job=OriginalDownload&{id:string;channelId?:number;forced:boolean;started:boolean;promise:Promise<OriginalContent>;resolve:(value:OriginalContent)=>void;reject:(error:unknown)=>void};
@@ -15,7 +16,19 @@ export class OriginalContentCache {
   private paused=new Set<number>();
   private waiters=new Map<number,Set<()=>void>>();
   constructor(private db:SqlDatabase,private download:(url:string,job:OriginalDownload)=>Promise<string>,private concurrency=2,private onStored?:(channelId:string)=>void) {}
-  get(id:string):Promise<OriginalContent> {return this.request(id,true);}
+  get(id:string,lifetime?:RequestLifetime,progress?:(ratio:number)=>void):Promise<OriginalContent> {
+    return this.request(id,true,undefined,lifetime,progress);
+  }
+  async readCached(id:number):Promise<string|null> {
+    const parts:string[]=[];
+    for(let index=0;;index++){
+      const [row]=await this.db.query(`SELECT b.body FROM article_original_chunks b JOIN article_original_meta m
+        ON m.article_id=b.article_id WHERE b.article_id=? AND b.chunk_index=?`,[id,index]);
+      if(!row)break;
+      parts.push(String(row.body));
+    }
+    return parts.length?parts.join(""):null;
+  }
   async prefetch(channelId:string,ids:string[]):Promise<void> {
     // Only the requested channel and uncached articles qualify. Cached HTML is not hydrated for a list.
     const unique=[...new Set(ids)];
@@ -67,16 +80,20 @@ export class OriginalContentCache {
     ]);
     this.onStored?.(channelId);return true;
   }
-  private request(id:string,forced:boolean,channelId?:number):Promise<OriginalContent> {
+  private request(id:string,forced:boolean,channelId?:number,lifetime?:RequestLifetime,progress?:(ratio:number)=>void):Promise<OriginalContent> {
     const existing=this.jobs.get(id);
     if(existing){
+      if(existing.cancelled)return existing.promise.catch(()=>this.request(id,forced,channelId,lifetime,progress));
       if(forced){existing.forced=true;if(!existing.started){const index=this.queue.indexOf(existing);if(index>=0){this.queue.splice(index,1);this.queue.unshift(existing);}}}
       return existing.promise;
     }
     let resolve!:(value:OriginalContent)=>void,reject!:(error:unknown)=>void;
     const promise=new Promise<OriginalContent>((yes,no)=>{resolve=yes;reject=no;});
-    const job:Job={id,forced,channelId,started:false,cancelled:false,promise,resolve,reject};
-    this.jobs.set(id,job);if(forced)this.queue.unshift(job);else this.queue.push(job);this.pump();return promise;
+    const job:Job={id,forced,channelId,started:false,cancelled:false,promise,resolve,reject,progress};
+    this.jobs.set(id,job);if(forced)this.queue.unshift(job);else this.queue.push(job);
+    const off=lifetime?.onCancel?.(()=>{void this.cancelItems([id]);});
+    this.pump();
+    return off?promise.finally(off):promise;
   }
   private pump() {
     while(this.active<this.concurrency&&this.queue.length){
@@ -132,6 +149,7 @@ export class OriginalContentCache {
     statements.push({sql:`INSERT INTO article_previews(article_id,summary,image_url) SELECT ?,?,? WHERE ${condition} ON CONFLICT(article_id) DO UPDATE SET summary=CASE WHEN article_previews.summary IS NULL OR article_previews.summary='' THEN excluded.summary ELSE article_previews.summary END,image_url=CASE WHEN article_previews.image_url IS NULL OR article_previews.image_url='' THEN excluded.image_url ELSE article_previews.image_url END`,params:[identity.id,preview.summary??"",preview.imageUrl??"",...match]});
     statements.push({sql:`INSERT INTO article_original_meta(article_id,source_url,fetched_at) SELECT ?,?,? WHERE ${condition} ON CONFLICT(article_id) DO UPDATE SET source_url=excluded.source_url,fetched_at=excluded.fetched_at`,params:[identity.id,sourceUrl,Date.now(),...match]});
     await this.waitUntilSettled(job);this.check(job);await this.db.transaction(statements);this.check(job);this.onStored?.(String(identity.channelId));
+    job.progress?.(1);
     return {html,sourceUrl};
   }
 }
