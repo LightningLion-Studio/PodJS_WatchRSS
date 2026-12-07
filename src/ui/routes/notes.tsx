@@ -1,6 +1,6 @@
 import { Show } from "solid-js";
 import { resolveNoteImageSource } from "../../notes/presentation.ts";
-import { memoRepository } from "../../services.ts";
+import { memoRepository, notifyNotesChanged } from "../../services.ts";
 import {
   NoteActionsScreen,
   NoteDetailScreen,
@@ -23,7 +23,6 @@ interface NotesRoutesProps {
   height: number;
   services: AppServices;
   refreshKey: () => number;
-  bumpRefreshKey: () => void;
   preset: () => NoteDetailProps["preset"];
   backgroundSnapshot: () => NoteDetailProps["backgroundSnapshot"];
   setPage: SetPage;
@@ -33,7 +32,7 @@ interface NotesRoutesProps {
 
 export function NotesRoutes(props: NotesRoutesProps) {
   const finishEditing = () => {
-    props.bumpRefreshKey();
+    notifyNotesChanged();
     props.popPage(true);
   };
 
@@ -44,7 +43,6 @@ export function NotesRoutes(props: NotesRoutesProps) {
           width={props.width}
           height={props.height}
           repository={memoRepository}
-          refreshKey={props.refreshKey()}
           onBrowseReady={ready=>{props.entry.browseReady=ready;}}
           onOpenNote={(noteId) => props.setPage("note-detail", { noteId })}
           onCreateNote={() => props.setPage("note-detail")}

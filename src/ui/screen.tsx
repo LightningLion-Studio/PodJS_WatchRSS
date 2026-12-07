@@ -2068,7 +2068,6 @@ export default function WatchRSS(props: {
               transitionIdle={() => motion.phase === "idle"}
               cancelBack={() => { editorBack = undefined; motion.reset(); setBackOffset(0); }}
               refreshKey={notesRefreshKey}
-              bumpRefreshKey={() => setNotesRefreshKey((value) => value + 1)}
               preset={readerPreset}
               backgroundSnapshot={informationBackground}
               setPage={setPage}

@@ -79,11 +79,38 @@ mock.module('../src/ui/NotePreview.tsx',()=>({notePreviewEntrySteps:function*(){
 mock.module('../src/ui/ReaderBackground.tsx',()=>({ReaderBackground:()=>null}));
 mock.module('../src/ui/reader-fonts.ts',()=>({useReaderFonts:()=>()=>undefined}));
 const {NotesListScreen}=await import('../src/ui/NotesScreen.tsx');
+const {notifyNotesChanged}=await import('../src/notes/changes.ts');
 test('note tap and long-press still address the displayed row after round padding',async()=>{
  shape='round';let dispose!:()=>void,handle:any,opened='',actions='';
  const notes=['first','second'].map(noteId=>({noteId,title:noteId,markdown:'正文',plainText:'正文',pinned:false,updatedAt:1}));
- const tree=createRoot(d=>{dispose=d;return NotesListScreen({width:233,height:233,repository:{list:async()=>notes} as any,onOpenNote:id=>opened=id,onOpenActions:id=>actions=id,onCreateNote:()=>{},onError:()=>{},ref:v=>handle=v});});
+ const tree=createRoot(d=>{dispose=d;return NotesListScreen({width:233,height:233,repository:{listSummaries:async()=>notes} as any,onOpenNote:id=>opened=id,onOpenActions:id=>actions=id,onCreateNote:()=>{},onError:()=>{},ref:v=>handle=v});});
  await new Promise<void>(resolve=>setTimeout(resolve,0));expect(handle.roundInsets().start).toBeGreaterThanOrEqual(0);handle.scroller.scrollTo(100,{immediate:true});
  const first=rowNodes(tree)[2],y=first.props.style.insetT-handle.scroller.offset()+first.props.style.height-2,g=gestures.find(g=>g.onLongPress);
  g.onTap({x:100,y});await Promise.resolve();expect(opened).toBe('first');g.onLongPress({x:100,y});expect(actions).toBe('first');dispose();
+});
+
+test('the mounted notes list refreshes its title and preview on a notes change', async () => {
+ let dispose!:()=>void, reads=0;
+ let note={noteId:'first',title:'旧标题',plainText:'333333',pinned:false};
+ const tree=createRoot(d=>{
+  dispose=d;
+  return NotesListScreen({width:233,height:233,repository:{listSummaries:async()=>{reads++;return [note];}} as any,
+   onOpenNote:()=>{},onOpenActions:()=>{},onCreateNote:()=>{}});
+ });
+ const settle=()=>new Promise<void>(resolve=>setTimeout(resolve,0));
+ const text=()=>nodes(tree).map(node=>node.props.children);
+ try {
+  await settle();
+  expect(text()).toContain('333333');
+  note={...note,title:'新标题',plainText:'444444'};
+  notifyNotesChanged();
+  await settle();
+  expect(text()).toContain('444444');
+  expect(text()).not.toContain('333333');
+  expect(nodes(tree).some(node=>node.props.accessibilityLabel==='备忘录：新标题')).toBe(true);
+ } finally { dispose(); }
+ const before=reads;
+ notifyNotesChanged();
+ await settle();
+ expect(reads).toBe(before);
 });

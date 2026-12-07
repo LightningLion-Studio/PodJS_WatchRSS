@@ -1,3 +1,4 @@
+import {subscribeNotesChanged} from '../notes/changes.ts';
 import {traceServiceWork} from '@podjs/framework/service-trace';
 import {prepareTextLayout} from '@podjs/framework/text-layout';
 import {prepareNotePreviewSteps,noteBlockSourceOffsets,type NotePreviewBlock} from '../notes/preview.ts';
@@ -62,7 +63,11 @@ export function NotesListScreen(props: NotesListScreenProps) {
   let readVersion=0,disposed=false;
   onCleanup(()=>{disposed=true;readVersion++;});
   const load=async()=>{const version=++readVersion;try{const value=await props.repository.listSummaries();if(!disposed&&version===readVersion)setNotes(value);}catch(e){if(!disposed&&version===readVersion)fail(props,e);}finally{if(!disposed&&version===readVersion)setLoaded(true);}};
-  onMount(()=>void load());
+  onMount(() => {
+    const unsubscribe = subscribeNotesChanged(() => void load());
+    onCleanup(unsubscribe);
+    void load();
+  });
   createEffect(on(()=>props.refreshKey,()=>void load(),{defer:true}));
   const cardLayouts=createMemo(()=>notes().map(note=>{
     const textWidth=props.width-2*padding-24;

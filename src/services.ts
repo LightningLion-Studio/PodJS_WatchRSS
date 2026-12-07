@@ -5,6 +5,7 @@ import {recordFailureDiagnostic} from './cloud/record-diagnostic';
 import {mergeBookShelf} from './sync-v3/book-shelf';
 import {openWatchV3Books,readSyncV3PendingBookChapter} from "./sync-v3/book-reader.ts";
 import {bookIdPrefix,isSyncV3Book,syncV3BookSource} from "./sync-v3/book-id.ts";
+import {notifyNotesChanged as publishNotesChanged} from './notes/changes';
 import {NoteAssetFileIndex} from './notes/asset-files';
 import {registerNoteAssetPath} from './notes/presentation';
 import {idleHit} from './diagnostics/idle-counters';
@@ -725,7 +726,7 @@ async function cleanupRemovedContent(content:RemovedLibraryContent):Promise<void
 /** Notify visible collections after a completed phone-library action. */
 export function notifyLibraryChanged(origin:"local"|"remote"="local"){invalidateOfflineStatus();emitChannel({id:"*",kind:"library",origin});}
 
-export function notifyNotesChanged(){emitChannel({id:"*",kind:"notes"});}
+export function notifyNotesChanged(){publishNotesChanged();emitChannel({id:"*",kind:"notes"});}
 
 
 const libraryClearOperation=new LibraryClearOperation(delay),libraryRecoveryOperation=new LibraryClearOperation(delay);
