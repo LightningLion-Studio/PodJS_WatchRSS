@@ -9,6 +9,7 @@ import {initializeCloudHost,cloudHostPorts} from '../cloud/host';
 import {createCloudTransport} from '../cloud/transport';
 import {createCloudAuthorization} from '../cloud/authorization';
 import {cloudGate} from '../cloud/gate';
+import {notifyCloudKeyDelivered} from '../cloud/application';
 import {WatchSetupHandler} from '../onboarding/watch-setup';
 import type {PairingPorts} from './mini-program-pairing';
 import {pairingHostArgs} from './pairing-host-args';
@@ -32,6 +33,6 @@ export function miniProgramPairingHostPorts():PairingPorts{
     clearAndSetOwner:target=>summaryAccountStore.resolveLibraryOwner({userId:target.userId,backendBaseUrl:'https://sly-data-plane.watchrss.cn'},'clear',async()=>{target.check();await clearLocalPrivateLibrary({check:target.check});target.check();}),progress:replacementProgress,
    }),deviceId,installId,active,confirm,pairing,checkSession,now:Date.now,crypto:cloudHostPorts.v2Crypto,readAccount:()=>summaryAccountStore.read(),saveAccount:account=>summaryAccountStore.save(account,undefined,()=>{if(!active())throw Error('pairing_cancelled');}),publicKey:userId=>prepareKeys(userId).publicKeySpki(userId,deviceId),registerSelf:async account=>{await(await scope(account.userId)).registerSelf();},verifiedReady:async userId=>(await scope(userId)).verifiedReady(),currentKeyVersion:async userId=>{
    const authorization=await scope(userId);if(!await authorization.verifiedReady())return 0;return authorization.currentKeyVersion();
-  },trust:async userId=>(await scope(userId)).trust(),acceptDelivery:async(userId,envelopes,trust,attestation)=>(await scope(userId)).acceptDelivery(userId,envelopes,trust,attestation)});
+  },trust:async userId=>(await scope(userId)).trust(),acceptDelivery:async(userId,envelopes,trust,attestation)=>{const result=await(await scope(userId)).acceptDelivery(userId,envelopes,trust,attestation);if(result==='ready')notifyCloudKeyDelivered();return result;}});
  }};
 }
