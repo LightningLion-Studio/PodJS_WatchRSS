@@ -126,13 +126,13 @@ function start(){
    return next;
   };
   const clearV2Keys=()=>{for(const key of heldKeys.values())key.fill(0);heldKeys.clear();};cleanups.push(clearV2Keys);
-  let reader: {scope:string; cancelHttp():void; books:WatchV3Books; runtime:WatchV3Runtime;deviceId:string;cache:WatchBlockCache}|undefined;
+  let reader: {scope:string; cancelPending():void; books:WatchV3Books; runtime:WatchV3Runtime;deviceId:string;cache:WatchBlockCache}|undefined;
   const catalogSyncActive = () => {
     const phase = runtime?.service.status.phase;
     return phase === 'downloading' || phase === 'merging';
   };
   let readerTransport:{scope:string;caps:import('../sync-v3/http').BlobTransport}|undefined;
-  const clearReader=()=>{const previous=reader;reader=undefined;readerTransport=undefined;previous?.books.close();previous?.cancelHttp();invalidateOfflineStatus();};
+  const clearReader=()=>{const previous=reader;reader=undefined;readerTransport=undefined;previous?.books.close();previous?.cancelPending();invalidateOfflineStatus();};
   cleanups.push(clearReader);
   const openReader=async()=>{
    const account=await summaryAccountStore.read(),scope=cloudAccountIdentity(account);
@@ -166,7 +166,7 @@ function start(){
     if(method!=='file.delete'&&method!=='file.closeText')requireCurrent();
     return method==='http.download'?download<T>(args):host<T>(method,args);
    };
-   const [{createCloudHostPorts},{createWatchBlockCache}]=await Promise.all([
+   const [{createCloudHostPorts},{createWatchBlockCache,watchCacheInvalidation}]=await Promise.all([
     import('./host-ports'),import('../sync-v3/block-cache'),
    ]);
    await current();
@@ -208,11 +208,8 @@ function start(){
      v3.api.setBlobTransport(meta.blobTransport);
     }
    }).catch(()=>{});
-   let invalidation: ReturnType<typeof setTimeout> | undefined;
-   const cache=createWatchBlockCache(request,{require:requireCurrent},scope,current,()=>{
-    if(invalidation!==undefined)return;
-    invalidation=setTimeout(()=>{invalidation=undefined;invalidateOfflineStatus();},300);
-   });
+   const invalidation=watchCacheInvalidation(invalidateOfflineStatus);
+   const cache=createWatchBlockCache(request,{require:requireCurrent},scope,current,invalidation.schedule);
    let prefetchApi:{lifetime:import('./types').RequestLifetime;api:SyncV3ReaderHttp}|undefined;
    const backgroundApi=(lifetime:import('./types').RequestLifetime)=>{
     const requirePrefetch=()=>{
@@ -234,7 +231,7 @@ function start(){
    };
    const books=new WatchV3Books(v3,request,cache,new WatchCloudCodec(ports.crypto,{require:requireCurrent}),deviceId,current,()=>{scheduler?.trigger('library');},()=>!!prefetchEligible(),backgroundApi);
    books.setCatalogSyncActive(catalogSyncActive());
-   return reader={scope,books,runtime:v3,deviceId,cache,cancelHttp(){for(const cancel of downloads)cancel();}};
+   return reader={scope,books,runtime:v3,deviceId,cache,cancelPending(){invalidation.close();for(const cancel of downloads)cancel();}};
   };
   cleanups.push(bindWatchV3Books(async()=> (await openReader())?.books),bindWrb3(async()=>{
    const session=await openReader();

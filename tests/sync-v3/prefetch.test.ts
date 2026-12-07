@@ -3,15 +3,16 @@ import {expect, test} from 'bun:test';
 import {SyncV2Lifetime} from '../../src/sync-v2/lifetime';
 import {OfflineQueue} from '../../src/sync-v3/offline-queue';
 import {hex} from '@podjs/framework/crypto';
-import type {RequestLifetime} from '../../src/cloud/types';
+import {__pumpPodEvents} from '@podjs/framework/watch';
+import type {HttpResponse, RequestLifetime} from '../../src/cloud/types';
 import {WatchV3Books} from '../../src/sync-v3/book-reader';
 import {bookIdPrefix} from '../../src/sync-v3/book-id';
-import type {SyncV3ReaderHttp} from '../../src/sync-v3/reader-http';
+import {SyncV3ReaderHttp} from '../../src/sync-v3/reader-http';
 import type {WatchV3Runtime} from '../../src/sync-v3/watch-runtime';
 import type {WatchCloudCodec} from '../../src/cloud/codec';
-import {WatchBlockCache} from '../../src/sync-v3/block-cache';
+import {WatchBlockCache, watchCacheInvalidation} from '../../src/sync-v3/block-cache';
 import {encodeCatalogPage} from '../../src/sync-v3/catalog';
-import {concat, context} from '../../src/sync-v3/crypto';
+import {concat, context, text, utf8} from '../../src/sync-v3/crypto';
 import {DemandReader} from '../../src/sync-v3/demand';
 import {BookPrefetch, type PrefetchBook} from '../../src/sync-v3/prefetch';
 import {blobIdentity, catalogGzip, chunkSize, cid, sealManifest, sealRecord, manifestIndex, type BlobKind} from '../../src/sync-v3/wrc3';
@@ -20,7 +21,7 @@ import {crypto} from './crypto-fixture';
 
 const ctx = context(crypto, '66666666-7777-4888-8999-aaaaaaaaaaaa', async () => new Uint8Array(32));
 
-async function fixture(budget?: number) {
+async function fixture(budget?: number, removed?: () => void) {
   const db = new Database();
   const files = new Map<string, Uint8Array>();
   const objects = new Map<string, Uint8Array>();
@@ -32,7 +33,7 @@ async function fixture(budget?: number) {
       db.transaction(() => statements.forEach(({sql, params}) => db.run(sql, (params ?? []) as string[])))();
     },
   }, {read: async path => files.get(path), writeAtomic: async (path, bytes) => { files.set(path, bytes); },
-    remove: async path => { files.delete(path); }, size: async path => files.get(path)?.length}, 'test', budget);
+    remove: async path => { files.delete(path); }, size: async path => files.get(path)?.length}, 'test', budget, Date.now, removed);
   async function blob(name: string, kind: BlobKind, pages: Uint8Array[]) {
     const plain = concat(...pages), hash = await crypto.sha256(plain);
     const identity = await blobIdentity(ctx, 1, kind, hash);
@@ -208,6 +209,100 @@ test('a complete offline book requires catalog, manifests, and every body chunk 
     expect(await f.reader.bookOffline(book)).toBe(false);
     expect(await f.reader.bookOffline(book, 101)).toBe(false);
   } finally { f.close(); }
+});
+
+test('Watch offline download evicts cached files and retries direct OSS without browser timers', async () => {
+  const events: {t: string; id: number; ok: boolean}[] = [];
+  const requests: {t: string; id: number; method?: string; args?: unknown}[] = [];
+  let invalidations = 0;
+  const invalidation = watchCacheInvalidation(() => { invalidations++; });
+  const f = await fixture(206_000, invalidation.schedule);
+  const book = f.books[0];
+  const libraryId = '66666666-7777-4888-8999-aaaaaaaaaaaa';
+  const directOrigin = 'https://blobs.watchrss.cn/';
+  const attempts = new Map<string, number>();
+  const urlRequests: string[] = [];
+  const retryCid = [...f.names].find(([, name]) => name === 'AB0')![0];
+  const api = new SyncV3ReaderHttp({request: async (request): Promise<HttpResponse> => {
+    if (request.url.endsWith('/blobs/download-urls')) {
+      expect(request.method).toBe('POST');
+      const {cids} = JSON.parse(text(request.body!)) as {cids: string[]};
+      urlRequests.push(...cids);
+      const items = cids.map(cid => ({
+        cid, mode: 'direct', wireBytes: f.objects.get(cid)!.length,
+        url: directOrigin + cid, headers: {}, expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      }));
+      return {status: 200, headers: {}, body: utf8(JSON.stringify({items, missing: []}))};
+    }
+    expect(request.url.startsWith(directOrigin)).toBe(true);
+    expect(request.method).toBe('GET');
+    const cid = request.url.slice(directOrigin.length);
+    const attempt = (attempts.get(cid) ?? 0) + 1;
+    attempts.set(cid, attempt);
+    if (cid === retryCid && attempt <= 2) {
+      return {status: attempt === 1 ? 403 : 503, headers: {}, body: new Uint8Array()};
+    }
+    const body = f.objects.get(cid)!;
+    return request.headers.Range
+      ? {status: 206, headers: {'content-range': `bytes 0-${body.length - 1}/${body.length}`}, body}
+      : {status: 200, headers: {}, body};
+  }}, 'https://backend.example', async () => ({token: 'fixture', deviceId: 'watch'}));
+  api.setBlobTransport({directDownload: true, directUpload: false, maxIntentBatch: 32, maxDownloadBatch: 64, presignTtlSeconds: 300});
+  const row = {envelope: {entityId: 'book', hlc: '0000000000001-0000-0'}, payload: {...book, title: 'Book'}};
+  const store = {
+    cursor: async () => ({libraryId, after: '1'}),
+    project: async () => row,
+    intent: async () => undefined,
+  } as unknown as WatchV3Runtime['store'];
+  const books = new WatchV3Books({context: ctx, api, store},
+    async () => { throw Error('unexpected host call'); }, f.cache, {} as WatchCloudCodec,
+    'watch', async () => {}, () => {}, () => false);
+  const podGlobal = globalThis as {pod?: unknown};
+  const previousPod = podGlobal.pod;
+  const timeout = Object.getOwnPropertyDescriptor(globalThis, 'setTimeout')!;
+  podGlobal.pod = {
+    capabilities: () => JSON.stringify(['runtime.timer']),
+    takeEvents: () => JSON.stringify(events.splice(0)),
+    emit: (line: string) => { requests.push(JSON.parse(line)); },
+  };
+  Object.defineProperty(globalThis, 'setTimeout', {get() { throw new ReferenceError('setTimeout is not defined'); }});
+  try {
+    // Make room for the selected book by evicting unrelated cached entries.
+    for (const other of f.books.slice(1)) {
+      await f.cache.manifests.put(other.bodyManifestCid, new Uint8Array(chunkSize));
+    }
+    const progress = [0];
+    const id = bookIdPrefix + 'book';
+    await books.enqueueOffline(lifetime => books.downloadBookOffline(id, ratio => progress.push(ratio), lifetime));
+    expect(progress).toEqual([0, 2/7, 3/7, 4/7, 5/7, 6/7, 1]);
+    expect(await books.bookOffline(id)).toBe(true);
+    for (const other of f.books.slice(1)) expect(await f.cache.manifests.has(other.bodyManifestCid)).toBe(false);
+    expect(attempts.size).toBe(7);
+    expect(attempts.get(retryCid)).toBe(3);
+    expect(urlRequests.filter(cid => cid === retryCid)).toHaveLength(2);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({t: 'service.request', method: 'runtime.delay', args: {milliseconds: 300}});
+
+    events.push({t: 'service.result', id: requests[0].id, ok: true});
+    __pumpPodEvents();
+    await Promise.resolve();
+    expect(invalidations).toBe(1);
+
+    invalidation.schedule();
+    invalidation.close();
+    expect(requests.at(-1)).toMatchObject({t: 'service.cancel', id: requests[1].id});
+    events.push({t: 'service.result', id: requests[1].id, ok: true});
+    __pumpPodEvents();
+    await Promise.resolve();
+    expect(invalidations).toBe(1);
+  } finally {
+    Object.defineProperty(globalThis, 'setTimeout', timeout);
+    invalidation.close();
+    if (previousPod === undefined) delete podGlobal.pod;
+    else podGlobal.pod = previousPod;
+    books.close();
+    f.close();
+  }
 });
 
 test('resuming a cached book decrypts and derives keys only for manifests and missing records', async () => {

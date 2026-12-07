@@ -2,6 +2,7 @@ import {createCloudHostPorts, type CloudHostRequest} from '../cloud/host-ports';
 import type {CloudGuard} from '../cloud/guard';
 import {projectionSql} from '../sync-v2/host';
 import {hex, sha256Hex} from '@podjs/framework/crypto';
+import {delay} from '@podjs/framework/services';
 import type {CloudBlobStore} from '../cloud/cache';
 import type {SqlDatabase} from '../core/types';
 import type {BlockCache, CacheWriteGuard} from './bluetooth';
@@ -208,4 +209,28 @@ export function createWatchBlockCache(host: CloudHostRequest, guard: CloudGuard,
       return stat.exists && stat.file ? stat.size : undefined;
     },
   }, scope, undefined, undefined, removed);
+}
+
+export function watchCacheInvalidation(invalidate: () => void) {
+  let pending: ReturnType<typeof delay> | undefined;
+  let closed = false;
+  return {
+    schedule() {
+      if (closed || pending) return;
+      const timer = pending = delay(300);
+      void timer.result.then(() => {
+        if (pending !== timer) return;
+        pending = undefined;
+        invalidate();
+      }, () => {
+        if (pending === timer) pending = undefined;
+      }).catch(() => {});
+    },
+    close() {
+      closed = true;
+      const timer = pending;
+      pending = undefined;
+      timer?.cancel();
+    },
+  };
 }
