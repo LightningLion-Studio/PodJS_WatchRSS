@@ -63,8 +63,10 @@ async function makeEntity(
   };
 }
 
-test('Astra P0-2: WatchV3Books displays and edits readRanges=[[3000,5100]] without swallowing unread/read ops', async () => {
+test('WatchV3Books displays and edits existing read ranges without structuredClone', async () => {
   const sql = new Database();
+  const clone = Object.getOwnPropertyDescriptor(globalThis,'structuredClone')!;
+  Object.defineProperty(globalThis,'structuredClone',{...clone,value:undefined});
   try {
     const store = new WatchSyncV3Store(database(sql), 'astra-p0-2', cipher, async () => new Uint8Array());
     const bookId = 'book-ranges-1';
@@ -175,6 +177,9 @@ test('Astra P0-2: WatchV3Books displays and edits readRanges=[[3000,5100]] witho
       ['Ch 4001', true],
     ]);
 
+    await expect(reader.edit(`sync3:${bookId}:4000`, {read: true})).resolves.toBeUndefined();
+    expect(await store.intent('book_progress',bookId)).toBeUndefined();
+
     // 2. Mark chapter 4000 unread -> must NOT be swallowed; splits readRanges and writes HLC stamp!
     await reader.edit(`sync3:${bookId}:4000`, {read: false});
     const intent1 = await store.intent('book_progress', bookId);
@@ -205,7 +210,10 @@ test('Astra P0-2: WatchV3Books displays and edits readRanges=[[3000,5100]] witho
     expect(p2.readRanges).toEqual([[3000, 5100]]);
     expect(p2.ordinalStamps['4000']?.read?.v).toBe(1);
     expect(intent2!.hlc > intent1!.hlc).toBe(true);
-  } finally { sql.close(); }
+  } finally {
+    Object.defineProperty(globalThis,'structuredClone',clone);
+    sql.close();
+  }
 });
 
 test('Astra P0-3: mergeBookProgress preserves explicit read HLC stamps for 3-way associativity and enforces 2048 readRanges limit', () => {

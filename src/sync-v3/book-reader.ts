@@ -314,17 +314,17 @@ export class WatchV3Books {
       const {book:bookId,ordinal} = route;
       const book = await this.book(bookId);
       if (!book || ordinal > book.chapterCount || book.progress?.deletedOrdinals.includes(ordinal)) return;
+      const old = book.progress;
+      if ('read' in change && Boolean(old && isOrdinalRead(old, ordinal)) === change.read) return;
       const at = 'progress' in change ? change.progress.updatedAt : Date.now();
       const hlc = typeof this.runtime.store.nextHlc === 'function'
         ? await this.runtime.store.nextHlc(this.deviceId, at)
         : watchHlc(at, this.deviceId);
-      const old = book.progress;
-      const progress: BookProgress = old ? structuredClone(old) : {
+      const progress: BookProgress = old ? JSON.parse(JSON.stringify(old)) : {
         bookId,cursorHlc:zeroHlc,currentOrdinal:0,currentOffsetBytes:0,currentProgressMicros:0,
         readMaxOrdinal:0,readMaxHlc:zeroHlc,unreadExceptions:[],extraRead:[],starredOrdinals:[],deletedOrdinals:[],ordinalStamps:{},
       };
       if ('read' in change) {
-        if (isOrdinalRead(progress, ordinal) === change.read) return;
         const applyAsRanges = () => {
           const base = stateToReadRanges(progress);
           const nextRanges = change.read
