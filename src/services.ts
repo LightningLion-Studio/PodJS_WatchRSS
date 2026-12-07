@@ -253,6 +253,23 @@ async function localArticleState(id: string) {
     FROM articles a JOIN channels c ON c.id=a.channel_id WHERE a.id=?`, [Number(id)]))[0];
 }
 
+/** Keep ordinary original-page reads separate from the RSS body. Only a
+ * deliberate offline download fills an empty reader body from that cache. */
+async function persistRssOfflineBody(id: string, link: string) {
+  const item=Number(id);
+  const missing = `EXISTS(SELECT 1 FROM articles a WHERE a.id=? AND a.link=? AND
+    NOT COALESCE(${localBody},0) AND NOT ${pendingBody} AND ${originalBody})`;
+  await db.transaction([
+    {sql:`DELETE FROM article_body_chunks WHERE article_id=? AND ${missing}`,params:[item,item,link]},
+    {sql:`UPDATE articles SET content=NULL WHERE id=? AND ${missing}`,params:[item,item,link]},
+    {sql:`INSERT INTO article_body_chunks(article_id,chunk_index,body)
+      SELECT article_id,chunk_index,body FROM article_original_chunks WHERE article_id=? AND ${missing}`,
+      params:[item,item,link]},
+  ]);
+  const row=await localArticleState(id);
+  if (!row || row.link!==link || !Number(row.native_body) || Number(row.pending)) throw Error('article_body_unavailable');
+}
+
 const localOfflineQueue = new OfflineQueue();
 async function bookChapterForItem(id: string) {
   const [row] = await db.query('SELECT book_id,chapter_index FROM sync_book_aliases WHERE item_id=? ORDER BY book_id,chapter_index LIMIT 1',[Number(id)]);
@@ -275,7 +292,7 @@ bindOfflineDownloads({
       }
       const chapter = await bookChapterForItem(id);
       if (chapter && await (await openWatchV3Books())?.bookOffline(chapter)) return 'offline';
-    } else if (Number(row.original_body) || Number(row.native_body) && !Number(row.original_mode)) return 'offline';
+    } else if (Number(row.original_mode) ? Number(row.original_body) : Number(row.native_body)) return 'offline';
     const books = await openWatchV3Books();
     const manifest = await books?.rssManifest(link,String(row.source));
     if (manifest && await books?.rssOffline(manifest)) return 'offline';
@@ -294,23 +311,27 @@ bindOfflineDownloads({
     appLogger.d('OfflineDownload',`${kind} queued`);
     const books = await openWatchV3Books().catch(() => undefined);
     const enqueue = books ? books.enqueueOffline.bind(books) : localOfflineQueue.enqueue.bind(localOfflineQueue);
-    try { await enqueue(async lifetime => {
-      if (kind === 'book' || isSyncV3Book(id)) {
-        if (!books) throw Error('cloud_account_busy');
-        return books.downloadBookOffline(id,progress,lifetime);
-      }
-      const row = await localArticleState(id);
-      if (!row || !lifetime.isCurrent()) throw Error('client_preload_cancelled');
-      const link = String(row.link ?? '');
-      if (Number(row.pending) || isImportedContentUrl(link)) {
-        const chapter = await bookChapterForItem(id);
-        if (chapter && books) return books.downloadBookOffline(chapter,progress,lifetime);
-      }
-      const manifest = await books?.rssManifest(link,String(row.source));
-      if (manifest && books) return books.downloadArticleOffline(manifest,progress,lifetime);
-      if (Number(row.pending) || isImportedContentUrl(link)) throw Error('article_body_unavailable');
-      await originalCache.get(id,lifetime,progress);
-    });
+    try {
+      await enqueue(async lifetime => {
+        if (kind === 'book' || isSyncV3Book(id)) {
+          if (!books) throw Error('cloud_account_busy');
+          return books.downloadBookOffline(id,progress,lifetime);
+        }
+        const row = await localArticleState(id);
+        if (!row || !lifetime.isCurrent()) throw Error('client_preload_cancelled');
+        const link = String(row.link ?? '');
+        if (Number(row.pending) || isImportedContentUrl(link)) {
+          const chapter = await bookChapterForItem(id);
+          if (chapter && books) return books.downloadBookOffline(chapter,progress,lifetime);
+        }
+        const manifest = await books?.rssManifest(link,String(row.source));
+        if (manifest && books) return books.downloadArticleOffline(manifest,progress,lifetime);
+        if (Number(row.pending) || isImportedContentUrl(link)) throw Error('article_body_unavailable');
+        await originalCache.get(id,lifetime,ratio=>progress(.99*ratio));
+        if (!lifetime.isCurrent()) throw Error('client_preload_cancelled');
+        if (!Number(row.original_mode)) await persistRssOfflineBody(id,link);
+        progress(1);
+      });
       appLogger.d('OfflineDownload',`${kind} persisted`);
     } catch (error) {
       appLogger.d('OfflineDownload',`${kind} failed`);
@@ -492,8 +513,6 @@ export const services: AppServices = {
     const body=await readReaderBody(db,importedTextStore,id,link,async()=>{
       const native=await repo.getArticleBody(Number(id));
       if(native?.trim())return native;
-      const cached=await originalCache.readCached(Number(id));
-      if(cached)return hydrateStoredContent(cached);
       return cloudBody().catch(()=>null);
     },rows[0].description,async itemId=>{
       const chapter=await readSyncV3PendingBookChapter(db,itemId,undefined,reportDownload(id));
@@ -517,11 +536,12 @@ export const services: AppServices = {
     article.offlineMediaFailures=offline.failed;
     return article;
   },
-  async getOriginalArticle(id) {
+  getOriginalArticle(id) {
     if(!isSyncV3Book(id))return originalArticle(id);
-    const article=await services.getArticle(id);
-    if(!article)throw Error('文章不存在');
-    return article;
+    return services.getArticle(id).then(article=>{
+      if(!article)throw Error('文章不存在');
+      return article;
+    });
   },
   async addChannel(url) {
     await init();

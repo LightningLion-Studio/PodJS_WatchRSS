@@ -19,16 +19,6 @@ export class OriginalContentCache {
   get(id:string,lifetime?:RequestLifetime,progress?:(ratio:number)=>void):Promise<OriginalContent> {
     return this.request(id,true,undefined,lifetime,progress);
   }
-  async readCached(id:number):Promise<string|null> {
-    const parts:string[]=[];
-    for(let index=0;;index++){
-      const [row]=await this.db.query(`SELECT b.body FROM article_original_chunks b JOIN article_original_meta m
-        ON m.article_id=b.article_id WHERE b.article_id=? AND b.chunk_index=?`,[id,index]);
-      if(!row)break;
-      parts.push(String(row.body));
-    }
-    return parts.length?parts.join(""):null;
-  }
   async prefetch(channelId:string,ids:string[]):Promise<void> {
     // Only the requested channel and uncached articles qualify. Cached HTML is not hydrated for a list.
     const unique=[...new Set(ids)];
@@ -91,7 +81,7 @@ export class OriginalContentCache {
     const promise=new Promise<OriginalContent>((yes,no)=>{resolve=yes;reject=no;});
     const job:Job={id,forced,channelId,started:false,cancelled:false,promise,resolve,reject,progress};
     this.jobs.set(id,job);if(forced)this.queue.unshift(job);else this.queue.push(job);
-    const off=lifetime?.onCancel?.(()=>{void this.cancelItems([id]);});
+    const off=lifetime?.onCancel(()=>{if(this.jobs.get(id)===job)void this.cancelItems([id]);});
     this.pump();
     return off?promise.finally(off):promise;
   }

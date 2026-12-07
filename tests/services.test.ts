@@ -1,3 +1,4 @@
+import {observeOfflineTarget, requestOfflineDownload} from "../src/reader/offline-download";
 import {RssLocalAccess} from '../src/rss/acquisition';
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -391,6 +392,37 @@ test("original article is cached separately, shared across callers and keeps RSS
   expect(await services.services.getArticle(article.id)).toEqual(initial);
   expect(database.query("SELECT use_original_content FROM source_preferences WHERE channel_id=?").get(Number(channel.id))).toBeNull();
  }finally{feedBytes=saved;}
+});
+
+test("explicit offline download fills a missing RSS reader body", async () => {
+ const saved=feedBytes;
+ feedBytes=new TextEncoder().encode('<rss><channel><title>离线正文</title><item><guid>offline-body</guid><title>离线正文文章</title><link>https://example.test/offline-body/item</link><description>只有摘要</description></item></channel></rss>');
+ let stop=()=>{};
+ try {
+  const channel=await services.services.addChannel("https://example.test/offline-body/feed.xml");
+  // A cloud bookmark projects metadata without the RSS body.
+  database.run("UPDATE articles SET content=NULL WHERE channel_id=?",[Number(channel.id)]);
+  const [article]=await services.services.listArticles({channelId:channel.id});
+  expect(article.offlineCandidate).toBe(true);
+  expect((await services.services.getArticle(article.id))?.content).toBe("只有摘要");
+  originalHtml="<article><p>用户下载的完整正文</p></article>";
+  const before=originalDownloads;
+  const target={kind:"article",id:article.id} as const;
+  let sawProgress=false;
+  const completed=Promise.withResolvers<void>();
+  stop=observeOfflineTarget(target,state=>{
+   if(state?.kind==="cloud") {
+    if(sawProgress)completed.reject(Error("offline download returned to the cloud state"));
+    else requestOfflineDownload(target);
+   }
+   if(state?.kind==="downloading")sawProgress=true;
+   if(!state&&sawProgress)completed.resolve();
+  });
+  await completed.promise;
+  expect(originalDownloads).toBe(before+1);
+  expect((await services.services.getArticle(article.id))?.content).toBe("用户下载的完整正文");
+  expect(originalDownloads).toBe(before+1);
+ } finally {stop();feedBytes=saved;}
 });
 
 test("empty original is retryable and never replaces the RSS content",async()=>{
