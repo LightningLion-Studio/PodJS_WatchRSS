@@ -238,7 +238,27 @@ test('resuming a cached book decrypts and derives keys only for manifests and mi
     expect(progress).toEqual([5/7, 6/7, 1]);
     decrypted.length = 0;
     expect(await reader.bookOffline(book)).toBe(true);
-    expect(decrypted).toEqual([manifestIndex, manifestIndex]);
+    expect(decrypted).toEqual([]);
+    expect(derivations).toBe(12);
+  } finally { f.close(); }
+});
+
+test('resuming a book replaces a stale cache index without reading the missing file', async () => {
+  const f = await fixture();
+  try {
+    const book = f.books[0];
+    await f.reader.downloadBook(book, new SyncV2Lifetime(), () => {});
+    const missing = [...f.files.keys()].find(path => path.endsWith('-2.bin'))!;
+    f.files.delete(missing);
+    const removed = f.cache.get.bind(f.cache);
+    f.cache.get = async (blob, index) => {
+      if (index === 2) throw Error('must not read a block already known to be absent');
+      return removed(blob, index);
+    };
+    f.calls.length = 0;
+    await f.reader.downloadBook(book, new SyncV2Lifetime(), () => {});
+    expect(f.calls).toEqual(['AB2']);
+    expect(await f.reader.bookOffline(book)).toBe(true);
   } finally { f.close(); }
 });
 

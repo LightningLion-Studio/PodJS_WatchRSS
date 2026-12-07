@@ -335,7 +335,7 @@ bindOfflineDownloads({
       });
       appLogger.d('OfflineDownload',`${kind} persisted`);
     } catch (error) {
-      appLogger.d('OfflineDownload',`${kind} failed`);
+      appLogger.d('OfflineDownload',`${kind} failed ${recordFailureDiagnostic(error)}`);
       throw error;
     }
   },

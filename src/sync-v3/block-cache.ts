@@ -90,10 +90,17 @@ export class WatchBlockCache implements BlockCache {
     }
     await this.initialize();
     const prefix = this.root + '/' + blob + '-';
-    const rows = await this.db.query(
-      'SELECT path,bytes FROM sync3_watch_chunks WHERE root=? AND path LIKE ?',
-      [this.root, prefix + '%'],
-    );
+    const rows = [];
+    let after = prefix;
+    for (;;) {
+      const page = await this.db.query(
+        'SELECT path,bytes FROM sync3_watch_chunks WHERE root=? AND path LIKE ? AND path>? ORDER BY path LIMIT 512',
+        [this.root, prefix + '%', after],
+      );
+      rows.push(...page);
+      if (page.length < 512) break;
+      after = String(page[page.length - 1].path);
+    }
     const present = new Set<number>();
     if (requireAll && rows.length < range[1] - range[0] + 1) return present;
     const sizes = rows.length >= 16 ? await this.files.sizes?.(this.root).catch(() => undefined) : undefined;

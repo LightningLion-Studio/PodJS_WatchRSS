@@ -65,9 +65,21 @@ export class DemandReader {
       const current = promise;
       void promise.catch(() => { if (this.manifests.get(key) === current) this.manifests.delete(key); });
     }
+    this.rememberManifest(key, promise);
+    return promise;
+  }
+  private rememberManifest(key: string, promise: Promise<OpenManifest>) {
+    this.manifests.delete(key);
     this.manifests.set(key, promise);
     if (this.manifests.size > 4) this.manifests.delete(this.manifests.keys().next().value!);
-    return promise;
+  }
+  private async parsedOnDisk(id: string, kind: BlobKind) {
+    const key = kind + ':' + id;
+    const cached = this.manifests.get(key);
+    if (cached && await this.cache.manifests?.has(id)) {
+      this.rememberManifest(key, cached);
+      return cached;
+    }
   }
   private async loadManifest(id: string, kind: BlobKind, background?: CacheWriteGuard, lifetime?: RequestLifetime) {
     const load = async () => {
@@ -97,7 +109,7 @@ export class DemandReader {
     else await write?.catch(() => {});
     return parsed;
   }
-  private async block(source: OpenManifest, index: number, background?: CacheWriteGuard, lifetime?: RequestLifetime) {
+  private async block(source: OpenManifest, index: number, background?: CacheWriteGuard, lifetime?: RequestLifetime, readCached = true) {
     const {manifest, keyVersion} = source;
     const {segment, start, end} = chunkRange(manifest, index);
     const accept = async (wire: Uint8Array) => {
@@ -108,7 +120,7 @@ export class DemandReader {
           header.gzip !== manifest.compressed) throw Error('client_chunk_corrupt');
       return plain;
     };
-    const cached = await this.cache.get(manifest.blobId, index);
+    const cached = readCached ? await this.cache.get(manifest.blobId, index) : undefined;
     if (cached) {
       try { return await accept(cached); }
       catch { background?.(); await this.cache.remove(manifest.blobId, index); }
@@ -150,8 +162,13 @@ export class DemandReader {
     return plain;
   }
   private async localManifest(id: string, kind: BlobKind) {
+    const parsed = await this.parsedOnDisk(id, kind);
+    if (parsed) return parsed;
     const stored = await this.cache.manifests?.get(id);
-    if (stored && await cid(this.ctx, stored) === id) return openManifest(this.ctx, stored, id, kind);
+    if (!stored || await cid(this.ctx, stored) !== id) return;
+    const manifest = await openManifest(this.ctx, stored, id, kind);
+    this.rememberManifest(kind + ':' + id, Promise.resolve(manifest));
+    return manifest;
   }
 
   async cachedBlocks(source: OpenManifest, first: number, last: number) {
@@ -240,7 +257,7 @@ export class DemandReader {
     // 100% means the entire selection has been checked on disk.
     if (done < total) progress(done / total);
     for (const {source, index} of missing) {
-      await this.backgroundBlock(source, index, check, lifetime);
+      await this.backgroundBlock(source, index, check, lifetime, false);
       check();
       if (++done < total) progress(done / total);
     }
@@ -287,10 +304,16 @@ export class DemandReader {
   }
 
   backgroundManifest(id: string, kind: BlobKind, check: CacheWriteGuard, lifetime: RequestLifetime) {
-    return this.schedule(1, () => { check(); return this.loadManifest(id, kind, check, lifetime); });
+    return this.schedule(1, async () => {
+      check();
+      const source = await this.parsedOnDisk(id, kind) ?? await this.loadManifest(id, kind, check, lifetime);
+      check();
+      this.rememberManifest(kind + ':' + id, Promise.resolve(source));
+      return source;
+    });
   }
-  backgroundBlock(source: OpenManifest, index: number, check: CacheWriteGuard, lifetime: RequestLifetime) {
-    return this.schedule(1, () => { check(); return this.block(source, index, check, lifetime); });
+  backgroundBlock(source: OpenManifest, index: number, check: CacheWriteGuard, lifetime: RequestLifetime, readCached = true) {
+    return this.schedule(1, () => { check(); return this.block(source, index, check, lifetime, readCached); });
   }
   private async prefetchUrls(cids: Iterable<string>) {
     if (!this.http.prefetchDownloadUrls) return;

@@ -50,7 +50,7 @@ export class BookPrefetch {
       for (let page = 0; page < pages; page++) {
         check();
         if (cached.has(page) && page !== currentPage && page !== pages - 1) continue;
-        const bytes = await this.reader.backgroundBlock(catalog, page, check, lifetime);
+        const bytes = await this.reader.backgroundBlock(catalog, page, check, lifetime, cached.has(page));
         const entries = decodeCatalogPage(bytes, page, page === pages - 1);
         if (page === pages - 1 && page * entriesPerPage + entries.length !== book.chapterCount) throw Error('invalid_catalog');
         const entry = entries[Math.max(1, book.currentOrdinal) - 1 - page * entriesPerPage];
@@ -68,7 +68,7 @@ export class BookPrefetch {
     for (const {body, cached, first, last} of bodies) {
       for (let index = first; index <= last; index++) {
         check();
-        if (!cached.has(index)) await this.reader.backgroundBlock(body, index, check, lifetime);
+        if (!cached.has(index)) await this.reader.backgroundBlock(body, index, check, lifetime, false);
       }
     }
     for (const {book, body, cached, first, last} of bodies) {
@@ -76,7 +76,7 @@ export class BookPrefetch {
       for (let i = last - first + 1; i < count; i++) {
         check();
         const index = (first + i) % count;
-        if (!cached.has(index)) await this.reader.backgroundBlock(body, index, check, lifetime);
+        if (!cached.has(index)) await this.reader.backgroundBlock(body, index, check, lifetime, false);
       }
       check();
       this.completed?.(book.id);
