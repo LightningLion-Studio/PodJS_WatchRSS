@@ -169,7 +169,9 @@ async function incrementalFixture(){
   writable:true,migrationState:'v3_ready'};
  f.session.syncV3={
   route:async()=>{calls.push('status');return {track:'v3',status};},
-  sync:async observed=>{calls.push('updates:'+observed.headSeq);if(error){const next=error;error=undefined;throw next;}},
+  sync:async (observed,verifiedHead)=>{
+   expect(verifiedHead).toBe(observed.headSeq==='2'?true:undefined);
+   calls.push('updates:'+observed.headSeq);if(error){const next=error;error=undefined;throw next;}},
   store:{resumeV2:async()=>{}},
  };
  const bootstrap=f.client.bootstrap.bind(f.client);

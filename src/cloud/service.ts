@@ -39,7 +39,10 @@ export type WatchV2Attention='choice_pending'|'cloud_v2_read_only'|'body_channel
 export interface WatchCloudStatus {syncProtocol?:2|3;v2Failure?:true;v2Attention?:WatchV2Attention;resultSequence?:number;restoreProgress?:RestoreProgress;/** A soft deadline after a newly persisted restore unit, not begin/cycle counters. */continuationReady?:boolean;yieldedToWriter?:boolean;ownerChoiceRequired?:boolean;errorCode?:typeof SNAPSHOT_DEFER_CODES[number]|'cloud_host_capability_unavailable'|'cloud_format_upgrade_required'|'sync_upgrade_required'|'library_owner_mismatch'|'cloud_snapshot_progress_stalled'|'cloud_snapshot_unit_capacity';formatEvolution?:{writeV1Enabled:boolean;migrationV1Enabled:false;privateOverlayHeads:number;acceptedOutputObjects:number};formatCompatibility?:CloudCompatibilityStatus;phase:WatchCloudPhase;message:string;usedBytes:number;reservedBytes:number;quotaBytes:number;lastCompletedAt:number;member?:CloudMemberState;retryAtMillis?:number;pendingItems?:number;abandonedItems?:number;retryable?:boolean}
 export interface CloudSession {
  userId:string;deviceId:string;displayName:string;
- syncV3?:Pick<WatchV3Runtime,'route'|'sync'> & Partial<Pick<WatchV3Runtime,'sync3Enabled'>> & {store:Pick<WatchV3Runtime['store'],'resumeV2'>};
+ syncV3?:Pick<WatchV3Runtime,'route'> & Partial<Pick<WatchV3Runtime,'sync3Enabled'>> & {
+  sync(status:SyncV3Status,verifiedHead?:true):Promise<void>;
+  store:Pick<WatchV3Runtime['store'],'resumeV2'>;
+ };
  changes?:CloudChangeDetection;prepareRestore?():Promise<void>;
  restoreCheckpoint?:{receipt?:(id:number)=>void;guardVersion?:string;stalled?:(value:boolean)=>void;readBatch?:<T>(action:()=>Promise<T>)=>Promise<T>;assertCurrent?:()=>Promise<void>;state:WatchCloudStateStore;cache:WatchCloudCache;codec:WatchCloudCodec};
  client:Partial<Pick<WatchCloudClient,'recordsHead'|'refreshR48WriteGate'|'r48WriteEnabled'|'requiredFeatures'>>&Pick<WatchCloudClient,'setEpoch'|'setContentGeneration'|'registerDevice'|'bootstrap'|'snapshotHeads'|'snapshot'|'download'|'acknowledge'|'resolveRssSource'|'reserveSnapshot'|'completeSnapshot'>;
@@ -228,11 +231,11 @@ export class WatchCloudSyncService {
    if(m.sourceDeviceId!==h.sourceDeviceId||m.deviceSequence!==h.deviceSequence||m.keyVersion!==h.keyVersion||!sameRecord(m.parentHeads,h.parentHeads)||!sameRecord(m.observedHeads,h.observedHeads))throw Error('云 manifest 身份不符');return m;
   }finally{key.fill(0);}
  }
- private async finishV3(s:CloudSession,status:SyncV3Status,member:CloudMemberState,current:()=>Promise<void>){
+ private async finishV3(s:CloudSession,status:SyncV3Status,member:CloudMemberState,current:()=>Promise<void>,verifiedHead?:true){
   this.failureStage='sync_v3';
   this.value={...this.value,syncProtocol:3};
   this.set('downloading','正在同步云端资料',member);
-  await s.syncV3!.sync(status);
+  await s.syncV3!.sync(status,verifiedHead);
   await current();
   await this.ports.onChanged?.();
   this.set('complete','云同步完成',member);
@@ -260,7 +263,7 @@ export class WatchCloudSyncService {
   const verified=!manual&&this.value.syncProtocol===3&&s.syncV3&&head&&
    cache?.match(head,expectedScope,s.deviceId,s.userId,(this.ports.now??Date.now)());
   if(verified&&head){
-   try{return await this.finishV3(s,head.status,verified,current);}
+   try{return await this.finishV3(s,head.status,verified,current,true);}
    catch(error){
     cache?.clear();
     if(!cache?.fallback(error))throw error;
