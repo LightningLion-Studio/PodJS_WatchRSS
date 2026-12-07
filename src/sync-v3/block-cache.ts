@@ -10,6 +10,7 @@ import {manifestIndex, readHeader} from './wrc3';
 
 type Files = Pick<CloudBlobStore, 'read' | 'writeAtomic'> & {
   remove(path: string): Promise<void>; size?(path: string): Promise<number | undefined>;
+  sizes?(directory: string): Promise<ReadonlyMap<string, number>>;
 };
 const maxCacheBytes = 96 * 1024 * 1024;
 const cacheRoot = 'watch-cloud-cache/sync3';
@@ -95,6 +96,7 @@ export class WatchBlockCache implements BlockCache {
     );
     const present = new Set<number>();
     if (requireAll && rows.length < range[1] - range[0] + 1) return present;
+    const sizes = rows.length >= 16 ? await this.files.sizes?.(this.root).catch(() => undefined) : undefined;
     for (const row of rows) {
       const path = String(row.path);
       if (!path.startsWith(prefix) || !path.endsWith('.bin')) continue;
@@ -102,7 +104,8 @@ export class WatchBlockCache implements BlockCache {
       if (!/^(0|[1-9][0-9]*)$/.test(rawIndex)) continue;
       const index = Number(rawIndex);
       if (index < range[0] || index > range[1]) continue;
-      if (!this.files.size || await this.files.size(path) === row.bytes) present.add(index);
+      const size = sizes ? sizes.get(path) : this.files.size ? await this.files.size(path) : row.bytes;
+      if (size === row.bytes) present.add(index);
     }
     return present;
   }
@@ -187,6 +190,11 @@ export function createWatchBlockCache(host: CloudHostRequest, guard: CloudGuard,
     read: async path => { await check(); return files.read(path); },
     writeAtomic: async (path, bytes) => { await check(); await files.writeAtomic(path, bytes); },
     remove: async path => { await host('file.delete', {path}); },
+    sizes: async path => {
+      await check();
+      const {entries} = await host<{entries: {path: string; file: boolean; size: number}[]}>('file.list', {path});
+      return new Map(entries.filter(entry => entry.file).map(entry => [entry.path, entry.size]));
+    },
     size: async path => {
       await check();
       const stat = await host<{exists: boolean; file: boolean; size: number}>('file.stat', {path});

@@ -3,6 +3,7 @@ import {invalidateOfflineStatus} from '../reader/offline-download';
 import {OfflineQueue} from './offline-queue';
 import {decodeBase64, encodeBase64} from '@podjs/framework/bytes';
 import type {RequestLifetime} from '../cloud/types';
+import {SyncV2Lifetime} from '../sync-v2/lifetime';
 import {canonicalRssUrl} from '../cloud/rss-identity';
 import type {WatchCloudCodec} from '../cloud/codec';
 import type {BlockCache} from './bluetooth';
@@ -42,6 +43,8 @@ export class WatchV3Books {
   private edits: Promise<unknown> = Promise.resolve();
   private readonly offlineQueue = new OfflineQueue(() => this.pauseOrResumePrefetch());
   private resumePrefetch = false;
+  private catalogSyncActive = false;
+  private revalidateOfflineBook?: () => Promise<void>;
   private loaded?: {id:string;bytes:number};
 
   constructor(private readonly runtime: Pick<WatchV3Runtime,'context'|'store'> & {api:SyncV3ReaderHttp}, private readonly host: CloudHostRequest,
@@ -95,7 +98,12 @@ export class WatchV3Books {
     }
   }
 
-  setCatalogSyncActive(active: boolean) { this.offlineQueue.setCatalogActive(active); }
+  setCatalogSyncActive(active: boolean) {
+    if (active === this.catalogSyncActive) return;
+    this.catalogSyncActive = active;
+    if (!active) void this.revalidateOfflineBook?.().catch(() => {});
+    this.offlineQueue.setCatalogActive(active);
+  }
   enqueueOffline(work: (lifetime: RequestLifetime) => Promise<void>) { return this.offlineQueue.enqueue(work); }
 
   foreground<T>(work: () => Promise<T>) { return this.offlineQueue.foreground(work); }
@@ -210,15 +218,38 @@ export class WatchV3Books {
     const {book, ordinal} = await this.offlineBook(id);
     if (!book || ordinal !== undefined && ordinal > book.chapterCount) throw Error('book_body_unavailable');
     const library = this.library;
-    if (!lifetime.isCurrent()) throw Error('client_preload_cancelled');
-    if (book.body) await this.demand.downloadBook(book.body, lifetime, progress, ordinal);
-    else await this.legacyWork(() => this.legacyIndex(book, lifetime, progress));
-    const latest = (await this.offlineBook(id)).book;
-    if (!latest || library !== this.library || latest.body?.bodyManifestCid !== book.body?.bodyManifestCid ||
-        latest.body?.catalogCid !== book.body?.catalogCid || latest.legacy?.carrierId !== book.legacy?.carrierId) {
-      throw Error('book_body_changed');
+    const transfer = new SyncV2Lifetime();
+    const off = lifetime.onCancel(() => transfer.cancel());
+    const stillCurrent = async () => {
+      const cursor = await this.runtime.store.cursor();
+      if (cursor?.libraryId !== library) return false;
+      const latest = await this.runtime.store.project('book', book.id);
+      return !!latest && !latest.envelope.deleted && latest.payload.chapterCount === book.chapterCount &&
+        (book.body ? latest.payload.bodyManifestCid === book.body.bodyManifestCid &&
+          latest.payload.catalogCid === book.body.catalogCid :
+          latest.payload.sourceHash === book.sourceHash &&
+          (latest.payload.legacyBody as Book['legacy'])?.carrierId === book.legacy?.carrierId &&
+          !(typeof latest.payload.bodyManifestCid === 'string' && cidPattern.test(latest.payload.bodyManifestCid) &&
+            typeof latest.payload.catalogCid === 'string' && cidPattern.test(latest.payload.catalogCid)));
+    };
+    const revalidate = async () => {
+      if (!await stillCurrent()) transfer.cancel();
+    };
+    this.revalidateOfflineBook = revalidate;
+    try {
+      if (!transfer.isCurrent()) throw Error('client_preload_cancelled');
+      if (book.body) await this.demand.downloadBook(book.body, transfer, progress, ordinal);
+      else await this.legacyWork(() => this.legacyIndex(book, transfer, progress));
+      await revalidate();
+      if (lifetime.isCurrent() && !transfer.isCurrent()) throw Error('book_body_changed');
+      if (ordinal !== undefined) invalidateOfflineStatus({kind:'book', id:idPrefix + book.id});
+    } catch (error) {
+      if (lifetime.isCurrent() && !transfer.isCurrent()) throw Error('book_body_changed');
+      throw error;
+    } finally {
+      off();
+      if (this.revalidateOfflineBook === revalidate) this.revalidateOfflineBook = undefined;
     }
-    if (ordinal !== undefined) invalidateOfflineStatus({kind:'book', id:idPrefix + book.id});
   }
 
   private async indexRssBodies() {

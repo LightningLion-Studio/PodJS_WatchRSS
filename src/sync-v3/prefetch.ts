@@ -45,7 +45,11 @@ export class BookPrefetch {
       const pages = Math.ceil(book.chapterCount / entriesPerPage);
       if (catalog.manifest.chunkCount !== pages) throw Error('invalid_catalog');
       let first = 0, last = 0;
+      const currentPage = Math.floor((Math.max(1, book.currentOrdinal) - 1) / entriesPerPage);
+      const cached = await this.reader.cachedBlocks(catalog, 0, pages - 1);
       for (let page = 0; page < pages; page++) {
+        check();
+        if (cached.has(page) && page !== currentPage && page !== pages - 1) continue;
         const bytes = await this.reader.backgroundBlock(catalog, page, check, lifetime);
         const entries = decodeCatalogPage(bytes, page, page === pages - 1);
         if (page === pages - 1 && page * entriesPerPage + entries.length !== book.chapterCount) throw Error('invalid_catalog');
@@ -56,22 +60,25 @@ export class BookPrefetch {
           if (last >= body.manifest.chunkCount) throw Error('invalid_catalog');
         }
       }
-      bodies.push({book, first, last: Math.min(last, first + WARM_CHAPTER_BLOCKS - 1)});
+      const cachedBody = await this.reader.cachedBlocks(body, 0, body.manifest.chunkCount - 1);
+      bodies.push({book, body, cached: cachedBody, first, last: Math.min(last, first + WARM_CHAPTER_BLOCKS - 1)});
     }
     bodies.sort((a, b) => (b.book.updatedAt ?? -1) - (a.book.updatedAt ?? -1));
     // Give each book a bounded head start before any bulk body download.
-    for (const {book, first, last} of bodies) {
-      const body = await this.reader.backgroundManifest(book.bodyManifestCid, 'book_body', check, lifetime);
+    for (const {body, cached, first, last} of bodies) {
       for (let index = first; index <= last; index++) {
-        await this.reader.backgroundBlock(body, index, check, lifetime);
+        check();
+        if (!cached.has(index)) await this.reader.backgroundBlock(body, index, check, lifetime);
       }
     }
-    for (const {book, first, last} of bodies) {
-      const body = await this.reader.backgroundManifest(book.bodyManifestCid, 'book_body', check, lifetime);
+    for (const {book, body, cached, first, last} of bodies) {
       const count = body.manifest.chunkCount;
       for (let i = last - first + 1; i < count; i++) {
-        await this.reader.backgroundBlock(body, (first + i) % count, check, lifetime);
+        check();
+        const index = (first + i) % count;
+        if (!cached.has(index)) await this.reader.backgroundBlock(body, index, check, lifetime);
       }
+      check();
       this.completed?.(book.id);
     }
   }

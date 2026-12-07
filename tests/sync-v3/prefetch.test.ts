@@ -5,6 +5,7 @@ import {OfflineQueue} from '../../src/sync-v3/offline-queue';
 import {hex} from '@podjs/framework/crypto';
 import type {RequestLifetime} from '../../src/cloud/types';
 import {WatchV3Books} from '../../src/sync-v3/book-reader';
+import {bookIdPrefix} from '../../src/sync-v3/book-id';
 import type {SyncV3ReaderHttp} from '../../src/sync-v3/reader-http';
 import type {WatchV3Runtime} from '../../src/sync-v3/watch-runtime';
 import type {WatchCloudCodec} from '../../src/cloud/codec';
@@ -13,7 +14,7 @@ import {encodeCatalogPage} from '../../src/sync-v3/catalog';
 import {concat, context} from '../../src/sync-v3/crypto';
 import {DemandReader} from '../../src/sync-v3/demand';
 import {BookPrefetch, type PrefetchBook} from '../../src/sync-v3/prefetch';
-import {blobIdentity, catalogGzip, chunkSize, cid, sealManifest, sealRecord, type BlobKind} from '../../src/sync-v3/wrc3';
+import {blobIdentity, catalogGzip, chunkSize, cid, sealManifest, sealRecord, manifestIndex, type BlobKind} from '../../src/sync-v3/wrc3';
 import type {ArticleDownloadProgress} from '../../src/ui/service';
 import {crypto} from './crypto-fixture';
 
@@ -200,7 +201,7 @@ test('a complete offline book requires catalog, manifests, and every body chunk 
     expect(await f.reader.bookOffline(book)).toBe(false);
     const events = [0];
     await f.reader.downloadBook(book, new SyncV2Lifetime(), value => events.push(value));
-    expect(events).toEqual([0, 2/7, 3/7, 4/7, 5/7, 6/7, 1]);
+    expect(events).toEqual([0, 5/7, 6/7, 1]);
     expect(await f.reader.bookOffline(book)).toBe(true);
     const path = [...f.files.keys()].find(path => path.endsWith('-2.bin'))!;
     f.files.delete(path); // The index still contains the row.
@@ -208,6 +209,118 @@ test('a complete offline book requires catalog, manifests, and every body chunk 
     expect(await f.reader.bookOffline(book, 101)).toBe(false);
   } finally { f.close(); }
 });
+
+test('resuming a cached book decrypts and derives keys only for manifests and missing records', async () => {
+  const f = await fixture();
+  try {
+    const book = f.books[0];
+    await f.reader.chapter(book, 101, () => {});
+    const decrypted: number[] = [];
+    let derivations = 0;
+    const observed = context({
+      ...crypto,
+      hkdf: (...args) => { derivations++; return crypto.hkdf(...args); },
+      decrypt: (key, nonce, input, aad) => {
+        decrypted.push(new DataView(aad.buffer, aad.byteOffset).getUint32(aad.length - 52));
+        return crypto.decrypt(key, nonce, input, aad);
+      },
+    }, ctx.accountId, ctx.readKey);
+    const calls: string[] = [];
+    const reader = new DemandReader(observed, {blob: async id => {
+      calls.push(f.names.get(id)!);
+      return f.objects.get(id)!;
+    }}, f.cache);
+    const progress: number[] = [];
+    await reader.downloadBook(book, new SyncV2Lifetime(), ratio => progress.push(ratio));
+    expect(calls).toEqual(['AC0','AB0']);
+    expect(decrypted).toEqual([manifestIndex, manifestIndex, 0, 0]);
+    expect(derivations).toBe(12);
+    expect(progress).toEqual([5/7, 6/7, 1]);
+    decrypted.length = 0;
+    expect(await reader.bookOffline(book)).toBe(true);
+    expect(decrypted).toEqual([manifestIndex, manifestIndex]);
+  } finally { f.close(); }
+});
+
+test('routine catalog sync does not cancel an active explicit job', async () => {
+  const queue = new OfflineQueue(), started = gate(), release = gate();
+  let attempts = 0, cancelled = 0;
+  const download = queue.enqueue(async lifetime => {
+    attempts++;
+    lifetime.onCancel(() => cancelled++);
+    started.resolve();
+    await release.wait;
+  });
+  await started.wait;
+  queue.setCatalogActive(true);
+  queue.setCatalogActive(false);
+  release.resolve();
+  await download;
+  expect(cancelled).toBe(0);
+  expect(attempts).toBe(1);
+});
+
+test.each(['unchanged', 'deleted', 'new-manifest', 'new-library'] as const)(
+  'a catalog sync revalidates the active book without restarting it: %s', async change => {
+    const f = await fixture(), started = gate(), release = gate();
+    const id = 'book';
+    const row = {envelope: {deleted:false}, payload: {...f.books[0], title:'Book'}};
+    let libraryId = 'library', attempts = 0, cancellations = 0;
+    const readerApi = (lifetime?: RequestLifetime) => ({
+      blob: async (cid: string) => {
+        const name = f.names.get(cid)!;
+        f.calls.push(name);
+        if (name === 'AB0') {
+          await new Promise<void>((resolve, reject) => {
+            const off = lifetime?.onCancel(() => {
+              cancellations++;
+              reject(Error('cancelled'));
+            });
+            release.wait.then(() => { off?.(); resolve(); });
+            started.resolve();
+          });
+        }
+        return f.objects.get(cid)!;
+      },
+      prefetchDownloadUrls: async () => {}, reportCorruptBlob: async () => null, clearDirectCache: () => {},
+    }) as unknown as SyncV3ReaderHttp;
+    const store = {
+      cursor: async () => ({libraryId, after:'1'}),
+      project: async (kind: string) => kind === 'book' ? row : undefined,
+      intent: async () => undefined,
+    } as unknown as WatchV3Runtime['store'];
+    const books = new WatchV3Books({context:ctx, api:readerApi(), store},
+      async () => { throw Error('unexpected host call'); }, f.cache, {} as WatchCloudCodec,
+      'watch', async () => {}, () => {}, () => false, readerApi);
+    const download = books.enqueueOffline(lifetime => {
+      attempts++;
+      return books.downloadBookOffline(bookIdPrefix + id, () => {}, lifetime);
+    });
+    try {
+      await started.wait;
+      books.setCatalogSyncActive(true);
+      if (change === 'deleted') row.envelope.deleted = true;
+      if (change === 'new-manifest') row.payload.bodyManifestCid = f.books[1].bodyManifestCid;
+      if (change === 'new-library') libraryId = 'different';
+      books.setCatalogSyncActive(false);
+      if (change === 'unchanged') {
+        release.resolve();
+        await download;
+        expect(cancellations).toBe(0);
+        expect(f.calls).toContain('AB2');
+      } else {
+        await expect(download).rejects.toThrow('book_body_changed');
+        expect(cancellations).toBe(1);
+        expect(f.calls).not.toContain('AB1');
+      }
+      expect(attempts).toBe(1);
+    } finally {
+      release.resolve();
+      books.close();
+      f.close();
+    }
+  },
+);
 
 test('explicit offline download at cache capacity can reclaim unrelated bulk chunks', async () => {
   const f = await fixture(205_000);

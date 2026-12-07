@@ -154,16 +154,20 @@ export class DemandReader {
     if (stored && await cid(this.ctx, stored) === id) return openManifest(this.ctx, stored, id, kind);
   }
 
+  async cachedBlocks(source: OpenManifest, first: number, last: number) {
+    const blob = source.manifest.blobId;
+    if (last >= first && this.cache.hasMany) return this.cache.hasMany(blob, [first, last]);
+    const present = new Set<number>();
+    for (let index = first; index <= last; index++) {
+      if (await this.cache.has(blob, index)) present.add(index);
+    }
+    return present;
+  }
+
   private async hasRange(source: OpenManifest, first: number, last: number) {
     if (last < first) return true;
     if (this.cache.hasAll) return this.cache.hasAll(source.manifest.blobId, [first, last]);
-    if (this.cache.hasMany) {
-      return (await this.cache.hasMany(source.manifest.blobId, [first, last])).size === last - first + 1;
-    }
-    for (let index = first; index <= last; index++) {
-      if (!await this.cache.has(source.manifest.blobId, index)) return false;
-    }
-    return true;
+    return (await this.cachedBlocks(source, first, last)).size === last - first + 1;
   }
 
   async bookOffline(book: BookLocation, ordinal?: number) {
@@ -204,25 +208,46 @@ export class DemandReader {
     const ranges = [{source: catalog, first: 0, last: catalog.manifest.chunkCount - 1},
       {source: body, first: 0, last: body.manifest.chunkCount - 1}];
     let done = 2; // Manifests are durable before backgroundManifest resolves.
-    if (ordinal !== undefined) {
-      const page = Math.floor((ordinal - 1) / entriesPerPage);
+    const page = ordinal === undefined ? undefined : Math.floor((ordinal - 1) / entriesPerPage);
+    if (ordinal !== undefined && page !== undefined) {
       const bytes = await this.backgroundBlock(catalog, page, check, lifetime);
       const entry = this.catalogEntry(bytes, catalog, book, page, ordinal);
       ranges.shift();
       Object.assign(ranges[0], this.entryRange(body, entry));
       done++;
     }
+    await this.downloadRanges(ranges, done, check, lifetime, progress);
+    if (!await this.cache.manifests?.has(book.catalogCid) || !await this.cache.manifests?.has(book.bodyManifestCid) ||
+        page !== undefined && !await this.hasRange(catalog, page, page)) {
+      throw Error('offline_cache_missing');
+    }
+    check();
+    progress(1);
+  }
+
+  private async downloadRanges(ranges: {source: OpenManifest; first: number; last: number}[], done: number,
+    check: CacheWriteGuard, lifetime: RequestLifetime, progress: (ratio: number) => void) {
     const total = done + ranges.reduce((sum, {first, last}) => sum + last - first + 1, 0);
-    progress(done / total);
+    const missing: {source: OpenManifest; index: number}[] = [];
     for (const {source, first, last} of ranges) {
+      const present = await this.cachedBlocks(source, first, last);
+      check();
+      done += present.size;
       for (let index = first; index <= last; index++) {
-        await this.backgroundBlock(source, index, check, lifetime);
-        check();
-        progress(++done / total);
+        if (!present.has(index)) missing.push({source, index});
       }
     }
-    if (!await this.bookOffline(book, ordinal)) throw Error('offline_cache_missing');
-    check();
+    // 100% means the entire selection has been checked on disk.
+    if (done < total) progress(done / total);
+    for (const {source, index} of missing) {
+      await this.backgroundBlock(source, index, check, lifetime);
+      check();
+      if (++done < total) progress(done / total);
+    }
+    for (const {source, first, last} of ranges) {
+      if (!await this.hasRange(source, first, last)) throw Error('offline_cache_missing');
+      check();
+    }
   }
 
   async articleOffline(id: string) {
@@ -245,14 +270,10 @@ export class DemandReader {
     return this.backgroundManifest(id, 'rss_body', check, lifetime).then(async source => {
       blobs.add(source.manifest.blobId);
       const count = source.manifest.chunkCount;
-      progress(1 / (count + 1));
-      for (let index = 0; index < count; index++) {
-        await this.backgroundBlock(source, index, check, lifetime);
-        check();
-        progress((index + 2) / (count + 1));
-      }
-      if (!await this.articleOffline(id)) throw Error('offline_cache_missing');
+      await this.downloadRanges([{source, first: 0, last: count - 1}], 1, check, lifetime, progress);
+      if (!await this.cache.manifests?.has(id)) throw Error('offline_cache_missing');
       check();
+      progress(1);
     });
   }
 

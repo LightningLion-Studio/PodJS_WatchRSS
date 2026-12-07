@@ -50,7 +50,8 @@ export class OfflineQueue {
 
   private update() {
     if (this.closed) return;
-    if (this.foregroundCount || this.catalogActive) this.active?.cancel();
+    // Metadata sync defers new jobs, while foreground reads can preempt an active one.
+    if (this.foregroundCount) this.active?.cancel();
     this.activity();
     if (this.active || this.foregroundCount || this.catalogActive || !this.jobs.length) return;
     const job = this.jobs[0];
