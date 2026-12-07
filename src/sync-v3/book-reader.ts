@@ -1,4 +1,5 @@
 import {decodeBase64, encodeBase64} from '@podjs/framework/bytes';
+import type {RequestLifetime} from '../cloud/types';
 import type {WatchCloudCodec} from '../cloud/codec';
 import type {BlockCache} from './bluetooth';
 import type {CloudHostRequest} from '../cloud/host-ports';
@@ -34,14 +35,19 @@ export class WatchV3Books {
   private legacyTail: Promise<unknown> = Promise.resolve();
   private library?: string;
   private edits: Promise<unknown> = Promise.resolve();
+  private foregroundReads = 0;
+  private resumePrefetch = false;
   private loaded?: {id:string;bytes:number};
 
   constructor(private readonly runtime: Pick<WatchV3Runtime,'context'|'store'> & {api:SyncV3ReaderHttp}, private readonly host: CloudHostRequest,
-    cache:BlockCache, private readonly codec:WatchCloudCodec, private readonly deviceId: string, private readonly check: () => Promise<unknown>, private readonly changed: () => void) {
+    cache:BlockCache, private readonly codec:WatchCloudCodec, private readonly deviceId: string, private readonly check: () => Promise<unknown>, private readonly changed: () => void,
+    private readonly prefetchEligible: () => boolean = () => true,
+    backgroundApi?: (lifetime: RequestLifetime) => SyncV3ReaderHttp) {
+    const api = (lifetime?: RequestLifetime) => lifetime && backgroundApi ? backgroundApi(lifetime) : runtime.api;
     this.demand = new DemandReader(runtime.context, {
-      blob: (id,range) => this.read(() => runtime.api.blob(id,range,this.library)),
+      blob: (id,range,_library,lifetime) => this.read(() => api(lifetime).blob(id,range,this.library)),
       prefetchDownloadUrls: cids => this.read(() => runtime.api.prefetchDownloadUrls(cids,this.library)),
-      reportCorruptBlob: id => this.read(() => runtime.api.reportCorruptBlob(id,this.library)),
+      reportCorruptBlob: (id,_library,lifetime) => this.read(() => api(lifetime).reportCorruptBlob(id,this.library)),
     }, cache, false);
     this.prefetch = new BookPrefetch(this.demand);
     this.files = createBookFiles(host);
@@ -65,9 +71,33 @@ export class WatchV3Books {
     }
   }
 
-  cancelPrefetch() { this.prefetch.cancel(); }
+  cancelPrefetch() {
+    this.resumePrefetch = false;
+    this.prefetch.cancel();
+  }
+
+  private async foreground<T>(work: () => Promise<T>) {
+    this.foregroundReads++;
+    if (this.prefetch.active) {
+      this.resumePrefetch = true;
+      this.prefetch.cancel();
+    }
+    try { return await work(); }
+    finally {
+      this.foregroundReads--;
+      if (!this.foregroundReads && this.resumePrefetch) {
+        this.resumePrefetch = false;
+        void this.startPrefetch();
+      }
+    }
+  }
 
   startPrefetch() {
+    if (!this.prefetchEligible()) return;
+    if (this.foregroundReads) {
+      this.resumePrefetch = true;
+      return;
+    }
     return this.prefetch.start(async check => {
       const cursor = await this.runtime.store.cursor();
       check();
@@ -86,7 +116,7 @@ export class WatchV3Books {
           check();
           const book = await this.book(envelope.entityId);
           if (book?.body) result.push({...book.body, currentOrdinal: book.progress?.currentOrdinal ?? 0,
-            updatedAt: book.progress ? Number(book.progress.cursorHlc.slice(0, 13)) : undefined});
+            updatedAt: Math.max(Number(envelope.hlc.slice(0, 13)), Number(book.progress?.cursorHlc.slice(0, 13) ?? 0))});
         }
         after = rows.at(-1)!.envelope.entityId;
       }
@@ -115,7 +145,8 @@ export class WatchV3Books {
     const current = await this.runtime.store.cursor();
     if (current?.libraryId !== this.library) {
       this.library = current?.libraryId;
-      this.close();
+      this.prefetch.cancel();
+      this.resetWindow();
     }
     if (!current) return;
     const row = await this.runtime.store.project('book', id);
@@ -239,7 +270,11 @@ export class WatchV3Books {
     return result;
   }
 
-  async directory(id: string, offset: number, limit: number) {
+  directory(id: string, offset: number, limit: number) {
+    return this.foreground(() => this.readDirectory(id, offset, limit));
+  }
+
+  private async readDirectory(id: string, offset: number, limit: number) {
     const book = await this.book(id);
     if (!book) return [];
     let first = offset+1;
@@ -250,7 +285,11 @@ export class WatchV3Books {
     return this.entries(book,first,limit);
   }
 
-  async around(id: string, chapter?: string) {
+  around(id: string, chapter?: string) {
+    return this.foreground(() => this.readAround(id, chapter));
+  }
+
+  private async readAround(id: string, chapter?: string) {
     const book = await this.book(id);
     if (!book) return [];
     const deleted = new Set(book.progress?.deletedOrdinals);
@@ -260,7 +299,11 @@ export class WatchV3Books {
     return this.entries(book,first,3);
   }
 
-  async chapter(id: string, progress?: (event: ArticleDownloadProgress) => void): Promise<Article | null> {
+  chapter(id: string, progress?: (event: ArticleDownloadProgress) => void): Promise<Article | null> {
+    return this.foreground(() => this.readChapter(id, progress));
+  }
+
+  private async readChapter(id: string, progress?: (event: ArticleDownloadProgress) => void): Promise<Article | null> {
     const route = chapterId(id);
     if (!route) return null;
     const book = await this.book(route.book), ordinal = route.ordinal;

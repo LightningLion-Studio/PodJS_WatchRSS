@@ -1,3 +1,4 @@
+import {WatchHeadPoll} from '../src/cloud/head-poll';
 import {afterEach,beforeEach,expect,mock,test} from 'bun:test';
 import {accountStatusSnapshot} from '../src/account/status';
 import {cloudSyncView} from '../src/ui/cloud-sync-view';
@@ -790,3 +791,35 @@ for(const [random,cold,steady] of [[0,18_000,10_500],[0.999_999,20_000,12_500]] 
   expect(heads()).toHaveLength(4);
  });
 }
+
+test('v3 Wi-Fi polls in 3–4 seconds and obeys visibility and the kill switch',async()=>{
+ const clock=new Clock(),reads:{kind:string;at:number}[]=[];
+ let visible=true,wifi=true,enabled=true;
+ const poll=new WatchHeadPoll({
+  eligible:()=>visible,fastCadence:()=>wifi,now:()=>clock.now,
+  delay:(ms,fire)=>{const timer=clock.delay(ms);void timer.result.then(fire,()=>{});return timer.cancel;},
+  read:async kind=>{
+   reads.push({kind,at:clock.now});
+   return kind==='config'?{enabled,ttlMs:20_000}:{status:200,headers:{},body:utf8Encode('{"etag":"v3"}')};
+  },
+  observeHead:async()=>true,
+ });
+ poll.update();
+ await clock.advance(2999);
+ expect(reads).toEqual([{kind:'config',at:0}]);
+ await clock.advance(1001);
+ expect(reads[1].kind).toBe('head');
+ expect(reads[1].at).toBeGreaterThanOrEqual(3000);
+ visible=false;
+ poll.update();
+ await clock.advance(30_000);
+ expect(reads).toHaveLength(2);
+ visible=true;enabled=false;
+ poll.update();
+ await clock.advance(6000);
+ expect(reads.map(x=>x.kind)).toEqual(['config','head','config']);
+ enabled=true;wifi=false;
+ await clock.advance(30_000);
+ expect(reads.map(x=>x.kind)).toEqual(['config','head','config','config','head']);
+ expect(reads[4].at-reads[3].at).toBeGreaterThanOrEqual(10_500);
+});

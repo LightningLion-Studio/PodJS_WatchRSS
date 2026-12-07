@@ -1,3 +1,4 @@
+import type {SyncV3Head,createV3HeadCache} from './head-poll';
 import type {WatchV3Runtime} from '../sync-v3/watch-runtime';
 import type {Status as SyncV3Status} from '../sync-v3/http';
 import type {NoteSyncTimes,SyncProgress} from './sync-progress';
@@ -48,12 +49,14 @@ export interface CloudSession {
  /** Account identity/revocation must be rechecked after asynchronous IO. */
  assertCurrent():Promise<void>;
  assertUpload?():Promise<void>;
+ ownershipChecked?:true;
  assertOwnership?():Promise<void>;
  invalidate?():Promise<void>;
  records(bootstrap:import('./types').CloudBootstrap,current:()=>Promise<void>):Promise<WatchCloudRecords>;
 }
 export interface CloudSyncPorts {
  progress?:SyncProgress;
+ v3Heads?:ReturnType<typeof createV3HeadCache>;
  snapshotDiagnostic?:(value:string)=>void;
  /** 26.4 P6-10: v1 account and keys verified ready. Only set when the Sync v2 product switch is on. */
  primaryV2?:boolean;
@@ -87,9 +90,9 @@ export class WatchCloudSyncService {
  constructor(private ports:CloudSyncPorts,private guard:CloudGuard=cloudDisabled){}
  get status(){return {...this.value,...(this.value.restoreProgress?{restoreProgress:JSON.parse(JSON.stringify(this.value.restoreProgress)) as RestoreProgress}:{})};}
  subscribe(fn:()=>void){this.listeners.add(fn);return ()=>{this.listeners.delete(fn);};}
- reset(){this.statusEpoch++;this.ports.progress?.reset();this.currentStatus={phase:'idle',message:'尚未同步',usedBytes:0,reservedBytes:0,quotaBytes:0,lastCompletedAt:0};this.emit();}
+ reset(){this.ports.v3Heads?.clear();this.statusEpoch++;this.ports.progress?.reset();this.currentStatus={phase:'idle',message:'尚未同步',usedBytes:0,reservedBytes:0,quotaBytes:0,lastCompletedAt:0};this.emit();}
  /** Explicit display state. No user IDs, owner IDs or credentials. */
- requireOwnerChoice(){this.currentStatus={...this.value,phase:'error',errorCode:'library_owner_mismatch',ownerChoiceRequired:true,retryable:false,retryAtMillis:undefined,message:'本机资料属于其他账号，请先选择清空或合并'};this.emit();}
+ requireOwnerChoice(){this.ports.v3Heads?.clear();this.currentStatus={...this.value,phase:'error',errorCode:'library_owner_mismatch',ownerChoiceRequired:true,retryable:false,retryAtMillis:undefined,message:'本机资料属于其他账号，请先选择清空或合并'};this.emit();}
  ownerResolved(){if(!this.value.ownerChoiceRequired)return;this.currentStatus={...this.value,phase:'idle',errorCode:undefined,ownerChoiceRequired:false,retryable:undefined,retryAtMillis:undefined,message:'资料归属已确认，等待继续同步'};this.emit();}
  private emit(){for(const fn of this.listeners)try{fn();}catch{}}
  /** Records replay reports how much of the cloud revision range is done; shown on the cloud sync page. */
@@ -159,7 +162,7 @@ export class WatchCloudSyncService {
   this.value={...this.value,v2Failure:attention?undefined:true,v2Attention:attention,continuationReady:fastContinue?true:undefined,retryable:!terminal,retryAtMillis};
   this.set(attention?'idle':'error',message,member);
  }
- syncNowResult(manual=false,mode:'all'|'recent128'='recent128',expectedScope?:string,note?:NoteSyncTimes):Promise<CloudSyncResult>{
+ syncNowResult(manual=false,mode:'all'|'recent128'='recent128',expectedScope?:string,note?:NoteSyncTimes,head?:SyncV3Head):Promise<CloudSyncResult>{
   try{this.guard.require();}catch(error){throw cloudSyncFailure(error,'guard');}const started=(this.ports.now??Date.now)(),epoch=this.statusEpoch;let confirmed=false,v2Chunked=false,headObserved=false,failure:CloudFormatFailure='none',failureCode:string|undefined,failureMethod:string|undefined,failureStatus:number|undefined,cleanupCode:string|undefined;const run=this.tail.then(async()=>{
    if(epoch!==this.statusEpoch)return false;
    this.ports.progress?.start(note);
@@ -168,7 +171,7 @@ export class WatchCloudSyncService {
    this.migrationStatus=undefined;
    this.budget=new CloudSyncBudget(this.ports.now);this.recordFailure=undefined;
    const prepared=await this.ports.exclusive(async()=>{
-    const ready=await this.recover(manual,mode,expectedScope);
+    const ready=await this.recover(manual,mode,expectedScope,head);
     if(!this.ports.primaryV2)confirmed=ready;
     return ready;
    });
@@ -216,7 +219,7 @@ export class WatchCloudSyncService {
   });this.tail=run;return run;
  }
  private async refreshUsage(){return (await this.usageRefresh?.())!==false;}
- private async recover(manual:boolean,mode:'all'|'recent128',expectedScope?:string){let recovery:string|undefined;for(let attempt=0;attempt<2;attempt++){this.completion=undefined;this.networkFailure=false;let refreshed=false;this.usageRefresh=undefined;try{const result=await this.run(manual,mode,attempt>0,recovery==='rebuild',expectedScope);refreshed=true;const announced=await this.refreshUsage();return result&&announced;}catch(original){if(isLibraryOwnerMismatch(original))throw original;if(String(original).includes('cloud_sync_deadline_exceeded')||cloudFormatFailure(original)==='suspended'||String(original).includes(CLOUD_HOST_CAPABILITY_UNAVAILABLE))throw original;let error=original;if(!refreshed)try{await this.refreshUsage();}catch(latest){if(contentRecovery(latest)==='rebuild'||String(latest).includes('library_epoch_mismatch'))error=latest;}const kind=contentRecovery(error);if(attempt||!['rebuild','plan'].includes(kind??''))throw error;recovery=kind;this.set('idle',kind==='rebuild'?'云端内容已清理，正在从本机重建同步':'云端上传计划已失效，正在重新准备');}}return false;}
+ private async recover(manual:boolean,mode:'all'|'recent128',expectedScope?:string,head?:SyncV3Head){let recovery:string|undefined;for(let attempt=0;attempt<2;attempt++){this.completion=undefined;this.networkFailure=false;let refreshed=false;this.usageRefresh=undefined;try{const result=await this.run(manual,mode,attempt>0,recovery==='rebuild',expectedScope,attempt===0?head:undefined);refreshed=true;const announced=await this.refreshUsage();return result&&announced;}catch(original){if(isLibraryOwnerMismatch(original))throw original;if(String(original).includes('cloud_sync_deadline_exceeded')||cloudFormatFailure(original)==='suspended'||String(original).includes(CLOUD_HOST_CAPABILITY_UNAVAILABLE))throw original;let error=original;if(!refreshed)try{await this.refreshUsage();}catch(latest){if(contentRecovery(latest)==='rebuild'||String(latest).includes('library_epoch_mismatch'))error=latest;}const kind=contentRecovery(error);if(attempt||!['rebuild','plan'].includes(kind??''))throw error;recovery=kind;this.set('idle',kind==='rebuild'?'云端内容已清理，正在从本机重建同步':'云端上传计划已失效，正在重新准备');}}return false;}
  private async manifest(s:CloudSession,h:CloudSnapshotHead,bytes:Uint8Array){
   headValid(h);if(bytes.length!==h.manifestSizeBytes||await this.ports.hash(bytes)!==h.manifestSha256)throw Error('云 manifest 哈希或长度不符');
   const key=await s.keys.accountKey(s.userId,h.keyVersion);if(!key)throw Error('缺少账号密钥，请在手机端重新批准');
@@ -225,7 +228,17 @@ export class WatchCloudSyncService {
    if(m.sourceDeviceId!==h.sourceDeviceId||m.deviceSequence!==h.deviceSequence||m.keyVersion!==h.keyVersion||!sameRecord(m.parentHeads,h.parentHeads)||!sameRecord(m.observedHeads,h.observedHeads))throw Error('云 manifest 身份不符');return m;
   }finally{key.fill(0);}
  }
- private async run(manual:boolean,mode:'all'|'recent128',freshPlan=false,forceContentReset=false,expectedScope?:string){
+ private async finishV3(s:CloudSession,status:SyncV3Status,member:CloudMemberState,current:()=>Promise<void>){
+  this.failureStage='sync_v3';
+  this.value={...this.value,syncProtocol:3};
+  this.set('downloading','正在同步云端资料',member);
+  await s.syncV3!.sync(status);
+  await current();
+  await this.ports.onChanged?.();
+  this.set('complete','云同步完成',member);
+  return true;
+ }
+ private async run(manual:boolean,mode:'all'|'recent128',freshPlan=false,forceContentReset=false,expectedScope?:string,head?:SyncV3Head){
   this.ports.progress?.stage('connecting');
   this.value={...this.value,v2Failure:undefined,v2Attention:undefined,retryAtMillis:undefined,pendingItems:undefined,abandonedItems:undefined,retryable:undefined,errorCode:this.value.ownerChoiceRequired?'library_owner_mismatch':undefined,formatCompatibility:undefined};this.failureStage='network';this.guard.require();const network=await this.ports.network();
   if(!network.active||!network.validated){
@@ -236,8 +249,26 @@ export class WatchCloudSyncService {
   // Unknown/cellular/ethernet transports do not silently authorize private bodies.
   const full=manual||(network.wifi&&!network.metered);
   this.failureStage='session_open';this.budget?.check();const s=await this.ports.open(()=>{this.budget?.check();if(this.runEpoch!==this.statusEpoch)throw Error('cloud_operation_superseded');},expectedScope,this.ports.progress);if(!s){if(this.runEpoch===this.statusEpoch)this.reset();return false;}
-  const current=async()=>{this.budget?.check();this.guard.require();if(this.runEpoch!==this.statusEpoch)throw Error('cloud_operation_superseded');await s.assertCurrent();this.budget?.check();};await current();
-  this.failureStage='owner';if(s.assertOwnership){await s.assertOwnership();await current();this.ownerResolved();}await current();this.set('registering',this.ports.primaryV2?'正在准备账号和密钥':'正在核对云空间');
+  const current=async()=>{this.budget?.check();this.guard.require();if(this.runEpoch!==this.statusEpoch)throw Error('cloud_operation_superseded');await s.assertCurrent();this.budget?.check();};
+  this.failureStage='owner';
+  await current();
+  if(s.assertOwnership){await s.assertOwnership();await current();}
+  if(s.ownershipChecked||s.assertOwnership)this.ownerResolved();
+  const prepare=()=>this.set('registering',this.ports.primaryV2?'正在准备账号和密钥':'正在核对云空间');
+  prepare();
+  const cache=this.ports.v3Heads;
+  const verified=!manual&&this.value.syncProtocol===3&&s.syncV3&&head&&
+   cache?.match(head,expectedScope,s.deviceId,s.userId,(this.ports.now??Date.now)());
+  if(verified&&head){
+   try{return await this.finishV3(s,head.status,verified,current);}
+   catch(error){
+    cache?.clear();
+    if(!cache?.fallback(error))throw error;
+    await current();
+    prepare();
+   }
+  }
+  cache?.clear();
   this.ports.progress?.stage('keys');
   this.failureStage='bootstrap';let bootstrap=await s.client.bootstrap();await current();
   const continueWithAnnouncement=async(boot:typeof bootstrap)=>{
@@ -313,14 +344,12 @@ export class WatchCloudSyncService {
     return true;
    }
    if(route?.track==='v3'){
-    this.failureStage='sync_v3';
-    this.value={...this.value,syncProtocol:3};
-    this.set('downloading','正在同步云端资料',member);
-    await s.syncV3!.sync(route.status);
-    await current();
-    await this.ports.onChanged?.();
-    this.set('complete','云同步完成',member);
-    return true;
+    const checkedAt=(this.ports.now??Date.now)();
+    const result=await this.finishV3(s,route.status,member,current);
+    if(this.runEpoch===this.statusEpoch&&expectedScope){
+     cache?.remember({scope:expectedScope,deviceId:s.deviceId,status:route.status,observedAt:checkedAt},member);
+    }
+    return result;
    }
    if(route?.track==='v2')await s.syncV3!.store.resumeV2();
    this.value={...this.value,syncProtocol:2};

@@ -1,6 +1,11 @@
 import {Database} from 'bun:sqlite';
 import {expect, test} from 'bun:test';
 import {hex} from '@podjs/framework/crypto';
+import type {RequestLifetime} from '../../src/cloud/types';
+import {WatchV3Books} from '../../src/sync-v3/book-reader';
+import type {SyncV3ReaderHttp} from '../../src/sync-v3/reader-http';
+import type {WatchV3Runtime} from '../../src/sync-v3/watch-runtime';
+import type {WatchCloudCodec} from '../../src/cloud/codec';
 import {WatchBlockCache} from '../../src/sync-v3/block-cache';
 import {encodeCatalogPage} from '../../src/sync-v3/catalog';
 import {concat, context} from '../../src/sync-v3/crypto';
@@ -64,15 +69,15 @@ async function fixture(budget?: number) {
     return objects.get(key)!;
   }}, cache, false);
   const prefetch = new BookPrefetch(reader);
-  return {books, hooks, calls, reader, files, cache, prefetch, start: () => prefetch.start(async () => books), close: () => db.close()};
+  return {books, hooks, calls, reader, files, cache, names, objects, prefetch, start: () => prefetch.start(async () => books), close: () => db.close()};
 }
 
-test('every manifest and catalog page precedes bodies, ordered by cursor time and chunk position', async () => {
+test('metadata precedes bodies and every book warms one chapter before bulk blocks', async () => {
   const f = await fixture();
   try {
     await f.start();
     expect(f.calls).toEqual(['ACM','ABM','AC0','AC1','BCM','BBM','BC0','BC1','CCM','CBM','CC0','CC1',
-      'CB1','CB2','CB0','BB1','BB2','BB0','AB0','AB1','AB2']);
+      'CB1','CB2','BB1','BB2','AB0','CB0','BB0','AB1','AB2']);
     f.calls.length = 0;
     await f.start();
     expect(f.calls).toEqual([]);
@@ -129,4 +134,56 @@ test('background stops at the cache limit and preserves the foreground chapter',
     for (const path of reading) expect(f.files.has(path)).toBe(true);
     expect([...f.files.values()].reduce((n,b) => n+b.length,0)).toBeLessThanOrEqual(150_000);
   } finally { f.close(); }
+});
+
+test('a Watch directory read cancels the active prefetch request and resumes when all foreground reads settle', async () => {
+  const f = await fixture(), started = gate(), release = gate(), resumed = gate();
+  const operations: string[] = [];
+  let backgroundCalls = 0;
+  const rows = f.books.map((book, index) => ({
+    envelope: {entityId: String(index), hlc: '000000000000' + (index + 1) + '-0000-0'},
+    payload: {...book, title: 'Book ' + index},
+  }));
+  const readerApi = (lifetime?: RequestLifetime): Pick<SyncV3ReaderHttp, 'blob' | 'prefetchDownloadUrls' | 'reportCorruptBlob' | 'clearDirectCache'> => ({
+    blob: async id => {
+      operations.push((lifetime ? 'background:' : 'foreground:') + f.names.get(id));
+      if (lifetime && ++backgroundCalls === 1) {
+        await new Promise<never>((_resolve, reject) => {
+          lifetime.onCancel(() => { operations.push('cancelled'); reject(Error('cancelled')); });
+          started.resolve();
+        });
+      }
+      if (lifetime && backgroundCalls === 2) resumed.resolve();
+      if (!lifetime && f.names.get(id) === 'BCM') await release.wait;
+      return f.objects.get(id)!;
+    },
+    prefetchDownloadUrls: async () => {}, reportCorruptBlob: async () => null, clearDirectCache: () => {},
+  });
+  const store = {
+    cursor: async () => ({libraryId:'library',after:'1'}),
+    books: async (after: string) => after ? [] : rows,
+    project: async (kind: string, id: string) => kind === 'book' ? rows[Number(id)] : undefined,
+    intent: async () => undefined,
+  };
+  const books = new WatchV3Books({context:ctx,api:readerApi() as SyncV3ReaderHttp,store:store as unknown as WatchV3Runtime['store']},
+    async () => { throw Error('unexpected host call'); }, f.cache, {} as WatchCloudCodec,
+    'watch', async () => {}, () => {}, () => true, lifetime => readerApi(lifetime) as SyncV3ReaderHttp);
+  const background = books.startPrefetch();
+  try {
+    await started.wait;
+    const directory = books.directory('0', 0, 1);
+    const around = books.around('1');
+    expect((await directory).map(row => row.title)).toEqual(['A0']);
+    expect(operations.slice(0, 2)).toEqual(['background:ACM', 'cancelled']);
+    expect(backgroundCalls).toBe(1);
+    release.resolve();
+    expect((await around).map(row => row.title)).toEqual(['B0','B1','B2']);
+    await resumed.wait;
+    await books.startPrefetch();
+  } finally {
+    release.resolve();
+    await background;
+    await books.startPrefetch();
+    f.close();
+  }
 });

@@ -1,3 +1,4 @@
+import type {RequestLifetime} from '../cloud/types';
 import type {ArticleDownloadProgress} from '../ui/service';
 import {hex} from '@podjs/framework/crypto';
 import {decodeCatalogPage, entriesPerPage, type CatalogEntry} from './catalog';
@@ -11,14 +12,17 @@ export type BookLocation = {bodyManifestCid: string; catalogCid: string; chapter
 type Job = {priority: number; run(): Promise<void>; cancel(): void};
 const preempted = 'client_preload_cancelled';
 
-type DemandHttp = Pick<SyncV3Http, 'blob'> & Partial<Pick<SyncV3Http, 'prefetchDownloadUrls' | 'reportCorruptBlob'>>;
+type DemandRequest = Partial<Pick<SyncV3Http, 'prefetchDownloadUrls'>> & {
+  blob(...args: [...Parameters<SyncV3Http['blob']>, lifetime?: RequestLifetime]): Promise<Uint8Array>;
+  reportCorruptBlob?(...args: [...Parameters<SyncV3Http['reportCorruptBlob']>, lifetime?: RequestLifetime]): ReturnType<SyncV3Http['reportCorruptBlob']>;
+};
 
 export class DemandReader {
   private readonly manifests = new Map<string, Promise<OpenManifest>>();
   private readonly jobs: Job[] = [];
   private active = 0;
   private generation = 0;
-  constructor(private readonly ctx: Context, private readonly http: DemandHttp, private readonly cache: BlockCache, private readonly neighbors = true) {}
+  constructor(private readonly ctx: Context, private readonly http: DemandRequest, private readonly cache: BlockCache, private readonly neighbors = true) {}
 
   closeWindow() {
     this.generation++;
@@ -65,13 +69,13 @@ export class DemandReader {
     if (this.manifests.size > 4) this.manifests.delete(this.manifests.keys().next().value!);
     return promise;
   }
-  private async loadManifest(id: string, kind: BlobKind, background?: () => void) {
+  private async loadManifest(id: string, kind: BlobKind, background?: () => void, lifetime?: RequestLifetime) {
     const load = async () => {
       background?.();
-      try { return await this.http.blob(id); }
+      try { return await this.http.blob(id, undefined, undefined, lifetime); }
       catch (error) {
         if (error instanceof SyncV3Error && error.status === 422 && error.code === 'integrity_mismatch') {
-          await this.http.reportCorruptBlob?.(id).catch(() => null);
+          await this.http.reportCorruptBlob?.(id, undefined, lifetime).catch(() => null);
         }
         throw error;
       }
@@ -82,7 +86,7 @@ export class DemandReader {
     if (await cid(this.ctx, wire) !== id) {
       wire = await load();
       if (await cid(this.ctx, wire) !== id) {
-        await this.http.reportCorruptBlob?.(id).catch(() => null);
+        await this.http.reportCorruptBlob?.(id, undefined, lifetime).catch(() => null);
         throw Error('client_chunk_corrupt');
       }
     }
@@ -93,7 +97,7 @@ export class DemandReader {
     else await write?.catch(() => {});
     return parsed;
   }
-  private async block(source: OpenManifest, index: number, background?: () => void) {
+  private async block(source: OpenManifest, index: number, background?: () => void, lifetime?: RequestLifetime) {
     const {manifest, keyVersion} = source;
     const {segment, start, end} = chunkRange(manifest, index);
     const accept = async (wire: Uint8Array) => {
@@ -112,10 +116,10 @@ export class DemandReader {
     background?.();
     let wire: Uint8Array;
     try {
-      wire = await this.http.blob(segment.cid, {start, end, total: segment.wireBytes});
+      wire = await this.http.blob(segment.cid, {start, end, total: segment.wireBytes}, undefined, lifetime);
     } catch (error) {
       if (error instanceof SyncV3Error && error.status === 422 && error.code === 'integrity_mismatch') {
-        await this.http.reportCorruptBlob?.(segment.cid).catch(() => null);
+        await this.http.reportCorruptBlob?.(segment.cid, undefined, lifetime).catch(() => null);
       }
       throw error;
     }
@@ -126,13 +130,13 @@ export class DemandReader {
     } catch (error) {
       if (!(error instanceof Error && error.message === 'client_key_unavailable') && this.http.reportCorruptBlob) {
         try {
-          const full = await this.http.blob(segment.cid);
+          const full = await this.http.blob(segment.cid, undefined, undefined, lifetime);
           if (full.length !== segment.wireBytes || await cid(this.ctx, full) !== segment.cid) {
-            await this.http.reportCorruptBlob(segment.cid).catch(() => null);
+            await this.http.reportCorruptBlob(segment.cid, undefined, lifetime).catch(() => null);
           }
         } catch (verifyErr) {
           if (verifyErr instanceof SyncV3Error && verifyErr.status === 422 && verifyErr.code === 'integrity_mismatch') {
-            await this.http.reportCorruptBlob(segment.cid).catch(() => null);
+            await this.http.reportCorruptBlob(segment.cid, undefined, lifetime).catch(() => null);
           }
         }
       }
@@ -145,11 +149,11 @@ export class DemandReader {
     else await write.catch(() => {});
     return plain;
   }
-  backgroundManifest(id: string, kind: BlobKind, check: () => void) {
-    return this.schedule(1, () => { check(); return this.loadManifest(id, kind, check); });
+  backgroundManifest(id: string, kind: BlobKind, check: () => void, lifetime: RequestLifetime) {
+    return this.schedule(1, () => { check(); return this.loadManifest(id, kind, check, lifetime); });
   }
-  backgroundBlock(source: OpenManifest, index: number, check: () => void) {
-    return this.schedule(1, () => { check(); return this.block(source, index, check); });
+  backgroundBlock(source: OpenManifest, index: number, check: () => void, lifetime: RequestLifetime) {
+    return this.schedule(1, () => { check(); return this.block(source, index, check, lifetime); });
   }
   private async prefetchUrls(cids: Iterable<string>) {
     if (!this.http.prefetchDownloadUrls) return;

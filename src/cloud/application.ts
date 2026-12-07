@@ -45,7 +45,7 @@ import {connectCloudAccountStatus,notifyCloudAccountStatus} from './status';
 import {SYNC_V2_PRODUCT} from '../sync-v2/gate';
 import {watchSyncV2Product,leasedSyncV2Session} from '../sync-v2/product-start';
 import {createCloudTransport} from './transport';
-import {requestAccountHead,requestHeadPollConfig,requestWatchFeature,WatchHeadPoll} from './head-poll';
+import {createV3HeadCache,requestAccountHead,requestHeadPollConfig,requestWatchFeature,WatchHeadPoll} from './head-poll';
 import {syncV2Origin} from '../sync-v2/http';
 import config from '../../pod.config.json';
 import {followsV2Head,type CloudSyncResult} from './service';
@@ -148,15 +148,18 @@ function start(){
    await current();
    if(reader?.scope===scope)return reader;
    const downloads = new Set<() => void>();
+   const download=<T>(args:Record<string,unknown>,lifetime?:import('./types').RequestLifetime)=>{
+    requireCurrent();
+    if(lifetime&&!lifetime.isCurrent())throw Error('client_preload_cancelled');
+    const operation=hostOperation<T>('http.download',args);
+    const cancel=()=>operation.cancel();
+    downloads.add(cancel);
+    const off=lifetime?.onCancel(cancel);
+    return operation.result.finally(()=>{off?.();downloads.delete(cancel);});
+   };
    const request:CloudHostRequest=<T>(method:string,args:Record<string,unknown>)=>{
     if(method!=='file.delete'&&method!=='file.closeText')requireCurrent();
-    if (method === 'http.download') {
-      const operation = hostOperation<T>(method, args);
-      const cancel = () => operation.cancel();
-      downloads.add(cancel);
-      return operation.result.finally(() => downloads.delete(cancel));
-    }
-    return host<T>(method,args);
+    return method==='http.download'?download<T>(args):host<T>(method,args);
    };
    const [{createCloudHostPorts},{createWatchBlockCache}]=await Promise.all([
     import('./host-ports'),import('../sync-v3/block-cache'),
@@ -167,14 +170,15 @@ function start(){
    const transport=createCloudTransport(request,{require:requireCurrent},{callTimeoutMs:30_000});
    const tokens=new WatchTokenManager(summaryAccountStore,{backendBaseUrl:account.backendBaseUrl,transport,appVersion:watchAppVersion});
    const backendOrigin=account.backendBaseUrl.replace(/\/+$/,'');
-   const authedTransport:HttpTransport={request:async req=>{
+   const withReaderAuth=(http:HttpTransport):HttpTransport=>({request:async req=>{
     if(!req.url.startsWith(backendOrigin+'/')||!Object.keys(req.headers).some(k=>k.toLowerCase()==='authorization'))
-     return transport.request(req);
+     return http.request(req);
     const latest=await current();
     const fresh=latest.watchRefreshToken?await tokens.freshAccount():latest;
     await current();
-    return transport.request({...req,headers:{...req.headers,Authorization:'Bearer '+fresh.watchDeviceToken}});
-   }};
+    return http.request({...req,headers:{...req.headers,Authorization:'Bearer '+fresh.watchDeviceToken}});
+   }});
+   const authedTransport=withReaderAuth(transport);
    const foundation=ports.foundation(account.userId,deviceId,authedTransport,{baseUrl:account.backendBaseUrl,accessToken:account.watchDeviceToken,appVersion:watchAppVersion,assertCurrent:async()=>{await current();}});
    const cloudKeys=foundation.keys;
    const readReaderKey=createSyncV3ReaderKeyResolver({
@@ -200,7 +204,26 @@ function start(){
     }
    }).catch(()=>{});
    const cache=createWatchBlockCache(request,{require:requireCurrent},scope,current);
-   const books=new WatchV3Books(v3,request,cache,new WatchCloudCodec(ports.crypto,{require:requireCurrent}),deviceId,current,()=>{scheduler?.trigger('library');});
+   let prefetchApi:{lifetime:import('./types').RequestLifetime;api:SyncV3ReaderHttp}|undefined;
+   const backgroundApi=(lifetime:import('./types').RequestLifetime)=>{
+    const requirePrefetch=()=>{
+     requireCurrent();
+     if(!lifetime.isCurrent())throw Error('client_preload_cancelled');
+    };
+    requirePrefetch();
+    if(prefetchApi?.lifetime===lifetime)return prefetchApi.api;
+    const transport=withReaderAuth(createCloudTransport(
+     <T>(method:string,args:Record<string,unknown>)=>method==='http.download'?download<T>(args,lifetime):request<T>(method,args),
+     {require:requirePrefetch},{callTimeoutMs:30_000},
+    ));
+    const api=new SyncV3ReaderHttp(transport,backendOrigin,async()=>({
+     token:(await current()).watchDeviceToken,deviceId,appVersionCode:config.versionCode,appVersion:watchAppVersion,
+    }));
+    api.setBlobTransport(v3.api.blobTransport);
+    prefetchApi={lifetime,api};
+    return api;
+   };
+   const books=new WatchV3Books(v3,request,cache,new WatchCloudCodec(ports.crypto,{require:requireCurrent}),deviceId,current,()=>{scheduler?.trigger('library');},()=>!!prefetchEligible(),backgroundApi);
    return reader={scope,books,runtime:v3,deviceId,cache,cancelHttp(){for(const cancel of downloads)cancel();}};
   };
   cleanups.push(bindWatchV3Books(async()=> (await openReader())?.books),bindWrb3(async()=>{
@@ -275,7 +298,7 @@ function start(){
    }
    return result;
   };
-  runtime=createCloudRuntime(host,getLibrarySyncRepository,guard,summaryAccountStore,()=>{notifyLibraryChanged('remote');notifyNotesChanged();},execution,{progress,onApprovalComplete:()=>scheduler?.approvalCompleted(),approver:(open,crypto)=>new CloudApproverController({open,crypto:createApproverCrypto(crypto)}),recordDiagnostic:value=>appLogger.i('CloudRecords',value),formatDiagnostic:value=>appLogger.i('CloudFormat',value),primaryV2:SYNC_V2_PRODUCT.syncV2,createSyncV3:createWatchSyncV3,keysReady,syncV2:syncV2Round});approvals=runtime.approvals;approver=runtime.approver;foreground();if(approver)cleanups.push(approver.subscribe(()=>{for(const fn of approverListeners)try{fn();}catch{}armApprover();}));cleanups.push(approvals.subscribe(()=>{notifyApproval();arm();}));
+  runtime=createCloudRuntime(host,getLibrarySyncRepository,guard,summaryAccountStore,()=>{notifyLibraryChanged('remote');notifyNotesChanged();},execution,{progress,v3Heads:createV3HeadCache(),onApprovalComplete:()=>scheduler?.approvalCompleted(),approver:(open,crypto)=>new CloudApproverController({open,crypto:createApproverCrypto(crypto)}),recordDiagnostic:value=>appLogger.i('CloudRecords',value),formatDiagnostic:value=>appLogger.i('CloudFormat',value),primaryV2:SYNC_V2_PRODUCT.syncV2,createSyncV3:createWatchSyncV3,keysReady,syncV2:syncV2Round});approvals=runtime.approvals;approver=runtime.approver;foreground();if(approver)cleanups.push(approver.subscribe(()=>{for(const fn of approverListeners)try{fn();}catch{}armApprover();}));cleanups.push(approvals.subscribe(()=>{notifyApproval();arm();}));
   const prefetchEligible = () => !disposed && accountReady && visibility.active &&
     !localTransferActivity.active && !playbackWork.active && runtime?.service.status.syncProtocol === 3 &&
     runtime.service.status.phase === 'complete' && runtime.service.status.member?.readable;
@@ -300,11 +323,20 @@ function start(){
    const canFollow=followsV2Head(status.v2Attention);
    return status.member?.readable===true&&status.phase!=='waiting-approval'&&!status.ownerChoiceRequired&&(status.retryable!==false||canFollow);
   };
+  let pollWifi=false,pollNetworkRevision=0;
+  const refreshPollNetwork=async()=>{
+   const revision=++pollNetworkRevision;
+   const network=await host<{active:boolean;validated:boolean;wifi:boolean;metered?:boolean}>('discovery.networkSnapshot',{}).catch(()=>undefined);
+   if(disposed||revision!==pollNetworkRevision)return;
+   const wifi=!!(network?.active&&network.validated&&network.wifi&&network.metered===false);
+   if(wifi!==pollWifi){pollWifi=wifi;headPoll?.cadenceChanged();}
+  };
   headPoll=new WatchHeadPoll({
+   fastCadence:()=>pollWifi&&runtime!.service.status.syncProtocol===3,
    eligible:pollEligible,
    now:Date.now,
    delay:schedule,
-   observeHead:()=>scheduler!.syncFromHead(),
+   observeHead:head=>scheduler!.syncFromHead(head),
    onPolicyChanged:()=>scheduler?.headPolicyChanged(),
    async read(kind,lifetime){
     const ready=syncV2Ready,scope=identity;
@@ -342,11 +374,13 @@ function start(){
        readerTransport={scope,caps:meta.blobTransport};
        if(reader?.scope===scope)reader.runtime.api.setBlobTransport(meta.blobTransport);
       }
-      return {status:200,headers:{},body:utf8Encode(JSON.stringify({etag:JSON.stringify([meta.libraryId,meta.migrationState,meta.headSeq])}))};
+      return {status:200,headers:{},body:utf8Encode(JSON.stringify({etag:JSON.stringify([meta.libraryId,meta.migrationState,meta.headSeq,meta.activeKeyVersion,meta.writable])})),
+       v3Head:{status:meta,scope,deviceId:ready!.deviceId,observedAt:Date.now()}};
      }catch(error){
       const status=(error as {status?:number}).status;
       if(status===401)return {status,headers:{},body:new Uint8Array()};
       if(status===426)return upgrade;
+      if(status===429)return {status,headers:{},body:utf8Encode(JSON.stringify({pollAfterMs:(error as {retryAfterMillis?:number}).retryAfterMillis}))};
       throw error;
      }
     };
@@ -382,7 +416,7 @@ function start(){
     run.bindIntent(grant);
     // Approval retains the initial recent sync when no durable grant exists.
     const manual=!!grant||run.afterApproval,mode=grant?.mode??requestedMode;
-    const outcome=await runtime!.service.syncNowResult(manual,mode,scope,run.note);
+    const outcome=await runtime!.service.syncNowResult(manual,mode,scope,run.note,run.head);
     // Report whether the writer finished for scheduling purposes. Only a
     // current writer may deliver its result or touch a grant.
     if(!run.current||identity!==scope)return false;
@@ -475,10 +509,10 @@ function start(){
   cleanups.push(summaryAccountStore.subscribe(state=>{void account(state).catch(()=>{});}),subscribeLibraryMutations(kind=>{
    if(kind==='local-memo'&&accountId)scheduler?.noteSaved();
    else scheduler?.trigger('library');
-  }),services.subscribeChannel(e=>{if(e.kind!=='notes'&&e.origin!=='remote')scheduler?.trigger('channel');}),onNetworkChange(()=>scheduler?.trigger("network")),onLifecycleChange(state=>{foreground();if(state==='active')notifyLibraryChanged('remote');}));
+  }),services.subscribeChannel(e=>{if(e.kind!=='notes'&&e.origin!=='remote')scheduler?.trigger('channel');}),onNetworkChange(()=>{void refreshPollNetwork();scheduler?.trigger("network");}),onLifecycleChange(state=>{foreground();if(state==='active')notifyLibraryChanged('remote');}));
   let displayRevision=0;cleanups.push(displayPower.onChange(state=>{displayRevision++;visibility.display(state);updateVisibility();}));
   const revision=displayRevision,display=await displayPower.state();if(disposed)return;if(revision===displayRevision){visibility.display(display);updateVisibility();}
-  await account().catch(()=>{});if(disposed)return;initialized=true;scheduler.foreground(visibility.active);if(pageActive&&approver?.active)void approver.poll();await scheduler.start(true);
+  await account().catch(()=>{});if(disposed)return;void refreshPollNetwork();initialized=true;scheduler.foreground(visibility.active);if(pageActive&&approver?.active)void approver.poll();await scheduler.start(true);
  })();void ready.catch(()=>{});
  return {ready,progress,observeProgress,get approvalState(){return approvals?.state??idleApproval();},get approverState(){return approver?.state??idleApprover();},async pollApprover(){await ready;return !disposed&&!!approver&&approver.poll();},async acceptApprover(id:string){await ready;return !disposed&&!!approver&&approver.accept(id);},async confirmApprover(match:boolean){return !disposed&&!!approver&&approver.confirm(match);},async cancelApprover(){return !disposed&&!!approver&&approver.cancel();},setApprovalForeground(active:boolean){const opened=active&&!pageActive;pageActive=active;foreground();if(opened&&approver?.active)void approver.poll();},async requestApproval(){await ready;return !disposed&&!!approvals&&approvals.request();},async confirmApproval(matches:boolean){return !disposed&&!!approvals&&approvals.confirmMatches(matches);},async cancelApproval(){return !disposed&&!!approvals&&approvals.cancel();},resetApproval(){approvals?.reset();approver?.reset();},notifyKeyDelivered(){if(disposed)return;if(scheduler){approvals?.reset();scheduler.approvalCompleted();return;}void ready.then(()=>{if(disposed)return;approvals?.reset();scheduler?.approvalCompleted();}).catch(()=>{});},async reregister(confirmed:boolean){
   await ready;

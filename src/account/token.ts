@@ -27,11 +27,14 @@ export async function refreshWatchAccount(state:WatchAccountState,options:Accoun
 
 export class WatchTokenManager {
   constructor(private readonly store:WatchAccountStore,private readonly options:AccountClientOptions,private readonly now:()=>number=()=>Date.now()){}
+  isFresh(state:WatchAccountState){
+    return !state.needsRelogin&&state.tokenExpiresAtMillis>this.now()+60000;
+  }
   async freshAccessToken(forceRefresh=false,rejectedAccessToken?:string):Promise<string>{return(await this.freshAccount(forceRefresh,rejectedAccessToken)).watchDeviceToken;}
   async freshAccount(forceRefresh=false,rejectedAccessToken?:string):Promise<WatchAccountState>{
     const state=await this.store.read();if(!state)throw Error('手表尚未绑定腕上RSS账号');
     if(rejectedAccessToken&&rejectedAccessToken!==state.watchDeviceToken)forceRefresh=false;
-    if(!state.needsRelogin&&!forceRefresh&&state.tokenExpiresAtMillis>this.now()+60000)return state;
+    if(!forceRefresh&&this.isFresh(state))return state;
     if(!state.needsRelogin&&(!state.watchRefreshToken||(state.refreshTokenExpiresAtMillis>0&&state.refreshTokenExpiresAtMillis<=this.now())))throw new WatchLoginExpiredError();
     return this.refreshAccount(state);
   }

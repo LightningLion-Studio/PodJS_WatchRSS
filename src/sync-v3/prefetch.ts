@@ -1,6 +1,9 @@
 import {decodeCatalogPage, entriesPerPage} from './catalog';
 import type {BookLocation, DemandReader} from './demand';
+import {SyncV2Lifetime} from '../sync-v2/lifetime';
 import {chunkSize} from './wrc3';
+
+const WARM_CHAPTER_BLOCKS=4;
 
 export interface PrefetchBook extends BookLocation {
   currentOrdinal: number;
@@ -8,54 +11,65 @@ export interface PrefetchBook extends BookLocation {
 }
 
 export class BookPrefetch {
-  private generation = 0;
-  private running?: Promise<void>;
+  private run?: {lifetime: SyncV2Lifetime; task: Promise<void>};
   constructor(private readonly reader: DemandReader) {}
 
+  get active() { return !!this.run; }
+
   cancel() {
-    this.generation++;
-    this.running = undefined;
+    this.run?.lifetime.cancel();
+    this.run = undefined;
   }
 
   start(list: (check: () => void) => Promise<PrefetchBook[]>) {
-    if (this.running) return this.running;
-    const generation = this.generation;
-    const check = () => {
-      if (generation !== this.generation) throw Error('client_preload_cancelled');
-    };
-    this.running = this.download(list, check).catch(() => {
+    if (this.run) return this.run.task;
+    const lifetime = new SyncV2Lifetime();
+    const task = this.download(list, lifetime).catch(() => {
       // A later sync or foreground entry retries from the durable cache.
     }).finally(() => {
-      if (generation === this.generation) this.running = undefined;
+      if (this.run?.lifetime === lifetime) this.run = undefined;
     });
-    return this.running;
+    this.run = {lifetime, task};
+    return task;
   }
 
-  private async download(list: (check: () => void) => Promise<PrefetchBook[]>, check: () => void) {
+  private async download(list: (check: () => void) => Promise<PrefetchBook[]>, lifetime: SyncV2Lifetime) {
+    const check = () => lifetime.require();
     const books = await list(check);
-    const starts = new Map<PrefetchBook, number>();
+    const bodies = [];
     for (const book of books) {
       check();
-      const catalog = await this.reader.backgroundManifest(book.catalogCid, 'catalog', check);
-      await this.reader.backgroundManifest(book.bodyManifestCid, 'book_body', check);
+      const catalog = await this.reader.backgroundManifest(book.catalogCid, 'catalog', check, lifetime);
+      const body = await this.reader.backgroundManifest(book.bodyManifestCid, 'book_body', check, lifetime);
       const pages = Math.ceil(book.chapterCount / entriesPerPage);
       if (catalog.manifest.chunkCount !== pages) throw Error('invalid_catalog');
+      let first = 0, last = 0;
       for (let page = 0; page < pages; page++) {
-        const bytes = await this.reader.backgroundBlock(catalog, page, check);
+        const bytes = await this.reader.backgroundBlock(catalog, page, check, lifetime);
         const entries = decodeCatalogPage(bytes, page, page === pages - 1);
         if (page === pages - 1 && page * entriesPerPage + entries.length !== book.chapterCount) throw Error('invalid_catalog');
-        const entry = entries[book.currentOrdinal - 1 - page * entriesPerPage];
-        if (entry) starts.set(book, Math.floor(entry.byteOffset / chunkSize));
+        const entry = entries[Math.max(1, book.currentOrdinal) - 1 - page * entriesPerPage];
+        if (entry) {
+          first = Math.floor(entry.byteOffset / chunkSize);
+          last = Math.floor((entry.byteOffset + entry.byteLength - 1) / chunkSize);
+          if (last >= body.manifest.chunkCount) throw Error('invalid_catalog');
+        }
+      }
+      bodies.push({book, first, last: Math.min(last, first + WARM_CHAPTER_BLOCKS - 1)});
+    }
+    bodies.sort((a, b) => (b.book.updatedAt ?? -1) - (a.book.updatedAt ?? -1));
+    // Give each book a bounded head start before any bulk body download.
+    for (const {book, first, last} of bodies) {
+      const body = await this.reader.backgroundManifest(book.bodyManifestCid, 'book_body', check, lifetime);
+      for (let index = first; index <= last; index++) {
+        await this.reader.backgroundBlock(body, index, check, lifetime);
       }
     }
-    books.sort((a, b) => (b.updatedAt ?? -1) - (a.updatedAt ?? -1));
-    for (const book of books) {
-      check();
-      const body = await this.reader.backgroundManifest(book.bodyManifestCid, 'book_body', check);
+    for (const {book, first, last} of bodies) {
+      const body = await this.reader.backgroundManifest(book.bodyManifestCid, 'book_body', check, lifetime);
       const count = body.manifest.chunkCount;
-      const start = starts.get(book) ?? 0;
-      for (let i = 0; i < count; i++) {
-        await this.reader.backgroundBlock(body, (start + i) % count, check);
+      for (let i = last - first + 1; i < count; i++) {
+        await this.reader.backgroundBlock(body, (first + i) % count, check, lifetime);
       }
     }
   }

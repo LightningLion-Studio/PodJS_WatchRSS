@@ -1,13 +1,15 @@
+import type {Status} from '../sync-v3/http';
 import {capability, capabilityHeader} from '../sync-v3/capability';
 import {sha256Hex} from '@podjs/framework/crypto';
 import {SyncV2Lifetime} from '../sync-v2/lifetime';
-import {utf8Decode,utf8Encode,type HttpResponse,type HttpTransport} from './types';
+import {utf8Decode,utf8Encode,type HttpResponse,type HttpTransport,type CloudMemberState} from './types';
 
 const DEFAULT_INTERVAL=20_000;
 // Backend 238089f admits a request for the same device every 10 seconds.
 // Leave slack above admission even at the lower edge of the two-second jitter.
 const MIN_HEAD_INTERVAL=10_500;
 const STEADY_INTERVAL=12_500;
+const V3_WIFI_INTERVAL=4000;
 const MAX_BACKOFF=300_000;
 const DEFAULT_CONFIG_TTL=600_000;
 const CONFIG_KEY='sync_head_poll_v1';
@@ -74,12 +76,42 @@ export function evaluateWatchFeature(rule:unknown,versionCode:number,installId:s
 }
 
 type HeadPollConfig={enabled:boolean;ttlMs:number};
+export type SyncV3Head={status:Status;scope:string;deviceId:string;observedAt:number};
+const V3_BOOTSTRAP_TTL=5*60_000;
+const V3_HEAD_TTL=10_000;
+
+export function createV3HeadCache() {
+ let verified:{head:SyncV3Head;member:CloudMemberState}|undefined;
+ return {
+  clear(){verified=undefined;},
+  remember(head:SyncV3Head,member:CloudMemberState){
+   if(member.readable&&member.writable&&head.status.writable&&head.status.libraryId)verified={head,member};
+  },
+  match(head:SyncV3Head,scope:string|undefined,deviceId:string,userId:string,now:number){
+   if(!verified)return;
+   const previous=verified.head;
+   if(head.scope===scope&&head.scope===previous.scope&&head.deviceId===deviceId&&deviceId===previous.deviceId&&
+      head.status.accountId===userId.toLowerCase()&&head.status.libraryId===previous.status.libraryId&&
+      head.status.writable&&head.status.activeKeyVersion===previous.status.activeKeyVersion&&
+      (head.status.migrationState==='v3_ready'||head.status.migrationState==='v2_retired')&&
+      now>=previous.observedAt&&now-previous.observedAt<V3_BOOTSTRAP_TTL&&
+      now>=head.observedAt&&now-head.observedAt<V3_HEAD_TTL)return verified.member;
+  },
+  fallback(error:unknown){
+   const {status,code,message}=(error??{}) as {status?:number;code?:string;message?:string};
+   return [401,403,409,426].includes(status??0)||
+    ['key_unavailable','client_key_unavailable','library_changed'].includes(code??message??'');
+  },
+ };
+}
+type HeadResponse=HttpResponse & {v3Head?:SyncV3Head};
 interface HeadPollPorts {
+ fastCadence?():boolean;
  eligible():boolean;
  now():number;
  delay(ms:number,callback:()=>void):()=>void;
- read(kind:'config'|'head',lifetime:SyncV2Lifetime):Promise<HttpResponse|HeadPollConfig|undefined>;
- observeHead():Promise<boolean>;
+ read(kind:'config'|'head',lifetime:SyncV2Lifetime):Promise<HeadResponse|HeadPollConfig|undefined>;
+ observeHead(head?:SyncV3Head):Promise<boolean>;
  onPolicyChanged?():void;
 }
 
@@ -96,7 +128,7 @@ export class WatchHeadPoll {
  private etag?:string;
  private running=false;
  private timer?:{at:number;cancel:()=>void};
- private reading?:{leased:boolean;lifetime:SyncV2Lifetime;task:Promise<HttpResponse|HeadPollConfig|undefined>};
+ private reading?:{leased:boolean;lifetime:SyncV2Lifetime;task:Promise<HeadResponse|HeadPollConfig|undefined>};
  constructor(private readonly ports:HeadPollPorts){}
 
  get expediteMemos(){return this.configDue!==0&&this.enabled&&!this.unsupported;}
@@ -144,13 +176,18 @@ export class WatchHeadPoll {
   this.timer=undefined;
  }
 
- private jitter(interval:number){
-  return Math.max(1,interval+Math.round((Math.random()-1)*2000));
+ cadenceChanged(){
+  if(!this.failures)this.headDue=undefined;
+  this.update();
+ }
+
+ private jitter(interval:number,spread=2000){
+  return Math.max(1,interval+Math.round((Math.random()-1)*spread));
  }
 
  private pollDelay(){
-  // Keep the cold start and explicit server overrides on their original
-  // cadence. An observed head enables the steady cadence.
+  if(this.ports.fastCadence?.())return this.jitter(V3_WIFI_INTERVAL,1000);
+  // The v2 endpoint has its own admission interval and server hints.
   const interval=this.etag&&this.interval===DEFAULT_INTERVAL?STEADY_INTERVAL:this.interval;
   return Math.max(MIN_HEAD_INTERVAL,this.jitter(interval));
  }
@@ -212,7 +249,7 @@ export class WatchHeadPoll {
     const data=json(result);
     if(typeof data.etag!=='string'||!data.etag||data.etag.length>512)throw Error('invalid_head_etag');
     this.interval=positiveMillis(data.pollAfterMs)??DEFAULT_INTERVAL;
-    if(data.etag!==this.etag&&await this.ports.observeHead()&&current())this.etag=data.etag;
+    if(data.etag!==this.etag&&await this.ports.observeHead(result.v3Head)&&current())this.etag=data.etag;
    }
    if(current()){
     this.failures=0;

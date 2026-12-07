@@ -1,3 +1,5 @@
+import {createV3HeadCache,type SyncV3Head} from '../../src/cloud/head-poll';
+import {SyncV3Error} from '../../src/sync-v3/http';
 import {test,expect} from 'bun:test';
 import {generateKeyPairSync} from 'node:crypto';
 import {crypto,enabled,key} from './k2-crypto';
@@ -157,4 +159,65 @@ test('v2 withdrawal in the second authenticated bootstrap stops the prepared rou
  expect(ready).toEqual([true,false]);
  expect(f.calls.map(r=>new URL(r.url).pathname)).toEqual(Array(2).fill('/functions/v1/cloud/bootstrap'));
  expect(f.merged).toEqual([]);
+});
+
+async function incrementalFixture(){
+ const f=await fixture(),scope='fixture scope',calls:string[]=[];
+ let now=1000,error:unknown;
+ const status:import('../../src/sync-v3/http').Status={protocolVersion:3,accountId:'user',
+  libraryId:'6d2e7c41-0d3f-4a8b-b6c5-aabbccddeeff',headSeq:'1',retentionFloor:'0',activeKeyVersion:1,
+  writable:true,migrationState:'v3_ready'};
+ f.session.syncV3={
+  route:async()=>{calls.push('status');return {track:'v3',status};},
+  sync:async observed=>{calls.push('updates:'+observed.headSeq);if(error){const next=error;error=undefined;throw next;}},
+  store:{resumeV2:async()=>{}},
+ };
+ const bootstrap=f.client.bootstrap.bind(f.client);
+ f.client.bootstrap=async()=>{calls.push('bootstrap');return bootstrap();};
+ const service=new WatchCloudSyncService({primaryV2:true,v3Heads:createV3HeadCache(),now:()=>now,
+  open:async()=>f.session,network:async()=>f.network,hash:crypto.sha256,uuid:async()=> 'unused',
+  exclusive:async fn=>fn(),
+ },enabled);
+ expect(await service.syncNow(false,'recent128',scope)).toBe(true);
+ expect(calls.splice(0)).toEqual(['bootstrap','status','updates:1']);
+ return {calls,service,setError:(value:unknown)=>{error=value;},advance:(ms:number)=>{now+=ms;},
+  head:()=>({scope,deviceId:'watch',observedAt:now,status:{...status,headSeq:'2'}}),
+  sync:(head:SyncV3Head,manual=false)=>service.syncNowResult(manual,'recent128',scope,undefined,head)};
+}
+
+test('head status is reused only with a recently verified bootstrap',async()=>{
+ const f=await incrementalFixture();
+ expect((await f.sync(f.head())).ok).toBe(true);
+ expect(f.calls.splice(0)).toEqual(['updates:2']);
+ f.advance(5*60_000);
+ expect((await f.sync(f.head())).ok).toBe(true);
+ expect(f.calls.splice(0)).toEqual(['bootstrap','status','updates:1']);
+ const stale=f.head();
+ f.advance(10_000);
+ expect((await f.sync(stale)).ok).toBe(true);
+ expect(f.calls.splice(0)).toEqual(['bootstrap','status','updates:1']);
+ expect((await f.sync(f.head(),true)).ok).toBe(true);
+ expect(f.calls).toEqual(['bootstrap','status','updates:1']);
+});
+
+test.each(['key','scope','device','library','read-only'] as const)('head mismatch (%s) requires bootstrap and status',async mismatch=>{
+ const f=await incrementalFixture(),head=f.head();
+ switch(mismatch){
+ case 'key': head.status.activeKeyVersion++; break;
+ case 'scope': head.scope='other'; break;
+ case 'device': head.deviceId='other'; break;
+ case 'library': head.status.libraryId='other'; break;
+ case 'read-only': head.status.writable=false; break;
+ }
+ expect((await f.sync(head)).ok).toBe(true);
+ expect(f.calls).toEqual(['bootstrap','status','updates:1']);
+});
+
+test.each([Error('key_unavailable'),new SyncV3Error(401,'authentication_required'),
+ new SyncV3Error(403,'authorization_required'),new SyncV3Error(409,'library_changed'),
+ new SyncV3Error(426,'upgrade_required')])('retry a rejected incremental request through full bootstrap (%s)',async error=>{
+ const f=await incrementalFixture();
+ f.setError(error);
+ expect((await f.sync(f.head())).ok).toBe(true);
+ expect(f.calls).toEqual(['updates:2','bootstrap','status','updates:1']);
 });

@@ -2,7 +2,7 @@ import {sameManualIntent,type ManualIntent} from './manual-handoff';
 import type {NoteSyncTimes} from './sync-progress';
 import type {CloudSyncResult} from './service';
 import {idleHit} from '../diagnostics/idle-counters';
-import type {WatchHeadPoll} from './head-poll';
+import type {SyncV3Head,WatchHeadPoll} from './head-poll';
 import {cloudDisabled,type CloudGuard} from './guard';
 export const CLOUD_INTERVAL=5*60*1000;
 export const LOCAL_CHANGE_INTERVAL=10_000;
@@ -12,6 +12,7 @@ export interface CloudScheduledRun {
  readonly current:boolean;
  readonly intent:ManualIntent|undefined;
  readonly afterApproval:boolean;
+ readonly head?:SyncV3Head;
  readonly note:NoteSyncTimes|undefined;
  bindIntent(intent:ManualIntent|undefined):void;
  publish(result:CloudSyncResult):void;
@@ -103,16 +104,16 @@ export class WatchCloudScheduler {
  get headPollIdle(){return this.active&&!this.disposed&&!this.held&&!this.runState&&!this.upgradeRequired;}
  /** A cloud change bypasses the ordinary interval, while pending memo saves
   * and service retries keep their original deadlines. */
- async syncFromHead(){
+ async syncFromHead(head?:SyncV3Head){
   if(!this.headPollIdle||this.approvalPending||this.pendingManual||this.noteDue!==undefined||
    this.retryAt!==undefined&&this.ports.now()<this.retryAt)return false;
   this.cancelTimer?.();
   this.cancelTimer=undefined;
-  const {task,state}=this.run(false);
+  const {task,state}=this.run(false,'recent128',undefined,false,head);
   const success=await task;
   return !this.disposed&&state.accountRevision===this.accountRevision&&(success||state.result?.headObserved===true);
  }
- private run(manual:boolean,mode:'all'|'recent128'='recent128',intent?:ManualIntent,afterApproval=false){
+ private run(manual:boolean,mode:'all'|'recent128'='recent128',intent?:ManualIntent,afterApproval=false,head?:SyncV3Head){
   idleHit(42);this.guard.require();this.dirty=false;this.retryOnWake=undefined;this.retryAt=undefined;
   let attemptedAt=this.last=this.ports.now();
   const scheduleRevision=this.scheduleRevision;
@@ -123,6 +124,7 @@ export class WatchCloudScheduler {
   let approvalAtStart:typeof this.approvalPending,started=false;
   let note:NoteSyncTimes|undefined;
   const context:CloudScheduledRun={
+   head,
    get current(){return current();},
    get intent(){return state.intent;},
    afterApproval,
