@@ -18,5 +18,11 @@
   },
   "../assets/icons/speech-volume-off-overlay.svg": {
     "linear": true
+  },
+  "../assets/icons/offline-cloud.svg": {
+    "linear": true
+  },
+  "../assets/icons/offline-download.svg": {
+    "linear": true
   }
 }
