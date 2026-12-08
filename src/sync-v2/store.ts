@@ -44,6 +44,10 @@ export interface SourceReader {
  changed(table:string,locator:string):Promise<SourceRecord[]>;
 }
 const CLOUD_ROWS_SCHEMA=`CREATE TABLE IF NOT EXISTS syncv2_cloud_rows(scope TEXT NOT NULL,root TEXT NOT NULL,entity_key TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(scope,root,entity_key))`;
+const PUBLICATION_REVISION = "substr('00000000000000000000'||revision,-20)";
+export const PUBLICATION_ENTITY_INDEX = `CREATE INDEX IF NOT EXISTS syncv2_changes_by_entity
+ ON syncv2_change_log(scope,entity_key,${PUBLICATION_REVISION})`;
+
 export const PROJECTION_SCHEMA=[INDEX_OBJECT_SCHEMA,
  "CREATE TABLE IF NOT EXISTS syncv2_cloud_wire(scope TEXT NOT NULL,id TEXT NOT NULL,wire TEXT NOT NULL,tag TEXT NOT NULL,PRIMARY KEY(scope,id))",...FOLLOW_PAGES_SCHEMA,SQL_STATE_SCHEMA,...SQL_PROGRAM_SCHEMA,...SQL_AUTHENTICATED_CACHE_SCHEMA,...SQL_CHUNKED_VALUE_SCHEMA,
  `CREATE INDEX IF NOT EXISTS cache_ref ON podjs_sql_cache_refs(id)`,
@@ -64,6 +68,7 @@ export const PROJECTION_SCHEMA=[INDEX_OBJECT_SCHEMA,
  `CREATE TABLE IF NOT EXISTS syncv2_source_map(scope TEXT NOT NULL,source_table TEXT NOT NULL,locator TEXT NOT NULL,entity_key TEXT NOT NULL,PRIMARY KEY(scope,source_table,locator))`,
  `CREATE TABLE IF NOT EXISTS syncv2_tree_nodes(scope TEXT NOT NULL,prefix TEXT NOT NULL,hash TEXT NOT NULL,body TEXT NOT NULL,count INTEGER NOT NULL,PRIMARY KEY(scope,prefix))`,
  `CREATE TABLE IF NOT EXISTS syncv2_change_log(scope TEXT NOT NULL,revision TEXT NOT NULL,entity_key TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(scope,revision,entity_key))`,
+ PUBLICATION_ENTITY_INDEX,
  `CREATE INDEX IF NOT EXISTS syncv2_changes_by_revision ON syncv2_change_log(scope,substr('00000000000000000000'||revision,-20),entity_key)`,
  `CREATE INDEX IF NOT EXISTS syncv2_identity_by_entity ON syncv2_identity_map(local_library,repo,entity_key,kind)`,
  `CREATE TABLE IF NOT EXISTS syncv2_upload_receipts(scope TEXT NOT NULL,plan_id TEXT NOT NULL,oid TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(scope,plan_id,oid))`,
@@ -154,9 +159,9 @@ export class WatchProjectionStore {
   if(this.verifiedCandidates.size>=8192&&!this.verifiedCandidates.has(entity)){const oldest=this.verifiedCandidates.keys().next().value;if(oldest!==undefined)this.verifiedCandidates.delete(oldest);}
   this.verifiedCandidates.set(entity,{bodyHash,digest:digest(value),deletedNote:value?.state?.payload?.deleted===true});
  }
- private async openCandidate(entity:string,body:unknown){
+ private async openCandidate(entity:string,body:unknown,remember=true){
   const text=String(body),value=await this.cipher.open(this.aad('candidate',entity),text),ref=chunkedRef(value);
-  if(!ref){this.rememberCandidate(entity,digest(text),value);return value;}
+  if(!ref){if(remember)this.rememberCandidate(entity,digest(text),value);return value;}
   if(ref.owner!==entity)throw Error('authentication_required');
   return parseCanonicalJson(await this.chunks('candidate').read(ref,this.aad('candidate',entity)));
  }
@@ -516,29 +521,48 @@ export class WatchProjectionStore {
  }
  async publicationKeys(after:string,limit:number,kinds:readonly Kind[],includeUnmapped:boolean,revisionRange?:readonly [string,string]){
   this.gate.require();
-  const priority=kinds.map(()=>'?').join(',');
-  // Older encrypted rows may have no mapping. They still require the same
-  // wire and identity validation as mapped rows before they can be published.
-  const kindFilter=`(i.kind IN (${priority})${includeUnmapped?' OR i.kind IS NULL':''})`;
-  // D64 includes unsigned values SQLite cannot cast to a signed integer.
-  // Match the expression index so the acknowledged history is never scanned.
-  const revision="substr('00000000000000000000'||revision,-20)";
-  const candidates=revisionRange?`(SELECT DISTINCT entity_key FROM syncv2_change_log WHERE scope=?
-    AND ${revision}>? AND ${revision}<=? AND entity_key>?) changes
-   CROSS JOIN syncv2_candidates c ON c.entity_key=changes.entity_key`:'syncv2_candidates c';
-  const params=revisionRange?[this.scopeKey,...revisionRange.map(r=>r.padStart(20,'0')),after]:[];
-  // Select only keys here, so the time budget can stop before the next decrypt.
-  const rows=await this.db.query(`SELECT c.entity_key FROM ${candidates}
-   LEFT JOIN syncv2_identity_map i ON i.local_library=? AND i.repo=? AND i.entity_key=c.entity_key
-   WHERE c.scope=? AND c.entity_key>? AND ${kindFilter}
-   GROUP BY c.entity_key ORDER BY c.entity_key LIMIT ?`,
-   [...params,this.libraryId,this.scope.repoId,this.scopeKey,after,...kinds,limit]);
+  if(revisionRange&&compareD64(...revisionRange)>=0)return [];
+  // Drive pagination from the ordered candidate primary key. Both probes
+  // stop at the first match and keep the outer query free of deduplication.
+  const mapping = 'SELECT 1 FROM syncv2_identity_map i WHERE i.local_library=? AND i.repo=? AND i.entity_key=c.entity_key';
+  const mapped = `EXISTS (${mapping} AND i.kind IN (${kinds.map(()=>'?').join(',')}))`;
+  const kindFilter = includeUnmapped ? `(${mapped} OR NOT EXISTS (${mapping}))` : mapped;
+  // Pad D64 revisions for unsigned lexical ordering.
+  const changed = revisionRange ? `AND EXISTS (SELECT 1 FROM syncv2_change_log log
+    WHERE log.scope=c.scope AND log.entity_key=c.entity_key
+    AND ${PUBLICATION_REVISION}>? AND ${PUBLICATION_REVISION}<=?)` : '';
+  const rows=await this.db.query(`SELECT c.entity_key FROM syncv2_candidates c
+    WHERE c.scope=? AND c.entity_key>? ${changed} AND ${kindFilter}
+    ORDER BY c.entity_key LIMIT ?`,
+   [this.scopeKey,after,...(revisionRange?.map(r=>r.padStart(20,'0')) ?? []),
+    this.libraryId,this.scope.repoId,...kinds,...(includeUnmapped?[this.libraryId,this.scope.repoId]:[]),limit]);
   return rows.map(r=>String(r.entity_key));
  }
- async candidateBatch(entityKeys:readonly string[]){
-  this.gate.require();if(!entityKeys.length)return [];
-  const rows=await this.db.query(`SELECT entity_key,body,row_sequence FROM syncv2_candidates WHERE scope=? AND entity_key IN (${entityKeys.map(()=>'?').join(',')}) ORDER BY entity_key`,[this.scopeKey,...entityKeys]);
-  const out=[];for(const row of rows)out.push({entityKey:String(row.entity_key),rowSequence:String(row.row_sequence),candidate:await this.openCandidate(String(row.entity_key),row.body)});return out;
+ async candidateBatch(entityKeys:readonly string[], {remember = true, replyBytes}: {remember?:boolean;replyBytes?:number} = {}){
+  this.gate.require();
+  if(!entityKeys.length)return [];
+  const select=`SELECT entity_key,body,row_sequence FROM syncv2_candidates WHERE scope=? AND entity_key IN (${entityKeys.map(()=>'?').join(',')})`;
+  const out=[];
+  let after='';
+  for(;;){
+   // The host limits JSON replies to 1 MiB. A page of large notes may
+   // need multiple reads, even though each stored candidate fits alone.
+   const rows=replyBytes===undefined
+    ? await this.db.query(select+' ORDER BY entity_key',[this.scopeKey,...entityKeys])
+    : await this.db.query(`WITH batch AS (SELECT *,COUNT(*) OVER () AS total,
+      SUM(length(CAST(body AS BLOB))+256) OVER (ORDER BY entity_key) AS bytes,
+      ROW_NUMBER() OVER (ORDER BY entity_key) AS position
+      FROM (${select} AND entity_key>?))
+      SELECT entity_key,body,row_sequence,total FROM batch WHERE bytes<=? OR position=1 ORDER BY entity_key`,
+      [this.scopeKey,...entityKeys,after,replyBytes]);
+   for(const row of rows){
+    const entityKey=String(row.entity_key);
+    out.push({entityKey,rowSequence:String(row.row_sequence),candidate:await this.openCandidate(entityKey,row.body,remember)});
+   }
+   const last=rows.at(-1);
+   if(!last||replyBytes===undefined||rows.length===Number(last.total))return out;
+   after=String(last.entity_key);
+  }
  }
  async candidateKeys(after:string,limit=128){
   this.gate.require();

@@ -1,4 +1,4 @@
-import {test,expect} from 'bun:test';
+import {test,expect,spyOn} from 'bun:test';
 import {initializeSchema} from '../../src/core/schema';
 import {initializeMemoSchema} from '../../src/notes/repository';
 import {SqlBusinessSource} from '../../src/sync-v2/source';
@@ -83,8 +83,8 @@ test('cloud cache prune indexes reverse references when reopening an existing st
  }finally{db.close();}
 });
 
-test('v3 adoption reads the installed v2 dirty journal after native edits and v2 shutdown',async()=>{
- const {pendingV2Rows}=await import('../../src/sync-v3/v2-pending');
+test('v3 adoption batches the installed v2 dirty journal and resumes after a failed page',async()=>{
+ const {pendingV2Rows,V2AdoptionScan}=await import('../../src/sync-v3/v2-pending');
  const {localProjectionCipher}=await import('../../src/sync-v2/host');
  const {accountKeyPrefix}=await import('../../src/sync-v2/product');
  const {idCommitment}=await import('../../src/sync-v2/identity');
@@ -98,10 +98,21 @@ test('v3 adoption reads the installed v2 dirty journal after native edits and v2
   await initializeSchema(db);
   await initializeMemoSchema(db);
   await db.execute("INSERT INTO memo_notes VALUES('n',NULL,'original','m','p','h','b','ancestor',0,1,2,'watch',0,0)");
+  for (let i=1;i<=24;i++)
+   await db.execute("INSERT INTO memo_notes SELECT ?,folder_id,title,markdown,plain_text,content_hash,base_content_hash,base_markdown,pinned,created_at,updated_at,modified_by,deleted,deleted_at FROM memo_notes WHERE note_id='n'",['n'+i]);
   const origin='https://sync.example',userId='aaaaaaa1-aaaa-4aaa-8aaa-aaaaaaaaaaaa',device='bbbbbbb2-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
   const crypto=productCipherHost();
+  let failSecondPage=false;
+  const batchSizes:number[]=[];
   const host=async<T>(method:string,args:Record<string,unknown>):Promise<T>=>{
-   if(method==='sql.query')return await db.query(String(args.sql),args.params as unknown[]) as T;
+   if(method==='sql.query'){
+    const sql=String(args.sql),params=args.params as unknown[];
+    if(sql.includes('syncv2_candidates WHERE scope=? AND entity_key IN')){
+     batchSizes.push(params.length-3);
+     if(failSecondPage && batchSizes.length===2)throw Error('choice_stale');
+    }
+    return await db.query(sql,params) as T;
+   }
    if(method==='sql.transaction')return await db.transaction(args.statements as Parameters<typeof db.transaction>[0]) as T;
    return crypto.host(method,args);
   };
@@ -112,17 +123,38 @@ test('v3 adoption reads the installed v2 dirty journal after native edits and v2
   const store=new WatchProjectionStore(db,localProjectionCipher(host,canonical([origin,userId])),new ProjectionGate(true),
    scope,accountIdFromUserId(device),idKey);
   await store.initialize();
-  await db.execute("UPDATE memo_notes SET title='durable v2 edit',updated_at=3 WHERE note_id='n'");
+  await db.execute("UPDATE memo_notes SET title='durable v2 edit',updated_at=3");
   await store.beginScan(binding);
   await finish(db,store);
   await store.gate.close();
   const before=await db.query('SELECT * FROM syncv2_state');
   await db.execute("UPDATE memo_notes SET title='newer native edit',updated_at=4 WHERE note_id='n'");
-  const rows=[];
-  for await(const row of pendingV2Rows(host,origin,userId,device))rows.push(row);
-  expect(rows).toContainEqual(expect.objectContaining({kind:'note',id:'n',value:expect.objectContaining({title:'durable v2 edit'})}));
-  expect(await db.query('SELECT * FROM syncv2_state')).toEqual(before);
-  expect(await db.query('SELECT enabled FROM syncv2_control')).toEqual([{enabled:0}]);
+  await db.execute('DROP INDEX syncv2_changes_by_entity');
+  db.limits={requestBytes:1024*1024,replyBytes:1024*1024};
+  const scan=new V2AdoptionScan(), load=async()=>{
+   const rows=[];
+   for await(const row of pendingV2Rows(host,origin,userId,device,'v3-library',scan))rows.push(row);
+   return rows;
+  };
+  // A cached read invokes this method only after computing the ciphertext digest.
+  const remember=spyOn(WatchProjectionStore.prototype as unknown as {rememberCandidate:()=>void},'rememberCandidate');
+  try{
+   failSecondPage=true;
+   await expect(load()).rejects.toThrow('choice_stale');
+   failSecondPage=false;
+   const rows=await load();
+   expect(rows).toHaveLength(25);
+   expect(batchSizes).toEqual([24,1,1]);
+   expect(await load()).toEqual(rows);
+   expect(batchSizes).toEqual([24,1,1]);
+   expect(remember).not.toHaveBeenCalled();
+   scan.clear();
+   expect(await load()).toEqual(rows);
+   expect(batchSizes).toEqual([24,1,1,24,1]);
+   expect(rows).toContainEqual(expect.objectContaining({kind:'note',id:'n',value:expect.objectContaining({title:'durable v2 edit'})}));
+   expect(await db.query('SELECT * FROM syncv2_state')).toEqual(before);
+   expect(await db.query('SELECT enabled FROM syncv2_control')).toEqual([{enabled:0}]);
+  }finally{remember.mockRestore();}
  }finally{db.close();}
 });
 

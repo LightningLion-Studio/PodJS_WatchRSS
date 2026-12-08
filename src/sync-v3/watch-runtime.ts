@@ -7,7 +7,7 @@ import type {HttpTransport} from '../cloud/types';
 import {localProjectionCipher, projectionSql} from '../sync-v2/host';
 import {watchAppVersion} from '../core/app-version';
 import {versionCode} from '../../pod.config.json';
-import {pendingV2Rows} from './v2-pending';
+import {pendingV2Rows, type V2AdoptionScan} from './v2-pending';
 import {WatchV3Business} from './business-sync';
 import {canonical, context, utf8, watchCrypto, type Context} from './crypto';
 import {flushOps, SyncV3Pull, type AllowProvision} from './engine';
@@ -21,6 +21,7 @@ export function createWatchSyncV3<Api extends SyncV3Http = SyncV3Http>(options: 
   host: CloudHostRequest; guard: CloudGuard; transport: HttpTransport; account: Account;
   business?: {metadata: ConstructorParameters<typeof WatchV3Business>[4]; initialize: () => Promise<unknown>};
   deviceId: string; session: () => Promise<Account>; key: (version: number) => Promise<Uint8Array | undefined>;
+  accountLease?: boolean; adoptionScan?: V2AdoptionScan;
   sync3Enabled?: () => Promise<boolean>;
 }, client?: new (...args: ConstructorParameters<typeof SyncV3Http>)=>Api) {
   const {host, guard, account, deviceId, session, transport} = options;
@@ -32,10 +33,15 @@ export function createWatchSyncV3<Api extends SyncV3Http = SyncV3Http>(options: 
     guard.require();
     return current;
   };
+  let roundSession: Promise<Account> | undefined;
   const currentHost: CloudHostRequest = async <T>(method: string, args: Record<string, unknown>) => {
     // File/crypto bridge calls use the surrounding execution fence. SQL and
     // secure storage also check the account before publishing private state.
-    if (method.startsWith('sql.') || method.startsWith('secure.')) await check();
+    if (method.startsWith('sql.') || method.startsWith('secure.')) {
+      guard.require();
+      await (roundSession ?? check());
+      guard.require();
+    }
     if (method === 'secure.get') return await readCloudSecure(host, String(args.key)) as T;
     return host<T>(method, args);
   };
@@ -57,20 +63,29 @@ export function createWatchSyncV3<Api extends SyncV3Http = SyncV3Http>(options: 
     route: (allowProvision: AllowProvision = true, accountWritable?: boolean) =>
       routeWatchSync(ctx, api, store, false, allowProvision, accountWritable).catch(invalidate),
     async sync(status: Status) {
-      if (!await ctx.readKey(status.activeKeyVersion)) throw Error('key_unavailable');
-      await syncWatchV3Business(ctx,api,store,status,async()=>{
-        if (!options.business) throw Error('client_business_projection_unavailable');
-        await options.business.initialize();
-        return new WatchV3Business(projectionSql(currentHost),store,ctx,api,options.business.metadata,status,deviceId,
-          ()=>pendingV2Rows(currentHost,account.backendBaseUrl,account.userId,deviceId));
-      });
+      // Production callers hold the account lease for the entire sync. Keep
+      // checking cancellation at each host call while the lease pins identity.
+      const verified = options.accountLease ? check() : undefined;
+      roundSession = verified;
+      try {
+        await verified;
+        if (!await ctx.readKey(status.activeKeyVersion)) throw Error('key_unavailable');
+        await syncWatchV3Business(ctx,api,store,status,async()=>{
+          if (!options.business) throw Error('client_business_projection_unavailable');
+          await options.business.initialize();
+          return new WatchV3Business(projectionSql(currentHost),store,ctx,api,options.business.metadata,status,deviceId,
+            ()=>pendingV2Rows(currentHost,account.backendBaseUrl,account.userId,deviceId,status.libraryId!,options.adoptionScan));
+        },()=>options.adoptionScan?.clear());
+      } finally {
+        if (roundSession === verified) roundSession = undefined;
+      }
     },
   };
 }
 export type WatchV3Runtime = ReturnType<typeof createWatchSyncV3>;
 
 export async function syncWatchV3Business(ctx: Context, api: SyncV3Http, store: WatchSyncV3Store, status: Status,
-  openBusiness: () => Promise<WatchV3Business>) {
+  openBusiness: () => Promise<WatchV3Business>, onCaptured?: () => void) {
   if (status.blobTransport) api.setBlobTransport(status.blobTransport);
   const pull = new SyncV3Pull(ctx,api,store);
   await pull.pull(status);
@@ -85,6 +100,7 @@ export async function syncWatchV3Business(ctx: Context, api: SyncV3Http, store: 
   }
   const business = await openBusiness();
   const basis = await business.capture();
+  onCaptured?.();
   while ((await store.pending()).length) {
     const wrote = await flushOps(ctx,api,store,status,business.conflicts);
     await pull.pull(status);

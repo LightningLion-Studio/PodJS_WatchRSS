@@ -101,7 +101,7 @@ export async function runSyncV2Background(context:BackgroundContext):Promise<Bac
    if(ready!=='ready'){await complete();return 'failure';}
    const cleanup:CloudHostRequest=(method,args)=>window.cleanup(()=>raw(method,args));
    progress.stage('compare');
-   const v3=bootstrap.member.readable?createWatchSyncV3({host,guard,transport,account,deviceId,session,
+   const v3=bootstrap.member.readable?createWatchSyncV3({host,guard,transport,account,deviceId,session,accountLease:true,
     key:version=>keys.accountKey(account.userId,version),
     business:{metadata:library,initialize:async()=>{await initialize();await initializeMemoSchema(db);}}}):undefined;
    // Background sync never provisions a new v3 library without the foreground sync3_v1 gate.

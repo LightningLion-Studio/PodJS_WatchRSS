@@ -12,7 +12,7 @@ import {isOrdinalRead, mergeBookmark, mergeBookProgress, mergeChannelCursor, typ
 import {readNoteBlob, stageNoteBlob} from '../../src/sync-v3/note-body';
 import {SyncV3ReaderHttp} from '../../src/sync-v3/reader-http';
 import {WatchSyncV3Store} from '../../src/sync-v3/store';
-import {syncWatchV3Business} from '../../src/sync-v3/watch-runtime';
+import {createWatchSyncV3,syncWatchV3Business} from '../../src/sync-v3/watch-runtime';
 import {blobIdentity, catalogGzip, chunkSize, cid, sealManifest, sealRecord} from '../../src/sync-v3/wrc3';
 import {crypto} from './crypto-fixture';
 import fixture from './golden-vectors-v3.json';
@@ -62,6 +62,46 @@ async function makeEntity(
     deleted,
   };
 }
+
+test('the v3 account lease caches verification only for one sync round', async () => {
+  const sql = new Database();
+  try {
+    const db = database(sql);
+    const account = {userId:ctx.accountId,backendBaseUrl:'https://sync.example',watchDeviceToken:'token'};
+    let current = account, sessionReads = 0, sqlCalls = 0, cancelled = false;
+    const runtime = createWatchSyncV3({
+      host:async <T>(method:string,args:Record<string,unknown>)=>{
+        sqlCalls++;
+        if (method === 'sql.query') return await db.query(String(args.sql),args.params as unknown[]) as T;
+        if (method === 'sql.transaction') return await db.transaction(args.statements as Parameters<typeof db.transaction>[0]) as T;
+        throw Error('unexpected host call');
+      },
+      accountLease:true,
+      account, deviceId:'watch',
+      guard:{require(){if(cancelled)throw Error('cloud_sync_suspended');}},
+      key:async ()=>accountKeyV1,
+      session:async()=>{sessionReads++;return current;},
+      transport:{request:async()=>{throw Error('unexpected network request');}},
+    });
+    await runtime.store.apply(libId,'10',[]);
+    runtime.api.updates=async()=>({libraryId:libId,headSeq:'10',nextAfter:'10',hasMore:false,ops:[]});
+    const status={...baseStatus,writable:false}, before=sqlCalls;
+    sessionReads=0;
+    await runtime.sync(status);
+    expect(sqlCalls-before).toBeGreaterThan(1);
+    expect(sessionReads).toBe(1);
+    runtime.api.updates=async()=>{cancelled=true;return {libraryId:libId,headSeq:'10',nextAfter:'10',hasMore:false,ops:[]};};
+    await expect(runtime.sync(status)).rejects.toThrow('cloud_sync_suspended');
+    cancelled=false;
+    current={...account,userId:'new-account'};
+    const after=sqlCalls;
+    await expect(runtime.sync(status)).rejects.toThrow('cloud_account_busy');
+    expect(sqlCalls).toBe(after);
+    expect(sessionReads).toBe(3);
+  } finally {
+    sql.close();
+  }
+});
 
 test('WatchV3Books displays and edits existing read ranges without structuredClone', async () => {
   const sql = new Database();

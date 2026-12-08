@@ -339,7 +339,7 @@ function start(){
       if (session && session === reader && prefetchEligible()) return session.books.startPrefetch();
     }).catch(() => {});
   };
-  cleanups.push(runtime.service.subscribe(updatePrefetch));
+  cleanups.push(runtime.clearAdoptionScan,runtime.service.subscribe(updatePrefetch));
   let accountId='',accountScope='',accountRead=0;
   const pollEligible=()=>{
    const status=runtime!.service.status;
@@ -512,6 +512,7 @@ function start(){
     identity=next;
     accountId=state?.userId??'';
     accountScope=JSON.stringify([state?.backendBaseUrl.replace(/\/+$/,''),state?.userId]);
+    runtime!.clearAdoptionScan();
     runtime!.service.reset();
     approvals?.reset();approver?.reset();
     syncV2Ready=undefined;clearV2Keys();

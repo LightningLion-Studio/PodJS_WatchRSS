@@ -6,24 +6,56 @@ import {idCommitment} from '../sync-v2/identity';
 import {accountKeyPrefix} from '../sync-v2/product';
 import {canonical, digest, validateScope} from '../sync-v2/protocol';
 import {accountIdFromUserId} from '../sync-v2/signing';
-import {WatchProjectionStore} from '../sync-v2/store';
+import {PUBLICATION_ENTITY_INDEX, WatchProjectionStore} from '../sync-v2/store';
 import type {V2MetadataRow} from './business-model';
+
+// The foreground runtime keeps completed pages across polls. The target
+// library and authenticated v2 journal version fence reuse of decoded rows.
+export class V2AdoptionScan {
+  private progress?: {binding: string; after: string; done: boolean; rows: V2MetadataRow[]};
+
+  clear() { this.progress = undefined; }
+
+  async *read(binding: string, next: (after: string) => Promise<{after: string; rows: V2MetadataRow[]} | undefined>) {
+    if (this.progress?.binding !== binding)
+      this.progress = {binding, after:'', done:false, rows:[]};
+    const progress = this.progress;
+    let emitted = 0;
+    for (;;) {
+      if (this.progress !== progress) throw Error('cloud_operation_superseded');
+      if (emitted < progress.rows.length) {
+        yield progress.rows[emitted++]!;
+        continue;
+      }
+      if (progress.done) return;
+      const page = await next(progress.after);
+      if (this.progress !== progress) throw Error('cloud_operation_superseded');
+      if (!page) {
+        progress.done = true;
+        return;
+      }
+      progress.rows.push(...page.rows);
+      progress.after = page.after;
+    }
+  }
+}
 
 // The v2 route may already be closed on the server. Read only the local
 // authenticated journal for the account and leave those rows intact on retry.
-export async function* pendingV2Rows(host: CloudHostRequest, origin: string, userId: string, deviceId: string): AsyncGenerator<V2MetadataRow> {
+export async function* pendingV2Rows(host: CloudHostRequest, origin: string, userId: string, deviceId: string, libraryId = '', scan = new V2AdoptionScan()): AsyncGenerator<V2MetadataRow> {
   const db = projectionSql(host);
-  if (!(await db.query("SELECT 1 FROM sqlite_master WHERE name='syncv2_control'")).length) return;
+  const tables = await db.query("SELECT name FROM sqlite_master WHERE name IN ('syncv2_control','syncv2_changes_by_entity')");
+  if (!tables.some(row => row.name === 'syncv2_control')) { scan.clear(); return; }
   const [row] = await db.query('SELECT scope FROM syncv2_control WHERE id=1');
-  if (!row) return;
+  if (!row) { scan.clear(); return; }
   const scope = JSON.parse(String(row.scope));
   validateScope(scope);
   const accountId = accountIdFromUserId(userId);
   const slot = accountKeyPrefix(origin,userId)+'syncv2.watchrss.syncv2.identity.'+digest({accountId,scope});
   const record = await host<string|null>('secure.get',{key:slot});
-  if (!record) return;
+  if (!record) { scan.clear(); return; }
   const installed = JSON.parse(record);
-  if (installed.status !== 'installed') return;
+  if (installed.status !== 'installed') { scan.clear(); return; }
   const key = unhex(installed.idKeyHex);
   const gate = new ProjectionGate(true);
   try {
@@ -32,21 +64,23 @@ export async function* pendingV2Rows(host: CloudHostRequest, origin: string, use
     const store = new WatchProjectionStore(db,localProjectionCipher(host,canonical([origin.replace(/\/+$/,''),userId])),
       gate,scope,accountIdFromUserId(deviceId),key,undefined,{localIntake:true});
     const state = await store.adoptionState();
-    if (!state.hasUnsentEdits && !state.cloud?.pendingPublish) return;
-    let after = '';
-    for (;;) {
+    if (!state.hasUnsentEdits && !state.cloud?.pendingPublish) { scan.clear(); return; }
+    // v3 can adopt an installation that never reopened v2 after this upgrade.
+    if (!tables.some(row => row.name === 'syncv2_changes_by_entity'))
+      await db.transaction([{sql:PUBLICATION_ENTITY_INDEX}]);
+    const binding = canonical([origin,userId,deviceId,libraryId,scope,installed.idKeyCommitment,
+      state.stateVersion,state.localChangeRevision,state.acknowledgedLocalChangeRevision ?? '0']);
+    yield* scan.read(binding,async after => {
       const keys = await store.publicationKeys(after,24,['note','folder','source','rss-state','article','book','book-reading'],true,
         [state.acknowledgedLocalChangeRevision ?? '0',state.localChangeRevision]);
       if (!keys.length) return;
-      for (const entity of keys) {
-        const candidate = await store.readCandidate(entity);
-        if (!candidate) continue;
+      const rows = (await store.candidateBatch(keys,{remember:false,replyBytes:768*1024})).map(({candidate}) => {
         const {kind,logicalId:id} = candidate.meta;
         const value = {...candidate.meta.payload,...candidate.state.payload};
-        yield {kind,id,value,deleted:value.deleted === true};
-      }
-      after = keys.at(-1)!;
-    }
+        return {kind,id,value,deleted:value.deleted === true};
+      });
+      return {after:keys.at(-1)!,rows};
+    });
   } finally {
     key.fill(0);
     await gate.close();

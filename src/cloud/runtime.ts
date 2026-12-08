@@ -1,3 +1,4 @@
+import {V2AdoptionScan} from '../sync-v3/v2-pending';
 import {initializeMemoSchema} from '../notes/schema';
 import {projectionSql} from '../sync-v2/host';
 import {uuidAccount} from '../sync-v3/crypto';
@@ -45,6 +46,7 @@ export function createCloudRuntime(host:CloudHostRequest,repository:()=>Promise<
   try{await ensureOwner(account,async()=>{guard.require();const latest=await accounts.read();if(!latest||latest.userId!==account.userId||latest.backendBaseUrl!==account.backendBaseUrl)throw Error('account_switch_rejected');});const latest=await accounts.read();if(!latest||latest.userId!==account.userId||latest.backendBaseUrl!==account.backendBaseUrl)return false;service.ownerResolved();return true;}
   catch(error){const latest=await accounts.read();if(!latest||latest.userId!==account.userId||latest.backendBaseUrl!==account.backendBaseUrl)return false;if(isLibraryOwnerMismatch(error)){service.requireOwnerChoice();return false;}throw error;}finally{await host('cloud.release',{});}
  };
+ const adoptionScan=new V2AdoptionScan();
  const openSession=async(check?:()=>void,expectedScope?:string,progress?:import('./sync-progress').SyncProgress)=>{idleHit(44);
    guard.require();const foreground=execution?.begin()??(()=>{});const assertRun=()=>{foreground();check?.();};const stored=await cloudStage('account_read',()=>accounts.read());assertRun();if(expectedScope!==undefined&&cloudAccountIdentity(stored)!==expectedScope)throw Error('cloud_account_changed');if(!stored)return undefined;
    const accountReads=new ReadBatch<string,Awaited<ReturnType<typeof accounts.read>>>(()=>accounts.read());
@@ -105,7 +107,7 @@ export function createCloudRuntime(host:CloudHostRequest,repository:()=>Promise<
    const validV3Account=uuidAccount.test(account.userId);
    let verifiedV3Account:typeof account|undefined;
    let useHeadKeys=false;
-   const v3=formats.primaryV2&&validV3Account?formats.createSyncV3?.({host:runHost,guard:runGuard,transport:runTransport,account,deviceId,
+   const v3=formats.primaryV2&&validV3Account?formats.createSyncV3?.({host:runHost,guard:runGuard,transport:runTransport,account,deviceId,accountLease:true,adoptionScan,
     session:async()=>{
      runGuard.require();
      if(verifiedV3Account)return verifiedV3Account;
@@ -152,5 +154,5 @@ export function createCloudRuntime(host:CloudHostRequest,repository:()=>Promise<
   const account=await accounts.read();await session.assertCurrent();if(!account)return undefined;
   return createCloudAuthorization({...session,crypto:session.v2Crypto}).approverSession(JSON.stringify([account.backendBaseUrl.replace(/\/+$/,''),session.userId]));
  },ports.crypto);
- return {service,accounts,approvals,approver,inspectOwner,async reregister(confirmed:boolean){if(!confirmed)throw Error('device_reregistration_requires_confirmation');const auth=await authorization();if(!auth)throw Error('account_missing');return auth.reregister(confirmed);},async resolveOwner(choice:'clear'|'merge',clearLocal?:()=>Promise<void>){const account=await accounts.read();if(!account)throw Error('account_missing');return accounts.resolveLibraryOwner(account,choice,clearLocal);}};
+ return {service,accounts,clearAdoptionScan:()=>adoptionScan.clear(),approvals,approver,inspectOwner,async reregister(confirmed:boolean){if(!confirmed)throw Error('device_reregistration_requires_confirmation');const auth=await authorization();if(!auth)throw Error('account_missing');return auth.reregister(confirmed);},async resolveOwner(choice:'clear'|'merge',clearLocal?:()=>Promise<void>){const account=await accounts.read();if(!account)throw Error('account_missing');return accounts.resolveLibraryOwner(account,choice,clearLocal);}};
 }

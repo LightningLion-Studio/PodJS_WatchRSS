@@ -17,8 +17,9 @@ mock.module("@pocketjs/framework/components", () => ({View: element("View"), Tex
 mock.module("@podjs/framework/text", () => ({SystemTextLine: element("SystemTextLine")}));
 mock.module("@pocketjs/framework/host", () => ({getOps: () => ({measureText: (text: string) => Array.from(text).length * 20})}));
 let layoutSupported = true;
+let shape: "round" | "square" = "square";
 mock.module("@podjs/framework/watch", () => ({
-  getDisplayMetrics: () => ({logicalWidth: 233, logicalHeight: 233, physicalWidth: 466, physicalHeight: 466, density: 2}),
+  getDisplayMetrics: () => ({logicalWidth: 233, logicalHeight: 233, physicalWidth: 466, physicalHeight: 466, density: 2, shape}),
   getFontMetrics: () => ({cellHeight: 26, baseline: 20}),
   hasCapability: (name: string) => name === "text.layout" && layoutSupported || name === "text.raster",
 }));
@@ -72,6 +73,7 @@ afterEach(() => {
   while (disposers.length) disposers.pop()!();
   layouts.length = measurements.length = pendingMeasurements.length = pendingParagraphs.length = 0;
   layoutSupported = true;
+  shape = "square";
   delayMeasurements = delayParagraphs = failMeasurements = failParagraphs = false;
 });
 const settle = () => new Promise<void>(resolve => setTimeout(resolve, 0));
@@ -110,16 +112,16 @@ function rendered(entry: ScrollEntry) {
   return {tree, nodes, lines: nodes.filter(node => node.kind === "SystemTextLine").map(node => ({node, options: node.props.options as SystemTextLineOptions}))};
 }
 
-test("a long title at 205dp renders the measured 190dp paragraph inside a centered container", async () => {
+test("a long title at 205dp uses the full available width on a non-round display", async () => {
   const hook = mount();
   await settle();
   const entry = hook.entry(), {tree, nodes, lines} = rendered(entry);
   expect(lines.length).toBeGreaterThan(1);
-  expect(tree.props.style).toMatchObject({insetL: 7.5, width: 190});
+  expect(tree.props.style).toMatchObject({insetL: 0, width: 205});
   const request = layouts.at(-1)!;
   expect(request.options.text.replaceAll("\n", "")).toBe(longTitle);
   expect(lines).toHaveLength(request.lines.length);
-  expect(request.options.widthPx).toBe(380);
+  expect(request.options.widthPx).toBe(410);
   for (const [index, {options}] of lines.entries()) {
     const native = request.lines[index]!;
     expect(options.paragraph).toMatchObject({...request.options, lineIndex: index});
@@ -134,17 +136,22 @@ test("a long title at 205dp renders the measured 190dp paragraph inside a center
   expect(entry.height).toBe(request.lines.at(-1)!.bottomPx / 2);
 });
 
-test("light and custom alpha colors reach every rendered line and its native paragraph paint", async () => {
+test.each([
+  ["square", "left", 205, 0],
+  ["round", "center", 198, 3.5],
+] as const)("%s title keeps its alignment when native paint changes", async (displayShape, align, width, insetL) => {
+  shape = displayShape;
   const hook = mount(205, "#221f1b");
   for (const [color, colorArgb] of [["#221f1b", 0xff221f1b], ["#12345680", 0x80123456]] as const) {
     hook.setColor(color);
     await settle();
-    const {lines} = rendered(hook.entry());
+    const {tree, lines} = rendered(hook.entry());
+    expect(tree.props.style).toMatchObject({insetL, width});
     expect(lines.length).toBeGreaterThan(1);
-    expect(layouts.at(-1)!.options).toMatchObject({colorArgb, align: "center", justify: false});
+    expect(layouts.at(-1)!.options).toMatchObject({colorArgb, align, justify: false, widthPx: width * 2});
     for (const {options} of lines) {
-      expect(options).toMatchObject({colorArgb, align: "center"});
-      expect(options.paragraph).toMatchObject({colorArgb, align: "center", justify: false});
+      expect(options).toMatchObject({colorArgb, align});
+      expect(options.paragraph).toMatchObject({colorArgb, align, justify: false});
     }
   }
 });

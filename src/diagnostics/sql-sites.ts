@@ -1,5 +1,5 @@
 /** Statement families are code-owned. Never hash or print SQL literals or bind values. */
-export const SQL_SITES:Readonly<Record<number,string>>={0:'other',1:'schema',2:'cloud.migration.marker',3:'cloud.state.header',4:'cloud.state.chunks',5:'cloud.state.revision',6:'cloud.state.write',7:'cloud.state.stage',8:'sync.revision',9:'sync.definitions',10:'sync.projection',11:'reading.lookup',12:'reading.state',13:'sync.identity',14:'sync.saved',15:'sync.deletions',16:'sync.books',17:'notes',18:'home.channels',19:'articles',20:'article.body',21:'offline.media',22:'sync.registers',23:'cloud.records',24:'cloud.sources',25:'usage',26:'yield',27:'pragma',28:'sync.other',29:'cloud.other'};
+export const SQL_SITES:Readonly<Record<number,string>>={0:'other',1:'schema',2:'cloud.migration.marker',3:'cloud.state.header',4:'cloud.state.chunks',5:'cloud.state.revision',6:'cloud.state.write',7:'cloud.state.stage',8:'sync.revision',9:'sync.definitions',10:'sync.projection',11:'reading.lookup',12:'reading.state',13:'sync.identity',14:'sync.saved',15:'sync.deletions',16:'sync.books',17:'notes',18:'home.channels',19:'articles',20:'article.body',21:'offline.media',22:'sync.registers',23:'cloud.records',24:'cloud.sources',25:'usage',26:'yield',27:'pragma',28:'sync.other',29:'cloud.other',30:'sync.v2',31:'sync.v3.watch'};
 export function sqlSite(sql:unknown):number{
  if(typeof sql!=='string')return 0;
  if(sql==='SELECT 1')return 26;if(sql.startsWith('PRAGMA'))return 27;
@@ -7,6 +7,8 @@ export function sqlSite(sql:unknown):number{
  if(sql.includes('cloud_state_migration_chunks'))return 7;
  if(sql.includes('cloud_state_migrations'))return 2;
  if(sql.includes('cloud_state_')){if(!sql.startsWith('SELECT'))return 6;if(sql.includes('SELECT revision,parts'))return 3;if(sql.includes('SELECT revision FROM'))return 5;return 4;}
+ if(sql.includes('syncv2_'))return 30;
+ if(sql.includes('sync3_watch_'))return 31;
  if(sql.includes('cloud_reading_lookup'))return 11;
  if(sql.includes('sync_fast_'))return 9;
  if(sql.includes('sync_projection_'))return 10;
