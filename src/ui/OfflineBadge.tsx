@@ -6,12 +6,15 @@ export const OFFLINE_BADGE_SPACE = 40;
 
 const ringStyle = {insetL: 2, insetT: 2, width: 24, height: 24, arcStart: 0, arcWidth: 2};
 
-export function OfflineBadge(props: {kind: OfflineTarget['kind']; id?: string; center?: boolean}) {
+export function OfflineBadge(props: {kind: OfflineTarget['kind']; id?: string; center?: boolean; scrolling?: boolean}) {
   const [state, setState] = createSignal<OfflineBadgeState>();
   createEffect(() => {
     const id = props.id;
-    setState(undefined);
-    if (id) onCleanup(observeOfflineTarget({kind: props.kind, id}, setState));
+    if (!id) {
+      setState(undefined);
+      return;
+    }
+    onCleanup(observeOfflineTarget({kind: props.kind, id}, setState, {deferQuery: props.scrolling}));
   });
   return <Show when={state()}>{badge => {
     const progress = () => { const value = badge(); return value.kind === 'downloading' ? value.percent : undefined; };

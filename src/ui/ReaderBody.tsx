@@ -14,7 +14,6 @@ import type {ReadingProgress} from '../reader/types';
 import {isSyncV3Book} from '../sync-v3/book-id';
 import {onMemoryTrim,memoryPressureLevel} from '@podjs/framework/memory';
 import {WindowedReaderDocument,needsReaderWindows} from '../reader/windowed-document';
-import {rectInsideCircle} from "./safe-qr-layout.ts";
 import {readerMediaRatio} from '../reader/media-geometry.ts';
 import {AutoPageClock} from "../reader/auto-page.ts";
 import {ReaderBookPage} from "./ReaderBookPage.tsx";
@@ -31,7 +30,6 @@ import {adjacentPageTextOptions} from '../reader/page-text-prefetch.ts';
 import {prepareTextLayout} from "@podjs/framework/text";
 import {readerRowKey} from "../reader/content-layout.ts";
 import {readerWindowEntries} from "../reader/window-entries.ts";
-import {updateSystemCarets} from "../reader/system-carets.ts";
 import {appLogger} from '../logs/app-logger.ts';
 import {createLogConsole} from '../logs/app-logger.ts';
 const logConsole=createLogConsole('ReaderBody');
@@ -398,12 +396,26 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
   const bookAtEnd=()=>progressivePage?progressiveViewport()?.atEnd===true:bookPageIndex()===bookPages().length-1;
   let lastBookAnchor:PageAnchor|undefined;
   createEffect(()=>{if(props.pageMode&&bookPage())lastBookAnchor=bookPage()!.anchor;});
-  const [systemCarets,setSystemCarets]=createSignal<ReadonlyMap<ReaderRow,readonly number[]>>(new Map());
+  const EMPTY_HIGHLIGHT_RECTS:ReadonlyMap<ReaderRow,{left:number;top:number;width:number;height:number}>=new Map();
+  const systemCaretsMap=new Map<ReaderRow,readonly number[]>();
+  const [systemCaretsRevision,setSystemCaretsRevision]=createSignal(0);
+  const updateRowCarets=(positions:readonly number[]|undefined,owner:ReaderRow)=>{
+    const previous=systemCaretsMap.get(owner);
+    if(!positions?.length){
+      if(previous===undefined)return;
+      systemCaretsMap.delete(owner);
+    }else{
+      if(previous&&previous.length===positions.length&&previous.every((value,index)=>value===positions[index]))return;
+      systemCaretsMap.set(owner,positions);
+    }
+    if(props.highlight)setSystemCaretsRevision(value=>value+1);
+  };
   const highlightRects=createMemo(()=>{
     const highlight=props.highlight;
     // Caret delivery must not invalidate every mounted row when speech is absent.
-    if(!highlight)return new Map<ReaderRow,{left:number;top:number;width:number;height:number}>();
-    return contentHighlightRects(layout(),imported&&highlight.importedChunkIndex!==undefined?{...highlight,contentBlockIndex:highlight.importedChunkIndex}:highlight,props.width-28,(text,slot)=>getOps().measureText(text,slot),systemCarets());
+    if(!highlight)return EMPTY_HIGHLIGHT_RECTS;
+    systemCaretsRevision();
+    return contentHighlightRects(layout(),imported&&highlight.importedChunkIndex!==undefined?{...highlight,contentBlockIndex:highlight.importedChunkIndex}:highlight,props.width-28,(text,slot)=>getOps().measureText(text,slot),systemCaretsMap);
   });
   const headerHeight=()=>props.header?.reduce((sum,row)=>sum+row.height,0)??0;
   const footerReady=()=>!!imported||!!windowed()||!!props.pageMode||prepared()?.complete===true;
@@ -665,11 +677,14 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
   let cancelProgressTimer:(()=>void)|undefined;
   const saveAfterMovement=(now:number)=>{
     if(cancelProgressTimer||!foreground||!props.active||!restored()||props.pageMode&&tapTimer||!progressChanged())return;
-    const wait=Math.max(lastSave+1000-now,props.pageMode?pageTurnAt+100-now:0);
+    const scrollingContinuous=!props.pageMode&&scroller.state()!=="idle";
+    const wait=Math.max(lastSave+1000-now,props.pageMode?pageTurnAt+100-now:scrollingContinuous?1000:0);
     if(wait<=0){void save();return;}
     cancelProgressTimer=schedule(wait,()=>{
       cancelProgressTimer=undefined;
-      if(!disposed&&(!props.pageMode||!tapTimer))void save();
+      if(disposed||!foreground||!props.active||!restored()||(props.pageMode&&tapTimer))return;
+      if(!props.pageMode&&scroller.state()!=="idle"){saveAfterMovement(Date.now());return;}
+      void save();
     });
   };
   const removeCheckpoint=onLifecycleCheckpoint(()=>{
@@ -1137,6 +1152,20 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
     if(!foreground)void save();
   });
   onCleanup(()=>{props.onProgressUnmount?.(currentProgress());cancelProgressTimer?.();textCache.close();void awake.close();void save();disposed=true;restoreTimer?.cancel();imported?.close();windowed()?.close();for(const task of importedTasks)task.cancel();removeLifecycle();removeCheckpoint();controller.pause();scroller.stop();if(tapTimer)tapTimer();if(feedbackTimer)feedbackTimer();});
+  const roundSafeGeometry=createMemo(()=>{
+    if(!props.fitRoundText)return null;
+    const halfW=(props.width-28)/2,radius=Math.min(props.width,props.height)/2-3;
+    const dySq=radius*radius-halfW*halfW;
+    if(dySq<0)return {minScreenY:Infinity,maxScreenY:-Infinity};
+    const cy=props.height/2,dy=Math.sqrt(dySq),topInset=props.top??40;
+    return {minScreenY:cy-dy-topInset,maxScreenY:cy+dy-topInset};
+  });
+  const roundVisibleBand=createMemo(()=>{
+    const geom=roundSafeGeometry();
+    if(!geom)return null;
+    const offset=scroller.offset();
+    return {minY:offset+geom.minScreenY,maxY:offset+geom.maxScreenY};
+  });
   function makeEntry(initial:ReaderRow):PositionedScrollEntry {
     return {top:initial.top,key:readerRowKey(initial),data:initial,height:initial.height,retain:initial.kind==="text",onPress:initial.kind==="text"?tap:undefined,
       render:(current?:()=>ScrollEntry)=>{
@@ -1144,16 +1173,16 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
         if(initial.kind==="text"){
           const row=createMemo(()=>raw() as Extract<ReaderRow,{kind:"text"}>);
           const visible=createMemo(()=>{
-            if(!props.fitRoundText)return true;
+            const band=roundVisibleBand();
+            if(!band)return true;
             const line=row();
             const top=(current?.() as PositionedScrollEntry|undefined)?.top??headerHeight()+line.top;
             // Use the full column so a short continuation cannot appear below a hidden line.
-            return rectInsideCircle({x:14,y:(props.top??40)+top+line.gap-scroller.offset(),
-              width:props.width-28,height:line.lineHeight},
-              {cx:props.width/2,cy:props.height/2,radius:Math.min(props.width,props.height)/2},3);
+            const docTop=top+line.gap;
+            return docTop>=band.minY&&docTop+line.lineHeight<=band.maxY;
           });
-          const highlight=()=>{const rect=highlightRects().get(row());return rect?<View debugName="SpeechBodyHighlight" class="absolute" style={{insetL:rect.left,insetT:rect.top,width:rect.width,height:rect.height,bgColor:props.highlightColor??"#ff651557"}}/>:null;};
-          const text=<ReaderTextRow cache={textCache} top={row().gap} environment={textEnvironment()} row={row()} style={styleForText(row())} fontSize={props.fontSize} width={props.width-28} preset={props.preset} fonts={fonts()} onCarets={(positions,owner)=>setSystemCarets(previous=>updateSystemCarets(previous,owner,positions))}/>;
+          const highlight=()=>{if(!props.highlight)return null;const rect=highlightRects().get(row());return rect?<View debugName="SpeechBodyHighlight" class="absolute" style={{insetL:rect.left,insetT:rect.top,width:rect.width,height:rect.height,bgColor:props.highlightColor??"#ff651557"}}/>:null;};
+          const text=<ReaderTextRow cache={textCache} top={row().gap} environment={textEnvironment()} row={row()} style={styleForText(row())} fontSize={props.fontSize} width={props.width-28} preset={props.preset} fonts={fonts()} onCarets={updateRowCarets}/>;
           return <View class="absolute inset-0" accessibilityHidden={!visible()}
             style={{opacity:visible()?1:0}}>{highlight()}{text}</View>;
         }
@@ -1168,7 +1197,7 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
   return <View debugName="ReaderViewport" accessibilityHint={totalBookPages()===undefined?undefined:`共 ${totalBookPages()} 页`} class="absolute left-[0] right-[0]" style={{insetT:props.top??40,height:props.height,bgColor:props.preset?readerColor(props.preset.background.colorArgb):"#000000"}}>
     {props.preset&&<ReaderBackground background={props.preset.background} snapshot={backgrounds()} width={props.width} height={props.height} active={props.active}/>}
     <Show when={props.pageMode} fallback={<>
-    <ScrollEntries onOffsetChange={()=>saveAfterMovement(Date.now())} retainRows={0} minRows={Math.ceil((props.height+160)/Math.max(1,props.fontSize*(props.preset?.body.lineHeightEm??1.35)))+4} recycleKey={entry=>(entry.data as ReaderRow|undefined)?.kind==="text"?"reader-text":undefined} entryEquals={(a,b)=>!!a.data&&!!b.data&&a.key===b.key&&a.top===b.top&&a.height===b.height&&a.data===b.data&&a.onPress===b.onPress} onManualScroll={manualScroll} onScrollStateChange={moving=>{setScrolling(moving);props.onMoving?.(moving);if(moving&&!followingSpeech)manualScroll();}} controller={scroller} height={props.height} padding={14} verticalPadding={0} gap={0} inputActive={()=>props.active&&restored()} onLongPress={props.onSpeechControls?contact=>{if(tapTimer){tapTimer();tapTimer=undefined;}handle.pause();const anchor=pressedSpeechAnchor(layout(),blocks(),contact.startX-(props.touchOrigin?.left??0),contact.startY-(props.touchOrigin?.top??0)-(props.top??40),scroller.offset(),headerHeight(),props.width,(text,slot)=>getOps().measureText(text,slot),14,systemCarets());if(anchor?.contentBlockIndex!==undefined)appLogger.d("ReadAloudTouch",`${imported?"imported chunk":"content block"}=${anchor.contentBlockIndex} position=Offset(${contact.startX}, ${contact.startY-(props.top??40)}) offset=${anchor.contentCharOffset??null} text=<redacted>`);props.onSpeechControls?.(imported&&anchor?.contentBlockIndex!==undefined?{importedChunkIndex:anchor.contentBlockIndex,importedCharOffset:anchor.contentCharOffset??0}:anchor);}:undefined} entries={props.header??[]} footerEntries={footerReady()?props.footer??[]:[]} indexedEntries={indexedEntries()}/>
+    <ScrollEntries onOffsetChange={()=>saveAfterMovement(Date.now())} retainRows={8} minRows={Math.ceil((props.height+160)/Math.max(1,props.fontSize*(props.preset?.body.lineHeightEm??1.35)))+4} recycleKey={entry=>(entry.data as ReaderRow|undefined)?.kind==="text"?"reader-text":undefined} entryEquals={(a,b)=>!!a.data&&!!b.data&&a.key===b.key&&a.top===b.top&&a.height===b.height&&a.data===b.data&&a.onPress===b.onPress} onManualScroll={manualScroll} onScrollStateChange={moving=>{setScrolling(moving);props.onMoving?.(moving);if(moving&&!followingSpeech)manualScroll();if(!moving)saveAfterMovement(Date.now());}} controller={scroller} height={props.height} padding={14} verticalPadding={0} gap={0} inputActive={()=>props.active&&restored()} onLongPress={props.onSpeechControls?contact=>{if(tapTimer){tapTimer();tapTimer=undefined;}handle.pause();const anchor=pressedSpeechAnchor(layout(),blocks(),contact.startX-(props.touchOrigin?.left??0),contact.startY-(props.touchOrigin?.top??0)-(props.top??40),scroller.offset(),headerHeight(),props.width,(text,slot)=>getOps().measureText(text,slot),14,systemCaretsMap);if(anchor?.contentBlockIndex!==undefined)appLogger.d("ReadAloudTouch",`${imported?"imported chunk":"content block"}=${anchor.contentBlockIndex} position=Offset(${contact.startX}, ${contact.startY-(props.top??40)}) offset=${anchor.contentCharOffset??null} text=<redacted>`);props.onSpeechControls?.(imported&&anchor?.contentBlockIndex!==undefined?{importedChunkIndex:anchor.contentBlockIndex,importedCharOffset:anchor.contentCharOffset??0}:anchor);}:undefined} entries={props.header??[]} footerEntries={footerReady()?props.footer??[]:[]} indexedEntries={indexedEntries()}/>
     </>}><Show when={restored()&&!failedPageLayout()?bookPage():undefined} fallback={progressivePage?<View class="absolute inset-0 items-center justify-center">
       <Show when={failedPageLayout()}><View onPress={()=>progressiveBook()?.retry()} focusable accessibilityRole="button" class="h-[48] items-center justify-center">
         <Text class="text-sm text-[#f5f5f5]">排版失败，点此重试</Text>

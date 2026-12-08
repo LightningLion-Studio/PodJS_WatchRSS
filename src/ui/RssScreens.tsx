@@ -63,8 +63,8 @@ export function RssFeedScreen(props:{width:number;height:number;title:string;act
   });
   const headerText=(line:string)=>line.endsWith("ⓘ")?line.slice(0,-1).trimEnd():line;
   const entries=createMemo<ScrollEntry[]>(()=>[
-    {height:18+header().length*27+16,render:()=> <View onPress={()=>{if(openSwipeId())setOpenSwipeId(null);else props.onInfo?.();}} focusable={!!props.onInfo} class={align.round ? "absolute inset-0 items-center" : "absolute inset-0 items-start"}><For each={header()}>{(line,index)=>{const text=headerText(line),icon=line.endsWith("ⓘ"),width=()=>measureFor(21)(text)+(icon?INFO_ADVANCE:0),left=()=>headerOffsetX(props.width-36,width());
-        return icon?<><Text class="absolute top-[0] text-[21px] leading-[27] text-[#f5f5f5]" style={{insetL:left(),insetT:9.5+index()*27}}>{text}</Text><Image src="../assets/icons/info-hint.svg" class="absolute w-[18.6] h-[18.6]" style={{insetL:left()+measureFor(21)(text)-0.6,insetT:9.5+index()*27+4.65}}/></>
+    {key:"feed-header",retain:true,height:18+header().length*27+16,render:()=> <View onPress={()=>{if(openSwipeId())setOpenSwipeId(null);else props.onInfo?.();}} focusable={!!props.onInfo} class={align.round ? "absolute inset-0 items-center" : "absolute inset-0 items-start"}><For each={header()}>{(line,index)=>{const text=headerText(line),icon=line.endsWith("ⓘ"),textWidth=()=>measureFor(21)(text),width=()=>textWidth()+(icon?INFO_ADVANCE:0),left=()=>headerOffsetX(props.width-36,width());
+        return icon?<><Text class="absolute top-[0] text-[21px] leading-[27] text-[#f5f5f5]" style={{insetL:left(),insetT:9.5+index()*27}}>{text}</Text><Image src="../assets/icons/info-hint.svg" class="absolute w-[18.6] h-[18.6]" style={{insetL:left()+textWidth()-0.6,insetT:9.5+index()*27+4.65}}/></>
           :<Text class={align.round ? "absolute left-[0] right-[0] text-[21px] leading-[27] text-center text-[#f5f5f5]" : "absolute left-[0] right-[0] text-[21px] leading-[27] text-left text-[#f5f5f5]"} style={{insetT:9.5+index()*27}}>{text}</Text>;}}</For><Text class={align.round ? "absolute left-[0] right-[0] text-[9px] leading-[12] text-center text-[#b6b6b6]" : "absolute left-[0] right-[0] text-[9px] leading-[12] text-left text-[#b6b6b6]"} style={{insetT:11+header().length*27}}>{props.refreshing?"正在刷新中...":"下拉刷新"}</Text></View>},
     ...(props.leading??[]),
   ]);
@@ -84,7 +84,7 @@ export function RssFeedScreen(props:{width:number;height:number;title:string;act
       const previousData=previousRow?.data as ArticleRowData|undefined;
       const sameData=previousData?.article===article && previousData.geometry===geometry && previousData.imageUrl===article.imageUrl;
       const row=sameData && previousRow?.top===top ? previousRow : {
-        key:article.id, data:sameData ? previousData : {article,geometry,imageUrl:article.imageUrl},
+        key:article.id, retain:true, data:sameData ? previousData : {article,geometry,imageUrl:article.imageUrl},
         top, height:geometry.height, render:renderArticle,
       };
       indices.set(article.id,index);
@@ -98,18 +98,24 @@ export function RssFeedScreen(props:{width:number;height:number;title:string;act
     const data=()=>current!().data as ArticleRowData;
     const article=()=>data().article, geometry=()=>data().geometry, id=()=>article().id;
     const image=()=>data().imageUrl;
-    return <SwipeCard onOpen={()=>{if(openSwipeId())setOpenSwipeId(null);else props.onOpen(article());}} onActions={props.readOnly?undefined:()=>props.onActions(article())} onFavorite={()=>{setOpenSwipeId(null);props.onFavorite(article());}} onWatchLater={()=>{setOpenSwipeId(null);props.onWatchLater(article());}} open={openSwipeId()===id()} swipeEnabled={!props.readOnly&&(props.active??true)&&!scrolling()} onStartSwipe={()=>{if(openSwipeId()!==id())setOpenSwipeId(null);}} onOpenSwipe={()=>setOpenSwipeId(id())} onCloseSwipe={()=>{if(openSwipeId()===id())setOpenSwipeId(null);}}>
+    const content = <>
       <Show when={image()}>{url=><RemoteImage url={url()} width={props.width-36} height={geometry().height} fit="cover" class="absolute left-[0] top-[0]"/>}</Show>
       <Show when={image()}><View class="absolute inset-0 bg-gradient-to-b from-transparent to-[#0b1211b3]"/></Show>
       <Show when={!article().read}><View class="absolute w-[7] h-[7] rounded-full bg-[#ff6026]" style={{insetL:geometry().padding,insetT:geometry().top+6}}/></Show>
       <For each={geometry().title}>{(line,index)=><Text class="absolute text-sm leading-[18] text-[#f5f5f5]" style={{insetL:geometry().padding+(index()===0?geometry().firstIndent:0),insetR:geometry().rightPadding,insetT:geometry().top+index()*18}}>{line}</Text>}</For>
       <Text class={image()?"absolute text-[9px] leading-[9.9] text-[#b6b6b6cc]":"absolute text-[9px] leading-[9.9] text-[#b6b6b6b3]"} style={{insetL:geometry().padding,insetR:geometry().rightPadding,insetT:geometry().top+2+geometry().title.length*18}}>{geometry().summary}</Text>
-      <OfflineBadge kind="article" id={article().offlineCandidate ? id() : undefined}/>
+      <OfflineBadge kind="article" id={article().offlineCandidate ? id() : undefined} scrolling={scrolling()}/>
+    </>;
+    if(props.readOnly){
+      return <View onPress={()=>props.onOpen(article())} focusable class="absolute inset-0 rounded-[16] overflow-hidden bg-[#1c1f21]">{content}</View>;
+    }
+    return <SwipeCard onOpen={()=>{if(openSwipeId())setOpenSwipeId(null);else props.onOpen(article());}} onActions={()=>props.onActions(article())} onFavorite={()=>{setOpenSwipeId(null);props.onFavorite(article());}} onWatchLater={()=>{setOpenSwipeId(null);props.onWatchLater(article());}} open={openSwipeId()===id()} swipeEnabled={(props.active??true)&&!scrolling()} onStartSwipe={()=>{if(openSwipeId()!==id())setOpenSwipeId(null);}} onOpenSwipe={()=>setOpenSwipeId(id())} onCloseSwipe={()=>{if(openSwipeId()===id())setOpenSwipeId(null);}}>
+      {content}
     </SwipeCard>;
   }
   const footer=createMemo<ScrollEntry[]>(()=>[
-    ...(!props.items.length?props.empty??[{height:48,render:()=> <Text class="text-sm text-center text-[#b6b6b6]">暂无内容</Text>}]:[]),
-    ...(props.items.length?[{height:52,render:()=> {
+    ...(!props.items.length?props.empty??[{key:"feed-empty",height:48,render:()=> <Text class="text-sm text-center text-[#b6b6b6]">暂无内容</Text>}]:[]),
+    ...(props.items.length?[{key:"feed-more",retain:true,height:52,render:()=> {
       const label=props.loadingMore?"加载中...":props.canNext?"加载更多":"没有更多";
       const enabled=props.canNext&&!props.loadingMore;
       // Native FeedPillButton: 17sp text, 9dp horizontal padding, 44dp height, surfaceVariant, 0.5 alpha when disabled.
@@ -121,7 +127,9 @@ export function RssFeedScreen(props:{width:number;height:number;title:string;act
       </View>;
     }}]:[])
   ]);
-  return <ScrollEntries height={props.height} entries={entries()} indexedEntries={articles()} footerEntries={footer()} verticalPadding={12} gap={articleGap} inputActive={()=>props.active??true} settleKey={props.originalEnabled} onSettledRange={(first,last)=>{
+  const recycleArticleKey=(entry:ScrollEntry)=>(entry.data as ArticleRowData|undefined)?.article?(props.readOnly?"rss-readonly":"rss-article"):undefined;
+  const articleEntryEquals=(a:ScrollEntry&{top:number},b:ScrollEntry&{top:number})=>a===b||(!!a.data&&!!b.data&&a.key===b.key&&a.top===b.top&&a.height===b.height&&a.data===b.data);
+  return <ScrollEntries height={props.height} entries={entries()} indexedEntries={articles()} footerEntries={footer()} retainRows={6} recycleKey={recycleArticleKey} entryEquals={articleEntryEquals} verticalPadding={12} gap={articleGap} inputActive={()=>props.active??true} settleKey={props.originalEnabled} onSettledRange={(first,last)=>{
     requestVisible(first,last);
     if(props.canNext&&!props.loadingMore&&last>=props.items.length+(props.leading?.length??0)&&lastAutoLoadCount!==props.items.length){lastAutoLoadCount=props.items.length;props.onNext();}
   }} onScrollStateChange={value=>{setScrolling(value);if(value)setOpenSwipeId(null);props.onOriginalPaused?.(value);}} onRefresh={props.onRefresh} ref={props.ref}/>;

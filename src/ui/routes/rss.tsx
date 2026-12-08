@@ -3,7 +3,7 @@ import {useModalInput} from '../modal-input.ts';
 import {novelBookSource,novelResumeChapter,type NovelChapter} from "../../reader/novel.ts";
 import {Text,View} from "@pocketjs/framework/components";
 import {getOps} from "@pocketjs/framework/host";
-import {createEffect,createSignal,onCleanup,Show} from "solid-js";
+import {createEffect,createMemo,createSignal,onCleanup,Show} from "solid-js";
 import {formatResumeChapterTitle} from "../feed-card-layout.ts";
 import {
   CHANNEL_SHARE_QR_HINT,
@@ -98,20 +98,23 @@ export function RssRoutes(props: RssRoutesProps) {
     onCleanup(()=>{cancelled=true;});
   });
 
-  const resumeEntry = () => {
+  const resumeEntry = createMemo(() => {
     const chapter = resumeChapter();
     if (!chapter) return [];
     return [
       {
+        key: "resume-chapter",
+        retain: true,
         height: 54,
         render: () => {
           const current = () => resumeChapter() ?? chapter;
-          const title = () =>
+          const title = createMemo(() =>
             formatResumeChapterTitle(
               current().title,
               props.width - 36,
               (text) => getOps().measureText(text, 0),
-            );
+            ),
+          );
           return (
             <View
               focusable
@@ -139,7 +142,7 @@ export function RssRoutes(props: RssRoutesProps) {
         },
       },
     ];
-  };
+  });
 
   return (
     <>

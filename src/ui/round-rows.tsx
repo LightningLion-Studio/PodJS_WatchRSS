@@ -29,11 +29,11 @@ export function describedRows(width:number,pill:Pill,paragraphs:readonly (readon
  let bottom=pill.height;
  const placed=paragraphs.filter(lines=>lines.length).map(lines=>{const top=bottom+4;bottom=top+lines.length*14;return {lines,top};});
  const text=(lines:readonly string[],top:number)=> <Text class="absolute left-[10] text-xs leading-[14] text-[#b6b6b6]" style={{insetT:top}}>{lines.join('\n')}</Text>;
- if(bottom<=roundRowMaxHeight(width))return [{height:bottom,render:()=> <View class="absolute inset-0">{pill.render()}{placed.map(p=>text(p.lines,p.top))}</View>}];
- const rows:ScrollEntry[]=[{height:pill.height,render:()=> <View class="absolute inset-0">{pill.render()}</View>}];
+ if(bottom<=roundRowMaxHeight(width))return [{height:bottom,retain:true,render:()=> <View class="absolute inset-0">{pill.render()}{placed.map(p=>text(p.lines,p.top))}</View>}];
+ const rows:ScrollEntry[]=[{height:pill.height,retain:true,render:()=> <View class="absolute inset-0">{pill.render()}</View>}];
  // The text box runs from left 10 to the row's right edge, so the row width bounds its chord.
  for(const p of placed)for(const chunk of chunkLines(p.lines,14,width))
-  rows.push({height:chunk.length*14,bounds:{x:10,y:0,width:width-10,height:chunk.length*14},render:()=>text(chunk,0)});
+  rows.push({height:chunk.length*14,retain:true,bounds:{x:10,y:0,width:width-10,height:chunk.length*14},render:()=>text(chunk,0)});
  return rows;
 }
 

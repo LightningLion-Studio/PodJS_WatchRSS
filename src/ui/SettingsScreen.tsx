@@ -53,7 +53,8 @@ function aiRows(props:Props,width:number):ScrollEntry[] {
  ...toggle("显示 Token 用量","在总结页面显示本次请求消耗的 token 数量","llmShowTokenUsage"),
  ...entry("Token 消耗统计","查看 LLM 调用历史与累计 token 消耗","进入","llm-usage")]:[])];
 }
-function Top(props: Props) { const [account,setAccount]=createSignal(false);let alive=true,version=0;onCleanup(()=>{alive=false;});createEffect(()=>{if(props.active?.()===false)return;const current=++version;void props.hasSummaryAccount?.().then(value=>{if(alive&&version===current)setAccount(value);}).catch(()=>{if(alive&&version===current)setAccount(false);});}); const width = props.width - 36, fi = () => FONT_OPTIONS.indexOf(props.state.fontSizeSp); const entries = createMemo<ScrollEntry[]>(() => [heading("设置"), ...row("阅读器与预设", "字体、排版、纯色与图片背景；视频背景在手表端只读", width, "管理", () => props.onNavigate("reader-presets")), ...row("朗读语速", "调节朗读语速", width, "配置", () => props.onNavigate("tts")), ...row("滚动控制", "设置翻页模式、自动开始和滚动速度", width, "配置", () => props.onNavigate("auto-scroll")), ...row("从手机输入", "用手机版输入 RSS 地址并同步到手表", width, "扫码", () => props.onNavigate("remote-input")), ...stepper("字体大小", `${props.state.fontSizeSp}sp`, "调整正文阅读字号", width, () => { const i = fi(); if (i > 0) props.onChange({ fontSizeSp: FONT_OPTIONS[i - 1] }); }, () => { const i = fi(); if (i < FONT_OPTIONS.length - 1) props.onChange({ fontSizeSp: FONT_OPTIONS[i + 1] }); }), ...mediaVolumeSettingsRows(props, width), ...row("高级", "管理高级选项", width, "进入", () => props.onNavigate("advanced")), ...(account()?aiRows(props,width):[]),...(debugGate.allowed?row("调试工具", "仅调试构建可用", width, "进入",()=>props.onNavigate("debug-tools")):[]),settingsFooterEntry(()=>props.onNavigate("beian"))]); return <ScrollEntries height={props.height} entries={entries()} gap={8} ref={props.ref} />; }
+const retainEntries = (list: ScrollEntry[]): ScrollEntry[] => list.map(entry => entry.retain ? entry : { ...entry, retain: true });
+function Top(props: Props) { const [account,setAccount]=createSignal(false);let alive=true,version=0;onCleanup(()=>{alive=false;});createEffect(()=>{if(props.active?.()===false)return;const current=++version;void props.hasSummaryAccount?.().then(value=>{if(alive&&version===current)setAccount(value);}).catch(()=>{if(alive&&version===current)setAccount(false);});}); const width = props.width - 36, fi = () => FONT_OPTIONS.indexOf(props.state.fontSizeSp); const entries = createMemo<ScrollEntry[]>(() => retainEntries([heading("设置"), ...row("阅读器与预设", "字体、排版、纯色与图片背景；视频背景在手表端只读", width, "管理", () => props.onNavigate("reader-presets")), ...row("朗读语速", "调节朗读语速", width, "配置", () => props.onNavigate("tts")), ...row("滚动控制", "设置翻页模式、自动开始和滚动速度", width, "配置", () => props.onNavigate("auto-scroll")), ...row("从手机输入", "用手机版输入 RSS 地址并同步到手表", width, "扫码", () => props.onNavigate("remote-input")), ...stepper("字体大小", `${props.state.fontSizeSp}sp`, "调整正文阅读字号", width, () => { const i = fi(); if (i > 0) props.onChange({ fontSizeSp: FONT_OPTIONS[i - 1] }); }, () => { const i = fi(); if (i < FONT_OPTIONS.length - 1) props.onChange({ fontSizeSp: FONT_OPTIONS[i + 1] }); }), ...mediaVolumeSettingsRows(props, width), ...row("高级", "管理高级选项", width, "进入", () => props.onNavigate("advanced")), ...(account()?aiRows(props,width):[]),...(debugGate.allowed?row("调试工具", "仅调试构建可用", width, "进入",()=>props.onNavigate("debug-tools")):[]),settingsFooterEntry(()=>props.onNavigate("beian"))])); return <ScrollEntries height={props.height} entries={entries()} retainRows={16} gap={8} ref={props.ref} />; }
 export function settingsFooterEntry(onPress:()=>void):ScrollEntry {
  return {height:66,render:()=> <View class="absolute inset-0"><View onPress={onPress} focusable class="absolute left-[0] right-[0] top-[0] h-[14] items-center justify-center"><Text class="text-xs leading-[14] text-[#b6b6b6]">浙ICP备2024111886号-5A</Text></View></View>};
 }
@@ -68,8 +69,8 @@ export function AdvancedSettingsScreen(props: Props) {
  const width=props.width-36,[usage,setUsage]=createSignal<number>();
  onCleanup(managedCache.subscribe(setUsage));
  createEffect(()=>{if(props.active?.()===false)return;void managedCache.inspect().catch(error=>props.onUnsupported?.(String(error)));});
- const entries=createMemo<ScrollEntry[]>(()=>[heading("高级"),...advancedCacheRows(props,width,usage()),...systemShareRows(props,width)]);
- return <ScrollEntries height={props.height} entries={entries()} gap={8} ref={props.ref}/>;
+ const entries=createMemo<ScrollEntry[]>(()=>retainEntries([heading("高级"),...advancedCacheRows(props,width,usage()),...systemShareRows(props,width)]));
+ return <ScrollEntries height={props.height} entries={entries()} retainRows={16} gap={8} ref={props.ref}/>;
 }
 export function SettingsScreen(props: Props) { return <Top {...props} />; }
 export default SettingsScreen;
@@ -95,7 +96,7 @@ export function SpeechSettingsScreen(props: Props & {input?:(title:string,value:
   const detail=(text:string,color="#b6b6b6"):ScrollEntry[]=>chunkLines(wrap(text,width-10),14,width,4).map(lines=>({height:4+lines.length*14,bounds:{x:10,y:4,width:width-10,height:lines.length*14},render:()=> <Text class="absolute left-[10] right-[0] top-[4] text-xs leading-[14]" style={{textColor:color}}>{lines.join("\n")}</Text>}));
   const speed=()=>stepper("语速", `${props.state.speechRate.toFixed(1)}x`, "调节朗读语速", width, () => props.onChange({speechRate:Math.max(0.5,Math.round((props.state.speechRate-0.1)*10)/10)}), () => props.onChange({speechRate:Math.min(2,Math.round((props.state.speechRate+0.1)*10)/10)}));
   const qrRow=()=>row("手机扫码配置语音","在手机端选择音色、输入 API Key 并同步到手表",width,undefined,()=>props.onNavigate('tts-config'));
-  const entries = createMemo<ScrollEntry[]>(() => {
+  const entries = createMemo<ScrollEntry[]>(() => retainEntries((() => {
     if(!tts)return [heading("朗读语速"), ...speed(), ...qrRow()];
     const c=config(),engine=c?.engine??"local";
     if(picker())return [heading("选择引擎"),...(Object.keys(debugTtsEngines) as TtsEngine[]).map(id=>row(debugTtsEngines[id],"",width,id===engine?"✓":undefined,()=>select(id))).flat()];
@@ -114,6 +115,6 @@ export function SpeechSettingsScreen(props: Props & {input?:(title:string,value:
       ...row(testing()?"正在测试...":"测试连接","",width,undefined,testing()?undefined:test),
       ...(result()?[...detail(result()!.text,result()!.ok?"#4caf50":"#ff6b6b")]:[]),
       ...qrRow()];
-  });
-  return <ScrollEntries height={props.height} entries={entries()} gap={8} ref={props.ref}/>;
+  })()));
+  return <ScrollEntries height={props.height} entries={entries()} retainRows={16} gap={8} ref={props.ref}/>;
 }

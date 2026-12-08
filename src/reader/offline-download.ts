@@ -46,7 +46,11 @@ function queryStatus(key: string, target: OfflineTarget) {
   return entry;
 }
 
-export function observeOfflineTarget(target: OfflineTarget, receive: (state?: OfflineBadgeState) => void) {
+export function observeOfflineTarget(
+  target: OfflineTarget,
+  receive: (state?: OfflineBadgeState) => void,
+  options?: {deferQuery?: boolean},
+) {
   const key = keyOf(target);
   let status: OfflineStatus = 'unavailable';
   let revision = 0;
@@ -62,7 +66,18 @@ export function observeOfflineTarget(target: OfflineTarget, receive: (state?: Of
   };
   const refresh = () => {
     const current = ++revision;
-    const cached = queryStatus(key, target);
+    const existing = statuses.get(key);
+    if (existing?.value !== undefined) {
+      status = existing.value;
+      render();
+      return;
+    }
+    if (!existing && options?.deferQuery) {
+      status = 'unavailable';
+      render();
+      return;
+    }
+    const cached = existing ?? queryStatus(key, target);
     if (cached?.value !== undefined || !cached) {
       status = cached?.value ?? 'unavailable';
       render();

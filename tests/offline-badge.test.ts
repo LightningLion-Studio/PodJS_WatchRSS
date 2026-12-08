@@ -81,3 +81,42 @@ test('visible and remounted badges share status until the target is invalidated'
     } finally { remount(); }
   } finally { off1(); off2(); bindOfflineDownloads(undefined); }
 });
+
+test('deferred observation uses cached status synchronously and skips bridge status queries while scrolling', async () => {
+  const cachedTarget = {kind:'article', id:'cached-row'} as const;
+  const coldTarget = {kind:'article', id:'cold-row'} as const;
+  let reads = 0;
+  bindOfflineDownloads({
+    status: async () => { reads++; return 'cloud'; },
+    download: async () => {},
+  });
+  const warmStates: (OfflineBadgeState | undefined)[] = [];
+  const offWarm = observeOfflineTarget(cachedTarget, state => warmStates.push(state));
+  await Promise.resolve();
+  offWarm();
+  expect(reads).toBe(1);
+
+  const cachedDuringScroll: (OfflineBadgeState | undefined)[] = [];
+  const coldDuringScroll: (OfflineBadgeState | undefined)[] = [];
+  const offCached = observeOfflineTarget(cachedTarget, state => cachedDuringScroll.push(state), {deferQuery: true});
+  const offCold = observeOfflineTarget(coldTarget, state => coldDuringScroll.push(state), {deferQuery: true});
+  try {
+    expect(cachedDuringScroll).toEqual([{kind:'cloud'}]);
+    expect(coldDuringScroll).toEqual([undefined]);
+    expect(reads).toBe(1);
+  } finally {
+    offCached();
+    offCold();
+  }
+
+  const coldAfterSettle: (OfflineBadgeState | undefined)[] = [];
+  const offSettled = observeOfflineTarget(coldTarget, state => coldAfterSettle.push(state), {deferQuery: false});
+  try {
+    await Promise.resolve();
+    expect(reads).toBe(2);
+    expect(coldAfterSettle.at(-1)).toEqual({kind:'cloud'});
+  } finally {
+    offSettled();
+    bindOfflineDownloads(undefined);
+  }
+});

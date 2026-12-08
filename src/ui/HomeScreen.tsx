@@ -81,33 +81,46 @@ function ChannelActions(props:{width:number;height:number;target:HomeLongPressTa
 // Glyph origins include the measured difference between Compose and atlas baselines.
 export default function HomeScreen(props: HomeScreenProps) {idleHit(3);
   const [selected,setSelected]=createSignal<HomeLongPressTarget>();
+  const [scrolling,setScrolling]=createSignal(false);
   props.onBrowseReady?.(()=>!selected());
   let scroller:Scroller|undefined;let roundStart=()=>0;
+  const wrappedTextCache = new Map<string, string>();
+  const cachedWrap = (text: string, width: number, slot: number, maxLines: number): string => {
+    const cacheKey = `${slot}\0${width}\0${maxLines}\0${text}`;
+    const hit = wrappedTextCache.get(cacheKey);
+    if (hit !== undefined) return hit;
+    const value = measuredLines(text, width, chunk => getOps().measureText(chunk, slot), maxLines).join("\n");
+    if (wrappedTextCache.size >= 256) wrappedTextCache.delete(wrappedTextCache.keys().next().value!);
+    wrappedTextCache.set(cacheKey, value);
+    return value;
+  };
   // Native HomeDefaultItem: 14dp start / 6dp end / 14.5dp vertical padding, title maxLines 1,
   // summary maxLines 2 (one Text, "\n"-separated), unread dot 6dp after a 4dp gap, offset -4dp.
   const cardWidth = () => props.width - 36;
   type Card = {title: string; summary: string; onPress?: () => void; summaryLines: 1 | 2;
     pinned?: boolean; titleSize: 16 | 17; dot?: boolean; offlineBook?: string};
+  const renderCard = (fallbackData: Card) => (current?: () => ScrollEntry) => {
+    const opts = () => (current?.().data ?? fallbackData) as Card;
+    const rowHeight = () => 14.5 * 2 + 19 + 17 * opts().summaryLines;
+    const columnWidth = createMemo(() => cardWidth() - 14 - 6 - (opts().dot ? 10 : 0) - (opts().offlineBook ? OFFLINE_BADGE_SPACE : 0));
+    const titleSlot = createMemo(() => opts().titleSize === 16 ? 2 : 22);
+    const titleText = createMemo(() => opts().title);
+    const summaryText = createMemo(() => opts().summary);
+    const summaryLines = createMemo(() => opts().summaryLines);
+    const title = createMemo(() => cachedWrap(titleText(), columnWidth(), titleSlot(), 1));
+    const summary = createMemo(() => cachedWrap(summaryText(), columnWidth(), 1, summaryLines()));
+    return <View onPress={opts().onPress} focusable={!!opts().onPress} accessibilityRole={opts().onPress ? "button" : undefined}
+      accessibilityLabel={`${titleText()}，${summaryText().replace("\n", "，")}`}
+      class={opts().pinned ? "absolute inset-0 rounded-[16] bg-[#23272a]" : "absolute inset-0 rounded-[16] bg-[#1c1f21]"}>
+      <Text style={{fontSlot: titleSlot(), width: columnWidth()}} class={opts().titleSize === 16 ? "absolute left-[14] top-[14.5] h-[19] overflow-hidden text-base leading-[19] text-[#f5f5f5]" : "absolute left-[14] top-[14.5] h-[19] overflow-hidden text-[17px] leading-[19] text-[#f5f5f5]"}>{title()}</Text>
+      <Text style={{width: columnWidth(), height: 17 * summaryLines()}} class="absolute left-[14] top-[33.5] overflow-hidden text-sm leading-[17] text-[#b6b6b6]">{summary()}</Text>
+      <Show when={opts().dot}><View class="absolute w-[6] h-[6] rounded-full bg-[#ff6026]" style={{insetL: cardWidth() - 10 - 6 - (opts().offlineBook ? OFFLINE_BADGE_SPACE : 0), insetT: (rowHeight() - 6) / 2}}/></Show>
+      <OfflineBadge kind="book" id={opts().offlineBook} center scrolling={scrolling()}/>
+    </View>;
+  };
   const card = (key: string, data: Card): ScrollEntry => {
     const height = 14.5 * 2 + 19 + 17 * data.summaryLines;
-    return {key, data, height, render: current => {
-      const opts = () => (current?.().data ?? data) as Card;
-      const columnWidth = createMemo(() => cardWidth() - 14 - 6 - (opts().dot ? 10 : 0) - (opts().offlineBook ? OFFLINE_BADGE_SPACE : 0));
-      const titleSlot = createMemo(() => opts().titleSize === 16 ? 2 : 22);
-      const titleText = createMemo(() => opts().title);
-      const summaryText = createMemo(() => opts().summary);
-      const summaryLines = createMemo(() => opts().summaryLines);
-      const title = createMemo(() => measuredLines(titleText(), columnWidth(), text => getOps().measureText(text, titleSlot()), 1).join("\n"));
-      const summary = createMemo(() => measuredLines(summaryText(), columnWidth(), text => getOps().measureText(text, 1), summaryLines()).join("\n"));
-      return <View onPress={opts().onPress} focusable={!!opts().onPress} accessibilityRole={opts().onPress ? "button" : undefined}
-        accessibilityLabel={`${titleText()}，${summaryText().replace("\n", "，")}`}
-        class={opts().pinned ? "absolute inset-0 rounded-[16] bg-[#23272a]" : "absolute inset-0 rounded-[16] bg-[#1c1f21]"}>
-        <Text style={{fontSlot: titleSlot(), width: columnWidth()}} class={opts().titleSize === 16 ? "absolute left-[14] top-[14.5] h-[19] overflow-hidden text-base leading-[19] text-[#f5f5f5]" : "absolute left-[14] top-[14.5] h-[19] overflow-hidden text-[17px] leading-[19] text-[#f5f5f5]"}>{title()}</Text>
-        <Text style={{width: columnWidth(), height: 17 * summaryLines()}} class="absolute left-[14] top-[33.5] overflow-hidden text-sm leading-[17] text-[#b6b6b6]">{summary()}</Text>
-        <Show when={opts().dot}><View class="absolute w-[6] h-[6] rounded-full bg-[#ff6026]" style={{insetL: cardWidth() - 10 - 6 - (opts().offlineBook ? OFFLINE_BADGE_SPACE : 0), insetT: (height - 6) / 2}}/></Show>
-        <OfflineBadge kind="book" id={opts().offlineBook} center/>
-      </View>;
-    }};
+    return {key, data, height, retain: true, render: renderCard(data)};
   };
   const channelCard=(channel:Channel):ScrollEntry=>{
     const builtin=channel.url==="builtin:bili"||channel.url==="builtin:douyin";
@@ -174,8 +187,12 @@ export default function HomeScreen(props: HomeScreenProps) {idleHit(3);
   const entries=createMemo(()=>rows().map(row=>row.entry));
   const hitEntries=()=>rows().map<HomeHitEntry>(row=>({height:row.entry.height,channel:row.channel,notes:row.notes}));
   const refreshBannerWidth = () => Math.min(props.width - 36, 120);
+  const homeRecycleKey = (entry: ScrollEntry) => {
+    const data = entry.data as Card | undefined;
+    return data && "summaryLines" in data ? `home-card-${data.summaryLines}` : undefined;
+  };
   return <View class="absolute inset-0 bg-[#000000]">
-    <ScrollEntries height={props.height} verticalPadding={verticalPadding} entries={entries()} inputActive={()=>props.active!==false&&!selected()&&!props.busy} onRefresh={props.onRefresh} onLongPress={contact=>{
+    <ScrollEntries height={props.height} verticalPadding={verticalPadding} retainRows={8} recycleKey={homeRecycleKey} entries={entries()} inputActive={()=>props.active!==false&&!selected()&&!props.busy} onScrollStateChange={setScrolling} onRefresh={props.onRefresh} onLongPress={contact=>{
       const target=homeEntryAtLongPress(hitEntries(),contact.x,contact.y-roundStart(),props.width,scroller?.offset()??0,18,6,verticalPadding);
       if(target){scroller?.stop();setSelected(target);}
     }} ref={handle=>{scroller=handle.scroller;roundStart=()=>handle.roundInsets?.().start??0;props.ref?.(handle);}}/>

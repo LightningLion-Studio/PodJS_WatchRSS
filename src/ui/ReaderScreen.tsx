@@ -226,9 +226,9 @@ function ReaderScreenImpl(props:{
   const pillWidth = () => (actionWidth() - summarySize() - (props.llmEnabled ? 2 * actionGap : actionGap)) / 2;
   const originalLabel = () => source.enabled() ? "阅读RSS" : "阅读原文";
   const pill = (label: () => string, right: boolean, press: () => void) => {
-    const measure = (text: string) => getOps().measureText(text, bodyFont().fontSlot);
+    const labelWidth = createMemo(() => Math.max(1, getOps().measureText(label(), bodyFont().fontSlot)));
     const preferredScale = () => Math.min(1, 16 / props.fontSize) * bodyFont().scale;
-    const labelScale = () => Math.min(preferredScale(), (pillWidth() - 8) / Math.max(1, measure(label())));
+    const labelScale = () => Math.min(preferredScale(), (pillWidth() - 8) / labelWidth());
     const lineHeight = () => Math.min(16, 19 * labelScale());
     return <View ref={node=>{if(!right)bindOriginalButton(node);}} onPress={press} focusable
       accessibilityRole="button" accessibilityLabel={label()}
