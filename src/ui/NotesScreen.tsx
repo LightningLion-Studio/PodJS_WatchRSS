@@ -1,3 +1,5 @@
+import {createNoteCardLayouts} from "./note-card-layout";
+import {coalescedRead} from "../core/coalesced-read";
 import {subscribeNotesChanged} from '../notes/changes.ts';
 import {traceServiceWork} from '@podjs/framework/service-trace';
 import {prepareTextLayout} from '@podjs/framework/text-layout';
@@ -60,43 +62,56 @@ export function NotesListScreen(props: NotesListScreenProps) {
   const {padding, verticalPadding, gap, headerHeight, promptHeight}=NOTE_LIST_LAYOUT;
   const addSize=promptHeight-1;
   const promptLines=["下载手机端可在","手机编辑和同步"];
-  let readVersion=0,disposed=false;
-  onCleanup(()=>{disposed=true;readVersion++;});
-  const load=async()=>{const version=++readVersion;try{const value=await props.repository.listSummaries();if(!disposed&&version===readVersion)setNotes(value);}catch(e){if(!disposed&&version===readVersion)fail(props,e);}finally{if(!disposed&&version===readVersion)setLoaded(true);}};
+  let disposed=false;
+  onCleanup(()=>{disposed=true;});
+  const readNotes=coalescedRead(()=>props.repository.listSummaries());
+  let loading:ReturnType<typeof readNotes>|undefined;
+  const load=(changed=true)=>{
+    const task=readNotes(changed);
+    if(task===loading)return;
+    loading=task;
+    void task.then(value=>{if(!disposed)setNotes(value);})
+      .catch(error=>{if(!disposed)fail(props,error);})
+      .finally(()=>{
+        if(loading!==task)return;
+        loading=undefined;
+        if(!disposed)setLoaded(true);
+      });
+  };
   onMount(() => {
-    const unsubscribe = subscribeNotesChanged(() => void load());
+    const unsubscribe = subscribeNotesChanged(load);
     onCleanup(unsubscribe);
-    void load();
+    load(false);
   });
-  createEffect(on(()=>props.refreshKey,()=>void load(),{defer:true}));
-  const cardLayouts=createMemo(()=>notes().map(note=>{
-    const textWidth=props.width-2*padding-24;
-    const title=measuredLines(note.title||"未命名笔记",textWidth,text=>getOps().measureText(text,22),2);
-    const summary=measuredLines(note.plainText||"暂无摘要",textWidth,text=>getOps().measureText(text,1),2);
-    return {note,title,summary,height:13+title.length*21+2+summary.length*19+14};
-  }));
-  const card=(layout:ReturnType<typeof cardLayouts>[number]):ScrollEntry=>({height:layout.height,render:()=> <View onPress={()=>props.onOpenNote(layout.note.noteId)} focusable accessibilityRole="button" accessibilityLabel={`备忘录：${layout.note.title||"未命名笔记"}`} accessibilityHint="长按打开操作" class={layout.note.pinned?"absolute inset-0 rounded-[16] bg-[#333333]":"absolute inset-0 rounded-[16] bg-[#1c1f21]"}>
-    <Text class="absolute left-[14] right-[10] top-[13] overflow-hidden text-[17px] leading-[21] text-[#f5f5f5]" style={{height:layout.title.length*21}}>{layout.title.join("\n")}</Text>
-    <Text class="absolute left-[14] right-[10] overflow-hidden text-sm leading-[19] text-[#b6b6b6]" style={{insetT:15+layout.title.length*21,height:layout.summary.length*19}}>{layout.summary.join("\n")}</Text>
-  </View>});
-  const phoneActions=():ScrollEntry=>{
+  createEffect(on(()=>props.refreshKey,()=>load(),{defer:true}));
+  const layoutNoteCards=createNoteCardLayouts((text,slot)=>getOps().measureText(text,slot));
+  const cardLayouts=createMemo(()=>layoutNoteCards(notes(),props.width-2*padding-24));
+  type CardLayout=ReturnType<typeof cardLayouts>[number];
+  const card=(data:CardLayout):ScrollEntry=>({key:data.key,data,height:data.height,render:current=>{
+    const layout=()=>(current?.().data??data) as CardLayout;
+    return <View onPress={()=>props.onOpenNote(data.note.noteId)} focusable accessibilityRole="button" accessibilityLabel={`备忘录：${layout().note.title||"未命名笔记"}`} accessibilityHint="长按打开操作" class={layout().note.pinned?"absolute inset-0 rounded-[16] bg-[#333333]":"absolute inset-0 rounded-[16] bg-[#1c1f21]"}>
+      <Text class="absolute left-[14] right-[10] top-[13] overflow-hidden text-[17px] leading-[21] text-[#f5f5f5]" style={{height:layout().title.length*21}}>{layout().title.join("\n")}</Text>
+      <Text class="absolute left-[14] right-[10] overflow-hidden text-sm leading-[19] text-[#b6b6b6]" style={{insetT:15+layout().title.length*21,height:layout().summary.length*19}}>{layout().summary.join("\n")}</Text>
+    </View>;
+  }});
+  const phoneActions=createMemo<ScrollEntry>(()=>{
     const visual={x:props.width-2*padding-addSize,y:0,width:addSize,height:addSize};
     const hitSlop=createListHitSlop(visual,3);
     const promptWidth=visual.x-gap;
     const fontSlot=22,lineHeight=20;
     const textWidth=Math.max(...promptLines.map(line=>getOps().measureText(line,fontSlot)));
     const textScale=Math.min(1,Math.max(1,promptWidth-16)/Math.max(1,textWidth));
-    return {height:promptHeight,hitSlop,render:()=> <View class="absolute inset-0">
+    return {key:`phone:${props.width}`,height:promptHeight,hitSlop,render:()=> <View class="absolute inset-0">
       <View onPress={()=>setDownload(true)} focusable accessibilityRole="button" accessibilityLabel={promptLines.join("")} style={{insetT:0,width:promptWidth,height:addSize}} class="absolute left-[0] rounded-[16] bg-[#2a2a2a] active:scale-96">
         {promptLines.map((line,index)=><Text class="absolute text-center text-[#f5f5f5]" accessibilityHidden style={{insetL:0,insetT:(addSize-2*lineHeight)/2+index*lineHeight,width:promptWidth/textScale,fontSlot,scale:textScale,originX:-.5,originY:-.5,lineHeight:lineHeight/textScale}}>{line}</Text>)}
       </View>
       <View ref={hitSlop.ref} onPress={props.onCreateNote} focusable accessibilityRole="button" accessibilityLabel="新建备忘录" style={{insetL:visual.x,insetT:visual.y,width:visual.width,height:visual.height}} class="absolute rounded-[16] bg-[#2a2a2a] items-center justify-center active:scale-96"><Image src="../assets/icons/speech-plus.svg" class="w-[24] h-[24]"/></View>
     </View>};
-  };
+  });
   const entries=createMemo<ScrollEntry[]>(()=>[
-    {height:headerHeight,bounds:centredBounds(props.width-2*padding,Math.max(textWidthBound("备忘录",21),textWidthBound(`${notes().length} 条备忘录`,9)),9,45),render:()=> <View class="absolute inset-0"><Text class="absolute top-[9] text-[21px] leading-[26] text-center text-[#f5f5f5]" style={{width:props.width-2*padding}}>备忘录</Text><Text class="absolute top-[37] text-[9px] leading-[17] text-center text-[#b6b6b6]" style={{width:props.width-2*padding}}>{notes().length} 条备忘录</Text></View>},
+    {key:"header",height:headerHeight,bounds:centredBounds(props.width-2*padding,Math.max(textWidthBound("备忘录",21),textWidthBound(`${notes().length} 条备忘录`,9)),9,45),render:()=> <View class="absolute inset-0"><Text class="absolute top-[9] text-[21px] leading-[26] text-center text-[#f5f5f5]" style={{width:props.width-2*padding}}>备忘录</Text><Text class="absolute top-[37] text-[9px] leading-[17] text-center text-[#b6b6b6]" style={{width:props.width-2*padding}}>{notes().length} 条备忘录</Text></View>},
     phoneActions(),
-    ...(!notes().length?[{height:30,render:()=> <Text class="absolute left-[0] right-[0] top-[20] text-sm text-center text-[#b6b6b6]">暂无内容</Text>}]:[]),
+    ...(!notes().length?[{key:"empty",height:30,render:()=> <Text class="absolute left-[0] right-[0] top-[20] text-sm text-center text-[#b6b6b6]">暂无内容</Text>}]:[]),
     ...cardLayouts().map(card)
   ]);
   const onLongPress=(screenX:number,screenY:number)=>{

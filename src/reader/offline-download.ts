@@ -1,48 +1,85 @@
 export type OfflineTarget = {kind: 'book' | 'article'; id: string};
 export type OfflineStatus = 'offline' | 'cloud' | 'unavailable';
-export type OfflineBadgeState = {kind: 'cloud'} | {kind: 'downloading'; progress: number};
+export type OfflineBadgeState = {kind: 'cloud'} | {kind: 'downloading'; percent: number};
 
-export function offlineBadgeState(status: OfflineStatus, progress?: number): OfflineBadgeState | undefined {
-  if (progress !== undefined) return {kind: 'downloading', progress};
+export function offlineBadgeState(status: OfflineStatus, percent?: number): OfflineBadgeState | undefined {
+  if (percent !== undefined) return {kind: 'downloading', percent};
   if (status === 'cloud') return {kind: 'cloud'};
 }
 
 const keyOf = ({kind, id}: OfflineTarget) => kind + ':' + id;
 const jobs = new Map<string, number>();
+const statuses = new Map<string, {value?: OfflineStatus; task: Promise<OfflineStatus>}>();
 const listeners = new Set<(key?: string, update?: 'verify' | 'offline') => void>();
 let adapter: {
   status(target: OfflineTarget): Promise<OfflineStatus>;
   download(target: OfflineTarget, progress: (ratio: number) => void): Promise<void>;
 } | undefined;
 
-export function bindOfflineDownloads(next: typeof adapter) { adapter = next; }
+export function bindOfflineDownloads(next: typeof adapter) {
+  adapter = next;
+  invalidateOfflineStatus();
+}
+
 export function subscribeOfflineDownloads(listener: (key?: string, update?: 'verify' | 'offline') => void) {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 }
+
 export function invalidateOfflineStatus(target?: OfflineTarget) {
-  for (const listener of listeners) listener(target && keyOf(target), 'verify');
+  const key = target && keyOf(target);
+  if (key === undefined) statuses.clear();
+  else statuses.delete(key);
+  for (const listener of listeners) listener(key, 'verify');
+}
+
+function queryStatus(key: string, target: OfflineTarget) {
+  const cached = statuses.get(key);
+  if (cached || !adapter) return cached;
+  const entry: {value?: OfflineStatus; task: Promise<OfflineStatus>} = {task: adapter.status(target)};
+  statuses.set(key, entry);
+  void entry.task.then(value => {
+    if (statuses.get(key) === entry) entry.value = value;
+  }, () => {
+    if (statuses.get(key) === entry) statuses.delete(key);
+  });
+  return entry;
 }
 
 export function observeOfflineTarget(target: OfflineTarget, receive: (state?: OfflineBadgeState) => void) {
   const key = keyOf(target);
   let status: OfflineStatus = 'unavailable';
   let revision = 0;
-  const render = () => receive(offlineBadgeState(status, jobs.get(key)));
+  let lastState: OfflineBadgeState | undefined;
+  let rendered = false;
+  const render = () => {
+    const state = offlineBadgeState(status, jobs.get(key));
+    if (rendered && state?.kind === lastState?.kind &&
+        (state?.kind !== 'downloading' || lastState?.kind === 'downloading' && state.percent === lastState.percent)) return;
+    rendered = true;
+    lastState = state;
+    receive(state);
+  };
   const refresh = () => {
     const current = ++revision;
-    void adapter?.status(target).then(value => {
+    const cached = queryStatus(key, target);
+    if (cached?.value !== undefined || !cached) {
+      status = cached?.value ?? 'unavailable';
+      render();
+      return;
+    }
+    void cached.task.then(value => {
       if (revision !== current) return;
       status = value;
       render();
-    }).catch(() => {
+    }, () => {
       if (revision !== current) return;
       status = 'unavailable';
       render();
     });
   };
-  render();
   refresh();
+  render();
   const off = subscribeOfflineDownloads((changed, update) => {
     if (changed !== undefined && changed !== key) return;
     if (update === 'verify') refresh();
@@ -62,11 +99,14 @@ export function requestOfflineDownload(target: OfflineTarget) {
   notify();
   void adapter.download(target, ratio => {
     const previous = jobs.get(key);
-    if (previous === undefined || previous >= ratio) return;
-    jobs.set(key, Math.min(1, ratio));
+    if (previous === undefined || !Number.isFinite(ratio)) return;
+    const percent = Math.min(100, Math.floor(ratio * 100));
+    if (percent <= previous) return;
+    jobs.set(key, percent);
     notify();
   }).then(() => {
     jobs.delete(key);
+    statuses.delete(key);
     for (const listener of listeners) listener(key, 'offline');
   }, () => {
     jobs.delete(key);

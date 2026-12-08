@@ -204,8 +204,9 @@ test("list summaries bound the body excerpt without changing full detail reads",
  await repo.save({title:"新备忘录",markdown:"短正文"});
  await repo.setPinned(first.noteId,true);
  const [summary]=await repo.listSummaries();
- expect(summary).toEqual({noteId:first.noteId,title:first.title,pinned:true,plainText:markdown.slice(0,120)});
- expect((await repo.get(first.noteId))?.markdown).toBe(markdown);
+ const detail=await repo.get(first.noteId);
+ expect(summary).toEqual({noteId:first.noteId,title:first.title,pinned:true,plainText:markdown.slice(0,120),updatedAt:detail!.updatedAt});
+ expect(detail?.markdown).toBe(markdown);
 });
 
 test("summary ignores more than 512 characters of leading blank lines",async()=>{

@@ -27,7 +27,7 @@ function fallbackUuid(): string {
 function defaultId(): string { return globalThis.crypto?.randomUUID?.() ?? fallbackUuid(); }
 const bool = (v: unknown) => Boolean(Number(v));
 function note(row: Record<string,unknown>): MemoNote { return { noteId:String(row.note_id),folderId:row.folder_id == null?null:String(row.folder_id),title:String(row.title),markdown:String(row.markdown),plainText:String(row.plain_text),contentHash:String(row.content_hash),baseContentHash:String(row.base_content_hash),baseMarkdown:String(row.base_markdown),pinned:bool(row.pinned),createdAt:Number(row.created_at),updatedAt:Number(row.updated_at),modifiedBy:String(row.modified_by),deleted:bool(row.deleted),deletedAt:Number(row.deleted_at) }; }
-export interface MemoSummary {noteId:string;title:string;plainText:string;pinned:boolean}
+export interface MemoSummary {noteId:string;title:string;plainText:string;pinned:boolean;updatedAt:number}
 function folder(row: Record<string,unknown>): MemoFolder { return {folderId:String(row.folder_id),name:String(row.name),sortOrder:Number(row.sort_order),updatedAt:Number(row.updated_at),modifiedBy:String(row.modified_by),deleted:bool(row.deleted),deletedAt:Number(row.deleted_at)}; }
 // Kept local so notes also work in the Android QuickJS host, where Web Crypto is optional.
 const sha256=(value:string)=>sha256Hex(utf8Encode(value));
@@ -107,7 +107,7 @@ export class MemoRepository {
           FROM memo_notes WHERE note_id=? AND updated_at=? AND deleted=0`,[offset,summaryReadBytes,noteId,Number(row.updated_at)]);
         return part?String(part.excerpt):'';
       });
-      result.push({noteId,title,plainText,pinned:bool(row.pinned)});
+      result.push({noteId,title,plainText,pinned:bool(row.pinned),updatedAt:Number(row.updated_at)});
     }
     return result;
   }

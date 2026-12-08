@@ -369,17 +369,25 @@ test('P0-shelf: mergeBookShelf works without SQLite JSON1 extension (no json_ext
     f.sql.run('INSERT INTO sync_books(book_id,fingerprint,chapter_count,state_json,registration_complete) VALUES(?,?,1,?,0)',
       [idMalformed, 'd'.repeat(64), '{not-valid-json']);
 
+    for(let index=6;index<=68;index++){
+      const id=index.toString(16).padStart(64,'f');
+      f.sql.run('INSERT INTO sync_books(book_id,fingerprint,chapter_count,state_json,registration_complete) VALUES(?,?,1,?,1)',
+        [id,id,'{}']);
+    }
+    f.sql.run("INSERT INTO sync_book_aliases(book_id,chapter_index,article_id,url,channel_url) VALUES(?,1,'alias','https://example.com/chapter',?)",[idRegistered,'https://example.com/native-route']);
+    const batches:number[]=[];
     const noJson1Db = {
       query: async (statement: string, params: readonly unknown[] = []) => {
         if (/\bjson_(?:extract|valid|type|object|array|each|tree|set|insert|replace|remove|patch|quote|group_array|group_object)\b/i.test(statement)) {
           throw Error(`no such function: json_extract (code 1 SQLITE_ERROR) in "${statement}"`);
         }
+        if(statement.includes("SELECT DISTINCT book_id,channel_url"))batches.push(params.length);
         return f.db.query(statement, params);
       },
     };
 
     const local = [
-      {id: '10', title: 'Local Registered', url: 'https://watchrss.local/import-txt-novel/reg'},
+      {id: '10', title: 'Local Registered', url: 'https://example.com/native-route'},
       {id: '11', title: 'Local Deleted', url: 'https://watchrss.local/import-txt-novel/del'},
       {id: '12', title: 'Local Incomplete', url: 'https://watchrss.local/import-txt-novel/inc'},
       {id: '13', title: 'Regular RSS', url: 'https://example.com/feed.xml'},
@@ -391,6 +399,7 @@ test('P0-shelf: mergeBookShelf works without SQLite JSON1 extension (no json_ext
     ];
 
     const merged = await mergeBookShelf(noJson1Db, local, cloud);
+    expect(batches).toEqual([64,3]);
     expect(merged.map(c => c.id)).toEqual([
       '10',
       '13',

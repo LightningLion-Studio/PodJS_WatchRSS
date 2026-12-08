@@ -23,6 +23,13 @@ export class WatchBlockCache implements BlockCache {
   private readonly root: string;
   private readonly pendingUsed = new Map<string, number>();
   private lastFlushAt = 0;
+  private readonly verified = new Map<string, number>();
+  private verificationRevision = 0;
+
+  invalidateVerification() {
+    this.verificationRevision++;
+    this.verified.clear();
+  }
   constructor(private readonly db: Pick<SqlDatabase, 'query' | 'transaction'>, private readonly files: Files,
     accountScope: string, private readonly budget = maxCacheBytes, private readonly now = Date.now, private readonly removed?: () => void) {
     if (!Number.isSafeInteger(budget) || budget < 0 || budget > maxCacheBytes) throw Error('invalid_cache_budget');
@@ -74,48 +81,96 @@ export class WatchBlockCache implements BlockCache {
     return this.hasPath(this.path(blob, index));
   }
   private async hasPath(path: string) {
-    await this.initialize();
-    const [row] = await this.db.query('SELECT bytes FROM sync3_watch_chunks WHERE path=?', [path]);
-    return !!row && (!this.files.size || await this.files.size(path) === row.bytes);
+    return this.lock(async () => {
+      await this.initialize();
+      const [row] = await this.db.query('SELECT bytes FROM sync3_watch_chunks WHERE path=?', [path]);
+      return !!row && (await this.verify([{path, bytes: Number(row.bytes)}])).has(path);
+    });
   }
-  async hasAll(blob: string, range: [number, number]) {
-    return (await this.presentIndices(blob, range, true)).size === range[1] - range[0] + 1;
+
+  async hasAll(blob: string, range: [number, number], reuseVerification = false) {
+    return (await this.presentIndices(blob, range, reuseVerification)).size === range[1] - range[0] + 1;
   }
-  async hasMany(blob: string, range: [number, number]) {
+
+  private async verify(rows: {path: string; bytes: number}[], reuseVerification = false): Promise<Set<string>> {
+    const revision = this.verificationRevision;
+    const present = new Set<string>();
+    const unchecked = rows.filter(({path, bytes}) => {
+      if (!reuseVerification || this.verified.get(path) !== bytes) return true;
+      present.add(path);
+      return false;
+    });
+    const sizes = unchecked.length >= 16
+      ? await this.files.sizes?.(this.root).catch(() => undefined)
+      : undefined;
+    const stale: string[] = [];
+    const truncated: string[] = [];
+    for (const {path, bytes} of unchecked) {
+      const size = sizes ? sizes.get(path)
+        : this.files.size ? await this.files.size(path)
+        : (await this.files.read(path))?.length;
+      if (size === bytes) {
+        if (reuseVerification && revision === this.verificationRevision) this.verified.set(path, bytes);
+        present.add(path);
+      } else {
+        stale.push(path);
+        if (size !== undefined) truncated.push(path);
+      }
+    }
+    if (stale.length) {
+      for (const path of stale) {
+        this.verified.delete(path);
+        this.pendingUsed.delete(path);
+      }
+      const deletions = [];
+      for (let offset = 0; offset < stale.length; offset += 64) {
+        const params = stale.slice(offset, offset + 64);
+        deletions.push({
+          sql: `DELETE FROM sync3_watch_chunks WHERE path IN (${params.map(() => '?').join(',')})`,
+          params,
+        });
+      }
+      await this.db.transaction(deletions);
+      this.removed?.();
+      // Remove damaged files so they do not accumulate outside the cache budget.
+      for (const path of truncated) await this.files.remove(path);
+    }
+    return present;
+  }
+
+  hasMany(blob: string, range: [number, number]) {
     return this.presentIndices(blob, range, false);
   }
-  private async presentIndices(blob: string, range: [number, number], requireAll: boolean): Promise<Set<number>> {
+
+  private async presentIndices(blob: string, range: [number, number], reuseVerification: boolean): Promise<Set<number>> {
     if (!hexId.test(blob) || !Array.isArray(range) || range.length !== 2 ||
         !range.every(Number.isInteger) || range[0] < 0 || range[1] < range[0] || range[1] >= 4096) {
       throw Error('invalid_block_key');
     }
-    await this.initialize();
-    const prefix = this.root + '/' + blob + '-';
-    const rows = [];
-    let after = prefix;
-    for (;;) {
-      const page = await this.db.query(
-        'SELECT path,bytes FROM sync3_watch_chunks WHERE root=? AND path LIKE ? AND path>? ORDER BY path LIMIT 512',
-        [this.root, prefix + '%', after],
-      );
-      rows.push(...page);
-      if (page.length < 512) break;
-      after = String(page[page.length - 1].path);
-    }
-    const present = new Set<number>();
-    if (requireAll && rows.length < range[1] - range[0] + 1) return present;
-    const sizes = rows.length >= 16 ? await this.files.sizes?.(this.root).catch(() => undefined) : undefined;
-    for (const row of rows) {
-      const path = String(row.path);
-      if (!path.startsWith(prefix) || !path.endsWith('.bin')) continue;
-      const rawIndex = path.slice(prefix.length, -4);
-      if (!/^(0|[1-9][0-9]*)$/.test(rawIndex)) continue;
-      const index = Number(rawIndex);
-      if (index < range[0] || index > range[1]) continue;
-      const size = sizes ? sizes.get(path) : this.files.size ? await this.files.size(path) : row.bytes;
-      if (size === row.bytes) present.add(index);
-    }
-    return present;
+    return this.lock(async () => {
+      await this.initialize();
+      const prefix = this.root + '/' + blob + '-';
+      const rows: {path: string; bytes: number; index: number}[] = [];
+      let after = prefix;
+      for (;;) {
+        const page = await this.db.query(
+          'SELECT path,bytes FROM sync3_watch_chunks WHERE root=? AND path LIKE ? AND path>? ORDER BY path LIMIT 512',
+          [this.root, prefix + '%', after],
+        );
+        for (const row of page) {
+          const path = String(row.path);
+          if (!path.startsWith(prefix) || !path.endsWith('.bin')) continue;
+          const rawIndex = path.slice(prefix.length, -4);
+          if (!/^(0|[1-9][0-9]*)$/.test(rawIndex)) continue;
+          const index = Number(rawIndex);
+          if (index >= range[0] && index <= range[1]) rows.push({path, bytes: Number(row.bytes), index});
+        }
+        if (page.length < 512) break;
+        after = String(page[page.length - 1].path);
+      }
+      const paths = await this.verify(rows, reuseVerification);
+      return new Set(rows.filter(row => paths.has(row.path)).map(row => row.index));
+    });
   }
   async get(blob: string, index: number) {
     return this.getPath(this.path(blob, index));
@@ -171,6 +226,7 @@ export class WatchBlockCache implements BlockCache {
         used -= Number(oldest.bytes);
       }
       this.pendingUsed.delete(path);
+      this.verified.delete(path);
       // Persist the index before publication. A power cut can leave a missing
       // file, which get() removes. It cannot leave an untracked large file.
       await this.db.transaction([{sql: 'INSERT OR REPLACE INTO sync3_watch_chunks(path,root,bytes,used) VALUES (?,?,?,?)',
@@ -180,6 +236,7 @@ export class WatchBlockCache implements BlockCache {
     });
   }
   private async removePath(path: string) {
+    this.verified.delete(path);
     this.pendingUsed.delete(path);
     await this.files.remove(path);
     await this.db.transaction([{sql: 'DELETE FROM sync3_watch_chunks WHERE path=?', params: [path]}]);

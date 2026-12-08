@@ -492,7 +492,7 @@ test('the shelf pages the catalog and the reader consumes the exact WRC3 record 
     const catalog=await bookBlob('catalog',[encodeCatalogPage(entries.slice(0,100),false),encodeCatalogPage(entries.slice(100),true)]);
     const files=new Map<string,Uint8Array>();
     const makeCache=()=>new WatchBlockCache(database(sql),{read:async path=>files.get(path),
-      writeAtomic:async(path,wire)=>{files.set(path,wire.slice());},remove:async path=>{files.delete(path);}},'reader');
+      size:async path=>files.get(path)?.length,writeAtomic:async(path,wire)=>{files.set(path,wire.slice());},remove:async path=>{files.delete(path);}},'reader');
     const control=(payload:unknown)=>encodeFrame({type:FrameType.Control,flags:0,streamId:1,payload:utf8(canonical(payload))});
     const record=body.records[0], blobId=hex(body.identity.id);
     const input=concat(
@@ -508,15 +508,17 @@ test('the shelf pages the catalog and the reader consumes the exact WRC3 record 
       ctx.accountId,ctx.readKey),auth.watchDeviceId,makeCache());
 
     const ranges:string[]=[];
+    let repairBody=false;
     const api=new SyncV3ReaderHttp({request:async (req):Promise<HttpResponse>=>{
       const digest=req.url.split('/').at(-1);
       if(digest===catalog.manifestCid)return {status:200,headers:{},body:catalog.manifest};
       if(digest===body.manifestCid)return {status:200,headers:{},body:body.manifest};
-      expect(digest).toBe(catalog.segmentCid); // A body Range would fail this assertion.
+      const wire=repairBody&&digest===body.segmentCid?body.wire:catalog.wire;
+      expect(digest).toBe(wire===body.wire?body.segmentCid:catalog.segmentCid);
       const range=req.headers.Range;
       ranges.push(range);
       const [first,last]=range.slice(6).split('-').map(Number);
-      return {status:206,headers:{'content-range':'bytes '+first+'-'+last+'/'+catalog.wire.length},body:catalog.wire.subarray(first,last+1)};
+      return {status:206,headers:{'content-range':'bytes '+first+'-'+last+'/'+wire.length},body:wire.subarray(first,last+1)};
     }},'https://sync.example',async()=>({token:'test',deviceId:'watch'}));
     const store=new WatchSyncV3Store(database(sql),'reader',cipher,async()=>{throw Error('unexpected upload');});
     const payload={title:'Range book',chapterCount:101,bodyManifestCid:body.manifestCid,catalogCid:catalog.manifestCid};
@@ -533,7 +535,21 @@ test('the shelf pages the catalog and the reader consumes the exact WRC3 record 
     expect(new Set(ranges)).toEqual(new Set(['bytes=0-'+(catalog.records[0].length-1),
       'bytes='+catalog.records[0].length+'-'+(catalog.wire.length-1)]));
     expect(await makeCache().get(blobId,0)).toEqual(record);
+    const target='sync3:'+book;
+    expect(await books.bookOffline(target)).toBe(true);
     books.close();
+    const bodyPath=[...files.keys()].find(path=>path.endsWith(blobId+'-0.bin'))!;
+    const catalogPath=[...files.keys()].find(path=>path.endsWith(hex(catalog.identity.id)+'-1.bin'))!;
+    files.delete(catalogPath);
+    files.set(bodyPath,record.subarray(0,10));
+    const cold=new WatchV3Books({context:ctx,api,store},async()=>{throw Error('unexpected file request');},
+      makeCache(),new WatchCloudCodec(snapshotCrypto,{require(){}}),auth.watchDeviceId,async()=>{},()=>{});
+    expect(await cold.bookOffline(target)).toBe(false);
+    expect(sql.query('SELECT path FROM sync3_watch_chunks WHERE path IN (?,?)').all(bodyPath,catalogPath)).toEqual([]);
+    repairBody=true;
+    expect(await cold.chapter(target+':101')).toMatchObject({content:'正文 101'});
+    expect(await cold.bookOffline(target)).toBe(true);
+    cold.close();
   }finally{sql.close();}
 });
 

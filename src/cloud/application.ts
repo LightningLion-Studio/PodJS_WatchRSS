@@ -1,3 +1,4 @@
+import {coalescedRead} from "../core/coalesced-read";
 import {invalidateOfflineStatus} from '../reader/offline-download';
 import {projectionSql} from '../sync-v2/host';
 import {isLibraryOwnerMismatch} from '../account/store';
@@ -78,7 +79,9 @@ function start(){
  let disposed=false,initialized=false,accountReady=false,scheduler:WatchCloudScheduler|undefined,runtime:ReturnType<typeof createCloudRuntime>|undefined,approvals:CloudApprovalController|undefined,pageActive=approvalPageActive,polling=false,cancelPoll=()=>{};
  let approver:CloudApproverController|undefined,cancelApproverPoll=()=>{};
  let syncV2:ReturnType<typeof watchSyncV2Product<import('../ui/sync-v2-view.ts').SyncV2UiPort>>|undefined,syncV2Ready:Parameters<NonNullable<import('./service').CloudSyncPorts['keysReady']>>[0]|undefined;
- const cleanups:(()=>void)[]=[onSqlChanged('watchrss-library',()=>{notifyLibraryChanged('remote');notifyNotesChanged();})];
+ let invalidateReaderCache = () => {};
+ const libraryChanged = () => {invalidateReaderCache();notifyLibraryChanged('remote');notifyNotesChanged();};
+ const cleanups:(()=>void)[]=[onSqlChanged('watchrss-library',libraryChanged)];
  function armApprover(){cancelApproverPoll();cancelApproverPoll=()=>{};if(disposed||!pageActive||!approver?.active)return;const timer=delay(5000);cancelApproverPoll=()=>timer.cancel();void timer.result.then(async()=>{if(disposed||!pageActive||!approver?.active)return;await approver.poll();armApprover();}).catch(()=>{});}
  let updatePrefetch: (() => void) | undefined;
  const updateExecution=()=>{
@@ -127,6 +130,7 @@ function start(){
   };
   const clearV2Keys=()=>{for(const key of heldKeys.values())key.fill(0);heldKeys.clear();};cleanups.push(clearV2Keys);
   let reader: {scope:string; cancelPending():void; books:WatchV3Books; runtime:WatchV3Runtime;deviceId:string;cache:WatchBlockCache}|undefined;
+  invalidateReaderCache = () => reader?.cache.invalidateVerification();
   const catalogSyncActive = () => {
     const phase = runtime?.service.status.phase;
     return phase === 'downloading' || phase === 'merging';
@@ -134,20 +138,19 @@ function start(){
   let readerTransport:{scope:string;caps:import('../sync-v3/http').BlobTransport}|undefined;
   const clearReader=()=>{const previous=reader;reader=undefined;readerTransport=undefined;previous?.books.close();previous?.cancelPending();invalidateOfflineStatus();};
   cleanups.push(clearReader);
-  const openReader=async()=>{
+  const createReader=async(generation:number)=>{
    const account=await summaryAccountStore.read(),scope=cloudAccountIdentity(account);
-   if(!account||!accountReady||disposed||identity!==scope||!SYNC_V2_PRODUCT.syncV2||!uuidAccount.test(account.userId))return;
+   if(!account||!accountReady||disposed||generation!==accountGeneration||identity!==scope||!SYNC_V2_PRODUCT.syncV2||!uuidAccount.test(account.userId))return;
    if(reader?.scope===scope)return reader;
-   const generation = accountGeneration;
    const requireCurrent=()=>{guard.require();if(identity!==scope||generation!==accountGeneration||!accountReady)throw Error('cloud_account_busy');};
-   const current=async()=>{
+   const current=coalescedRead(async()=>{
     requireCurrent();
     const latest=await summaryAccountStore.read();
     if(!latest||cloudAccountIdentity(latest)!==scope)throw Error('cloud_account_busy');
     await summaryAccountStore.assertLibraryOwner(latest);
     requireCurrent();
     return latest;
-   };
+   });
    try{await current();}catch(error){if(isLibraryOwnerMismatch(error))return;throw error;}
    const deviceId=await (await getLibrarySyncRepository()).deviceId();
    await current();
@@ -230,8 +233,19 @@ function start(){
     return api;
    };
    const books=new WatchV3Books(v3,request,cache,new WatchCloudCodec(ports.crypto,{require:requireCurrent}),deviceId,current,()=>{scheduler?.trigger('library');},()=>!!prefetchEligible(),backgroundApi);
+   requireCurrent();
    books.setCatalogSyncActive(catalogSyncActive());
    return reader={scope,books,runtime:v3,deviceId,cache,cancelPending(){invalidation.close();for(const cancel of downloads)cancel();}};
+  };
+  let openingReader: {generation:number; task:ReturnType<typeof createReader>}|undefined;
+  const openReader=()=>{
+   const generation=accountGeneration;
+   if(openingReader?.generation===generation)return openingReader.task;
+   const task=createReader(generation).finally(()=>{
+    if(openingReader?.task===task)openingReader=undefined;
+   });
+   openingReader={generation,task};
+   return task;
   };
   cleanups.push(bindWatchV3Books(async()=> (await openReader())?.books),bindWrb3(async()=>{
    const session=await openReader();
@@ -310,7 +324,7 @@ function start(){
    const key=heldKeys.get(version);
    if(key)return new Uint8Array(key);
   };
-  runtime=createCloudRuntime(host,getLibrarySyncRepository,guard,summaryAccountStore,()=>{notifyLibraryChanged('remote');notifyNotesChanged();},execution,{progress,v3Heads:createV3HeadCache(),v3HeadKey,onApprovalComplete:()=>scheduler?.approvalCompleted(),approver:(open,crypto)=>new CloudApproverController({open,crypto:createApproverCrypto(crypto)}),recordDiagnostic:value=>appLogger.i('CloudRecords',value),formatDiagnostic:value=>appLogger.i('CloudFormat',value),primaryV2:SYNC_V2_PRODUCT.syncV2,createSyncV3:createWatchSyncV3,keysReady,syncV2:syncV2Round});approvals=runtime.approvals;approver=runtime.approver;foreground();if(approver)cleanups.push(approver.subscribe(()=>{for(const fn of approverListeners)try{fn();}catch{}armApprover();}));cleanups.push(approvals.subscribe(()=>{notifyApproval();arm();}));
+  runtime=createCloudRuntime(host,getLibrarySyncRepository,guard,summaryAccountStore,libraryChanged,execution,{progress,v3Heads:createV3HeadCache(),v3HeadKey,onApprovalComplete:()=>scheduler?.approvalCompleted(),approver:(open,crypto)=>new CloudApproverController({open,crypto:createApproverCrypto(crypto)}),recordDiagnostic:value=>appLogger.i('CloudRecords',value),formatDiagnostic:value=>appLogger.i('CloudFormat',value),primaryV2:SYNC_V2_PRODUCT.syncV2,createSyncV3:createWatchSyncV3,keysReady,syncV2:syncV2Round});approvals=runtime.approvals;approver=runtime.approver;foreground();if(approver)cleanups.push(approver.subscribe(()=>{for(const fn of approverListeners)try{fn();}catch{}armApprover();}));cleanups.push(approvals.subscribe(()=>{notifyApproval();arm();}));
   const prefetchEligible = () => !disposed && accountReady && visibility.active &&
     !localTransferActivity.active && !playbackWork.active && runtime?.service.status.syncProtocol === 3 &&
     runtime.service.status.phase === 'complete' && runtime.service.status.member?.readable;
@@ -522,7 +536,7 @@ function start(){
   cleanups.push(summaryAccountStore.subscribe(state=>{void account(state).catch(()=>{});}),subscribeLibraryMutations(kind=>{
    if(kind==='local-memo'&&accountId)scheduler?.noteSaved();
    else scheduler?.trigger('library');
-  }),services.subscribeChannel(e=>{if(e.kind!=='notes'&&e.origin!=='remote')scheduler?.trigger('channel');}),onNetworkChange(()=>{void refreshPollNetwork();scheduler?.trigger("network");}),onLifecycleChange(state=>{foreground();if(state==='active')notifyLibraryChanged('remote');}));
+  }),services.subscribeChannel(e=>{if(e.kind!=='notes'&&e.origin!=='remote')scheduler?.trigger('channel');}),onNetworkChange(()=>{void refreshPollNetwork();scheduler?.trigger("network");}),onLifecycleChange(state=>{foreground();if(state==='active'){invalidateReaderCache();notifyLibraryChanged('remote');}}));
   let displayRevision=0;cleanups.push(displayPower.onChange(state=>{displayRevision++;visibility.display(state);updateVisibility();}));
   const revision=displayRevision,display=await displayPower.state();if(disposed)return;if(revision===displayRevision){visibility.display(display);updateVisibility();}
   await account().catch(()=>{});if(disposed)return;void refreshPollNetwork();initialized=true;scheduler.foreground(visibility.active);if(pageActive&&approver?.active)void approver.poll();await scheduler.start(true);

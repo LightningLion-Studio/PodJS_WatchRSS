@@ -181,27 +181,28 @@ export class DemandReader {
     return present;
   }
 
-  private async hasRange(source: OpenManifest, first: number, last: number) {
+  private async hasRange(source: OpenManifest, first: number, last: number, reuseVerification = false) {
     if (last < first) return true;
-    if (this.cache.hasAll) return this.cache.hasAll(source.manifest.blobId, [first, last]);
+    if (this.cache.hasAll) return this.cache.hasAll(source.manifest.blobId, [first, last], reuseVerification);
     return (await this.cachedBlocks(source, first, last)).size === last - first + 1;
   }
 
-  async bookOffline(book: BookLocation, ordinal?: number) {
+  async bookOffline(book: BookLocation, ordinal?: number, reuseVerification = false) {
     const catalog = await this.localManifest(book.catalogCid, 'catalog');
     if (!catalog || catalog.manifest.chunkCount !== Math.ceil(book.chapterCount / entriesPerPage)) return false;
     const body = await this.localManifest(book.bodyManifestCid, 'book_body');
     if (!body) return false;
     if (ordinal === undefined) {
-      return await this.hasRange(catalog, 0, catalog.manifest.chunkCount - 1)
-        && await this.hasRange(body, 0, body.manifest.chunkCount - 1);
+      const catalogPresent = await this.hasRange(catalog, 0, catalog.manifest.chunkCount - 1, reuseVerification);
+      const bodyPresent = await this.hasRange(body, 0, body.manifest.chunkCount - 1, reuseVerification);
+      return catalogPresent && bodyPresent;
     }
     const page = Math.floor((ordinal - 1) / entriesPerPage);
-    if (!await this.hasRange(catalog, page, page)) return false;
+    if (!await this.hasRange(catalog, page, page, reuseVerification)) return false;
     const entry = this.catalogEntry(await this.block(catalog, page, () => { throw Error('offline_cache_missing'); }),
       catalog, book, page, ordinal);
     const {first, last} = this.entryRange(body, entry);
-    return this.hasRange(body, first, last);
+    return this.hasRange(body, first, last, reuseVerification);
   }
 
   private catalogEntry(bytes: Uint8Array, catalog: OpenManifest, book: BookLocation, page: number, ordinal: number) {
@@ -267,9 +268,9 @@ export class DemandReader {
     }
   }
 
-  async articleOffline(id: string) {
+  async articleOffline(id: string, reuseVerification = false) {
     const source = await this.localManifest(id, 'rss_body');
-    return !!source && await this.hasRange(source, 0, source.manifest.chunkCount - 1);
+    return !!source && await this.hasRange(source, 0, source.manifest.chunkCount - 1, reuseVerification);
   }
 
   private offlineWriteGuard(lifetime: RequestLifetime, paths: Set<string>, blobs: Set<string>): CacheWriteGuard {

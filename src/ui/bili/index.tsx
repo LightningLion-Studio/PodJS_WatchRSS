@@ -1,3 +1,4 @@
+import {createKeyedMemo} from "@podjs/framework/keyed-memo";
 import {networkReadClient} from '../../network/recovery.ts';
 import {useNetworkRecovery,useCachedNetworkContent} from '../../network/context.ts';
 import {biliFeedScope} from '../../bili/recommendations.ts';
@@ -137,6 +138,25 @@ function FeedScreen(props: BiliScreenProps) {
     try { await props.client.addToView({ aid: num(item.aid) || undefined, bvid: item.bvid, savedItem: item }); showToast("已加入稍后再看"); }
     catch (error) { showToast(error instanceof Error ? error.message : String(error)); }
   }
+  const videoItems = createMemo(() => feed.state().items);
+  const videoLayout = createKeyedMemo<BiliItem>();
+  const videoRows = createMemo(() => {
+    const items = videoItems(), width = props.width ?? 233;
+    const originalContent = props.settings?.originalContentEnabled ?? true;
+    videoLayout.retain(new Set(items));
+    return items.map(item => videoLayout.get<ScrollEntry>(item, [width, originalContent], () => {
+        const open = () => props.onNavigate({ name: "detail", aid: item.aid, bvid: item.bvid, cid: item.cid });
+        if (!originalContent) return rssFeedEntry(item, width, open);
+        const card = listVideoCard(item, undefined, width), key = itemKey(item);
+        return { height: card.height, bounds: card.bounds, render: () => <SwipeCard cardClass="absolute inset-0 rounded-[16] bg-[#1c1f21] overflow-hidden"
+          onOpen={() => { if (openSwipeId()) setOpenSwipeId(null); else open(); }}
+          onActions={() => props.onNavigate({ name: "actions", aid: item.aid, bvid: item.bvid, cid: item.cid, title: item.title, owner: item.owner?.name, cover: item.cover })}
+          onFavorite={() => { setOpenSwipeId(null); void favorite(item); }} onWatchLater={() => { setOpenSwipeId(null); void watchLater(item); }}
+          open={openSwipeId() === key} swipeEnabled={!scrolling()} onStartSwipe={() => { if (openSwipeId() !== key) setOpenSwipeId(null); }}
+          onOpenSwipe={() => setOpenSwipeId(key)} onCloseSwipe={() => { if (openSwipeId() === key) setOpenSwipeId(null); }}
+          edgeSwipe={{ startX: x => sideMenu?.isEdge(x) ?? false, onSwipe: dx => sideMenu?.edgeSwipe(dx) }}>{card.content()}</SwipeCard> };
+    }));
+  });
   const entries = createMemo<ScrollEntry[]>(() => {
     const values = feed.state().items, loggedIn = authenticated(session.value());
     // Native BiliFeedHeader: "哔哩哔哩 ⓘ" (19sp bold #BDBDBD hint) then 6dp gap and the 9sp login caption.
@@ -151,18 +171,7 @@ function FeedScreen(props: BiliScreenProps) {
       ...(!session.loading() && !loggedIn ? [buttonEntry("登录", () => props.onNavigate({ name: "login" }), true)] : []),
       ...(!session.loading() && loggedIn && !feed.state().loading && !values.length ? [emptyStateEntry("暂无内容", feed.state().error ? String(feed.state().error instanceof Error ? (feed.state().error as Error).message : feed.state().error) : "稍后再试或刷新", props.width ?? 233)] : []),
       ...(!session.loading() && !loggedIn ? [emptyStateEntry("需要登录", "登录后获取推荐内容", props.width ?? 233)] : []),
-      ...values.map(item => {
-        const open = () => props.onNavigate({ name: "detail", aid: item.aid, bvid: item.bvid, cid: item.cid });
-        if (!(props.settings?.originalContentEnabled ?? true)) return rssFeedEntry(item, props.width ?? 233, open);
-        const card = listVideoCard(item, undefined, props.width ?? 233), key = itemKey(item);
-        return { height: card.height, bounds: card.bounds, render: () => <SwipeCard cardClass="absolute inset-0 rounded-[16] bg-[#1c1f21] overflow-hidden"
-          onOpen={() => { if (openSwipeId()) setOpenSwipeId(null); else open(); }}
-          onActions={() => props.onNavigate({ name: "actions", aid: item.aid, bvid: item.bvid, cid: item.cid, title: item.title, owner: item.owner?.name, cover: item.cover })}
-          onFavorite={() => { setOpenSwipeId(null); void favorite(item); }} onWatchLater={() => { setOpenSwipeId(null); void watchLater(item); }}
-          open={openSwipeId() === key} swipeEnabled={!scrolling()} onStartSwipe={() => { if (openSwipeId() !== key) setOpenSwipeId(null); }}
-          onOpenSwipe={() => setOpenSwipeId(key)} onCloseSwipe={() => { if (openSwipeId() === key) setOpenSwipeId(null); }}
-          edgeSwipe={{ startX: x => sideMenu?.isEdge(x) ?? false, onSwipe: dx => sideMenu?.edgeSwipe(dx) }}>{card.content()}</SwipeCard> };
-      }),
+      ...videoRows(),
       ...(loggedIn && values.length && feed.state().error ? [messageEntry('加载失败: '+String(feed.state().error),props.width ?? 233)] : []),
       ...(loggedIn && feed.state().loading && values.length ? [{ height: 21, render: () => <Text class="absolute left-[0] right-[0] top-[0] text-[17px] leading-[21] text-center text-[#b6b6b6]">加载中...</Text> }] : [])];
   });

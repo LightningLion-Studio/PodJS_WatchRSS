@@ -44,7 +44,7 @@ export interface BlockCache {
     put(cid: string, wire: Uint8Array, background?: CacheWriteGuard): Promise<void>;
   };
   has(blobId: string, index: number): Promise<boolean>;
-  hasAll?(blobId: string, range: [number, number]): Promise<boolean>;
+  hasAll?(blobId: string, range: [number, number], reuseVerification?: boolean): Promise<boolean>;
   hasMany?(blobId: string, range: [number, number]): Promise<Set<number>>;
   get(blobId: string, index: number): Promise<Uint8Array | undefined>;
   put(blobId: string, index: number, wire: Uint8Array, background?: CacheWriteGuard): Promise<void>;

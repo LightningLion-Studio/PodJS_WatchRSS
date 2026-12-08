@@ -209,7 +209,7 @@ export class WatchV3Books {
   async bookOffline(id: string) {
     const {book, ordinal} = await this.offlineBook(id);
     if (!book || ordinal !== undefined && ordinal > book.chapterCount) return undefined;
-    if (book.body) return this.demand.bookOffline(book.body, ordinal).catch(() => false);
+    if (book.body) return this.demand.bookOffline(book.body, ordinal, true).catch(() => false);
     if (!book.legacy || !book.sourceHash) return undefined;
     return !!await this.localLegacyPath(book);
   }
@@ -283,7 +283,7 @@ export class WatchV3Books {
     return (matches.has(channel) ? matches.get(channel) : matches.get('')) ?? undefined;
   }
 
-  async rssOffline(manifest: string) { return this.demand.articleOffline(manifest).catch(() => false); }
+  async rssOffline(manifest: string) { return this.demand.articleOffline(manifest, true).catch(() => false); }
 
   private async prepareRss() {
     const current = await this.runtime.store.cursor();

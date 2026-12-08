@@ -20,6 +20,7 @@ function parseBookShelfState(raw: unknown): {source: string; deleted: boolean} {
 export async function mergeBookShelf(db: Pick<SqlDatabase,'query'>, local: Channel[], cloud: Channel[]) {
   const covered = new Set<string>();
   const hidden = new Set<string>();
+  const localUrls = new Set(local.map(channel=>channel.url));
   const cloudIds = new Set(cloud.map(channel=>channel.id.slice(bookIdPrefix.length)));
   let after = '';
   for (;;) {
@@ -27,13 +28,22 @@ export async function mergeBookShelf(db: Pick<SqlDatabase,'query'>, local: Chann
       EXISTS(SELECT 1 FROM sync_book_aliases a WHERE a.book_id=sync_books.book_id AND a.item_id IS NOT NULL) AS native
       FROM sync_books WHERE book_id>? ORDER BY book_id LIMIT 64`,[after]);
     if (!rows.length) break;
+    const ids = rows.map(row=>String(row.book_id));
+    const aliasRows = await db.query(`SELECT DISTINCT book_id,channel_url FROM sync_book_aliases
+      WHERE book_id IN (${ids.map(()=>'?').join(',')}) AND channel_url!='https://watchrss.local/import-content'`,ids);
+    const aliasesByBook = new Map<string, Set<string>>();
+    for (const row of aliasRows) {
+      const id = String(row.book_id);
+      let urls = aliasesByBook.get(id);
+      if (!urls) aliasesByBook.set(id, urls = new Set());
+      urls.add(String(row.channel_url));
+    }
     for (const row of rows) {
       const id = String(row.book_id);
       const {source, deleted} = parseBookShelfState(row.state_json);
-      const aliases = new Set<string>((await db.query(`SELECT DISTINCT channel_url FROM sync_book_aliases
-        WHERE book_id=? AND channel_url!='https://watchrss.local/import-content'`,[id])).map(r=>String(r.channel_url)));
+      const aliases = aliasesByBook.get(id) ?? new Set<string>();
       if (source) aliases.add(source);
-      const hasLocalRoute = !!row.native || local.some(channel=>aliases.has(channel.url));
+      const hasLocalRoute = !!row.native || Array.from(aliases).some(url=>localUrls.has(url));
       if (deleted || cloudIds.has(id) && !row.registration_complete) {
         for (const url of aliases) if (url !== 'https://watchrss.local/import-content') hidden.add(url);
       } else if (row.registration_complete && hasLocalRoute) covered.add(id);

@@ -1,3 +1,4 @@
+import {coalescedRead} from "../core/coalesced-read";
 import {yieldIdleFrame,requestFramePreparation,cancelFramePreparation} from '@podjs/framework/text-layout';
 import {onMemoryTrim,memoryPressureLevel} from '@podjs/framework/memory';
 import {ReaderRasterInput,createReaderRasterInput} from './reader-raster-input.ts';
@@ -792,6 +793,17 @@ export default function WatchRSS(props: {
   };
   const [notesRefreshKey, setNotesRefreshKey] = createSignal(0);
 
+  const readChannels = coalescedRead(() => props.services.listChannels());
+  let channelRefresh: ReturnType<typeof readChannels> | undefined;
+  const refreshChannels = () => {
+    const task = readChannels(true);
+    if (task === channelRefresh) return;
+    channelRefresh = task;
+    void task.then(list => traceServiceWork("home.setChannels", () => setChannels(list)))
+      .catch(error => setError(String(error)))
+      .finally(() => { if (channelRefresh === task) channelRefresh = undefined; });
+  };
+
   async function loadChannels(foregroundLoad=true) {idleHit(5);
     // Keep the startup snapshot visible and leave a restored page's state alone.
     if(foregroundLoad){
@@ -799,7 +811,7 @@ export default function WatchRSS(props: {
       setError("");
     }
     try {
-      const list = await props.services.listChannels();
+      const list = await readChannels();
       traceServiceWork("home.setChannels",()=>setChannels(list));
       writeHomeChannelSnapshot(kv, list);
       startupMark("channels.loaded");
@@ -1062,6 +1074,10 @@ export default function WatchRSS(props: {
       ),
     );
   }
+  function markOpenedArticleRead(item: Article, full: Article) {
+    applyArticleRead(item, full);
+    void props.services.markRead(item.id).catch(error => setError(String(error)));
+  }
   async function openArticle(item: Article, fromWatchLater = false, replaceReader = false, readerStartDirection?:1|-1, previousProgress?:Promise<void>) {
     const origin=effectiveStack();
     if(openingArticle()?.id===item.id&&openingArticle()?.origin===origin)return;
@@ -1082,9 +1098,6 @@ export default function WatchRSS(props: {
         if(!quick.value)throw new Error(CONTENT_DOWNLOAD_MISSING);
         const full=quick.value;
         if(!readerBodyState(full)){
-          await props.services.markRead(item.id);
-          if(!active())return;
-          applyArticleRead(item,full);
           const staged=preparedChapter();
           let prepared=staged&&staged.origin===previousReader&&
             staged.entry.readerStartDirection===readerStartDirection&&staged.entry.reader?.ready?.()&&staged.entry.reader.activatePreparedChapter&&matchesPreparedChapter(staged.entry.readerArticle!,full)?staged.entry:undefined;
@@ -1122,6 +1135,7 @@ export default function WatchRSS(props: {
                       if(valid()){
                         setRetiringChapter(previousReader);
                         setPage("reader",{},previousReader,target);
+                        markOpenedArticleRead(item, full);
                       }
                     }finally{
                       preparedOpacity.get(target)?.(false);
@@ -1142,6 +1156,7 @@ export default function WatchRSS(props: {
             traceServiceWork("reader.setPage",()=>setPage("reader",{
               readerArticle:{...full,read:true},readerStartDirection,readerFromWatchLater:fromWatchLater,
             },previousReader));
+            markOpenedArticleRead(item, full);
           }
           return;
         }
@@ -1215,13 +1230,10 @@ export default function WatchRSS(props: {
       subscribe:source&&(listener=>source(item.id,listener)),
       onReady:async full=>{
         if(!await settled())return;
-        await props.services.markRead(item.id);
-        // A back swipe may have started meanwhile; never swap the entry under it.
-        if(!await settled())return;
         const next:Entry={page:"reader",...readerData(full)};
         batch(()=>{
-          applyArticleRead(item,full);
           traceServiceWork("reader.setPage",()=>setStack(entries=>entries.filter(value=>value!==previousReader).map(value=>value===entry?next:value)));
+          markOpenedArticleRead(item, full);
         });
       },
     });
@@ -1396,12 +1408,12 @@ export default function WatchRSS(props: {
         }));
       } else if (action === "move") {
         await props.services.moveChannelToTop(id);
-        setChannels(await props.services.listChannels());
+        setChannels(await readChannels(true));
       } else if (action === "pin") {
         const channel = channels().find((item) => item.id === id);
         if (!channel) return;
         await props.services.setChannelPinned(id, !channel.isPinned);
-        setChannels(await props.services.listChannels());
+        setChannels(await readChannels(true));
       } else if (action === "read") {
         await props.services.markChannelRead(id);
         setArticles((items) =>
@@ -1597,10 +1609,7 @@ export default function WatchRSS(props: {
       }
       if (event.kind === "library") pendingLibraryUpdate = true;
       if (event.kind === "refresh" || event.kind === "library")
-        void props.services
-          .listChannels()
-          .then(list=>traceServiceWork("home.setChannels",()=>setChannels(list)))
-          .catch((e) => setError(String(e)));
+        refreshChannels();
       pendingFeedUpdates.add(event.id);
       updateFeedWhenSettled();
     });

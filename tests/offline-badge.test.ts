@@ -1,5 +1,5 @@
 import {expect, test} from 'bun:test';
-import {bindOfflineDownloads, observeOfflineTarget, requestOfflineDownload, type OfflineBadgeState} from '../src/reader/offline-download';
+import {bindOfflineDownloads, invalidateOfflineStatus, observeOfflineTarget, requestOfflineDownload, type OfflineBadgeState} from '../src/reader/offline-download';
 
 test('card state shows cloud, queued ring, real progress, and hides after durable completion', async () => {
   const target = {kind:'book', id:'sync3:book'} as const;
@@ -17,15 +17,17 @@ test('card state shows cloud, queued ring, real progress, and hides after durabl
     await Promise.resolve();
     requestOfflineDownload(target);
     requestOfflineDownload(target);
-    progress(.5);
+    progress(.503);
+    progress(.509);
+    progress(Number.NaN);
     progress(.3);
     progress(1);
     complete();
     await done;
     await Promise.resolve();
     expect(starts).toBe(1);
-    expect(events).toEqual([undefined,{kind:'cloud'},{kind:'downloading',progress:0},
-      {kind:'downloading',progress:.5},{kind:'downloading',progress:1},undefined]);
+    expect(events).toEqual([undefined,{kind:'cloud'},{kind:'downloading',percent:0},
+      {kind:'downloading',percent:50},{kind:'downloading',percent:100},undefined]);
   } finally { unsubscribe(); bindOfflineDownloads(undefined); }
 });
 
@@ -48,4 +50,34 @@ test('failed download restores the cloud action and a second tap retries', async
     expect(starts).toBe(2);
     expect(events.at(-1)).toEqual({kind:'cloud'});
   } finally { unsubscribe(); bindOfflineDownloads(undefined); }
+});
+
+test('visible and remounted badges share status until the target is invalidated', async () => {
+  const target = {kind:'book', id:'sync3:cached'} as const;
+  let reads = 0;
+  let finish!: (status: 'offline' | 'cloud') => void;
+  bindOfflineDownloads({
+    status: () => { reads++; return new Promise(resolve => { finish = resolve; }); },
+    download: async () => {},
+  });
+  const states: (OfflineBadgeState | undefined)[] = [];
+  const receive = (state?: OfflineBadgeState) => states.push(state);
+  const off1 = observeOfflineTarget(target,receive);
+  const off2 = observeOfflineTarget(target,receive);
+  try {
+    expect(reads).toBe(1);
+    finish('cloud');
+    await Promise.resolve();
+    off1();
+    const remount = observeOfflineTarget(target,receive);
+    try {
+      expect(states.at(-1)).toEqual({kind:'cloud'});
+      expect(reads).toBe(1);
+      invalidateOfflineStatus(target);
+      expect(reads).toBe(2);
+      finish('offline');
+      await Promise.resolve();
+      expect(states.at(-1)).toBeUndefined();
+    } finally { remount(); }
+  } finally { off1(); off2(); bindOfflineDownloads(undefined); }
 });

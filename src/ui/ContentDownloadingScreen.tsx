@@ -52,7 +52,7 @@ export function ContentDownloadingScreen(props:{
   setShown(value=>target===undefined?0:Math.abs(target-value)<.2?target:value+(target-value)*.14);
   if(!slow()&&time-started>CONTENT_SLOW_HINT_MS)setSlow(true);
  },animating);
- const spin=()=>(now()%SPIN_MS)/SPIN_MS;
+ const cometHead=createMemo(()=>Math.floor((now()%SPIN_MS)/SPIN_MS*DOTS));
  const breath=()=>.5-.5*Math.cos((now()%BREATH_MS)/BREATH_MS*2*Math.PI);
 
  const stageText=()=>contentDownloadStageLabel(props.progress.stage);
@@ -84,14 +84,14 @@ export function ContentDownloadingScreen(props:{
   const angle=index/DOTS*2*Math.PI-Math.PI/2,radius=(RING-DOT)/2-1;
   return {index,left:RING/2+radius*Math.cos(angle)-DOT/2,top:RING/2+radius*Math.sin(angle)-DOT/2};
  });
- const filled=()=>Math.round(shown()/100*DOTS);
+ const filled=createMemo(()=>Math.round(shown()/100*DOTS));
  const dotColor=(index:number)=>percent()!==undefined&&index<filled()?accent():(chrome().dark?ink():accent());
  const dotOpacity=(index:number)=>{
-  if(percent()===undefined)return cometOpacity(index,DOTS,Math.floor(spin()*DOTS),TAIL,chrome().dark?.14:.18);
+  if(percent()===undefined)return cometOpacity(index,DOTS,cometHead(),TAIL,chrome().dark?.14:.18);
   if(index<filled())return 1;
   return index===filled()?.35+.55*breath():chrome().dark?.16:.2;
  };
- const dotScale=(index:number)=>percent()===undefined?.8+.4*cometOpacity(index,DOTS,Math.floor(spin()*DOTS),4,0):index===filled()?.9+.3*breath():1;
+ const dotScale=(index:number)=>percent()===undefined?.8+.4*cometOpacity(index,DOTS,cometHead(),4,0):index===filled()?.9+.3*breath():1;
  const label=()=>`${props.title}，${stageText()}${percent()!==undefined?`，${Math.round(percent()!)}%`:""}`;
 
  return <View debugName="ContentDownloading" accessibilityLabel={label()} class="absolute inset-0"
