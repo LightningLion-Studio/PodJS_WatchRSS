@@ -82,6 +82,7 @@ import {
   onCleanup,
   onMount,
   untrack,
+  type Setter,
 } from "solid-js";
 import { Text, View } from "@pocketjs/framework/components";
 import {
@@ -146,6 +147,7 @@ import type { Announcement, PushMessage } from "../announcement/models.ts";
 import { HomeNoticeDialog } from "./HomeNoticeDialog.tsx";
 import { ReadAloudFloatingBubble } from "./ReadAloudFloatingBubble.tsx";
 import { bindPairingRequestRoute } from "./routes/pairing.ts";
+import { createErrorBannerController } from "./error-banner.ts";
 
 type Entry = RouteEntry;
 const bg = "#050507",
@@ -449,7 +451,16 @@ export default function WatchRSS(props: {
   const [loading, setLoading] = createSignal(startupNeedsChannels&&!homeSnapshot),
     [busy, setBusy] = createSignal(false),
     [homeRefreshing, setHomeRefreshing] = createSignal(false),
-    [errorMessage, setError] = createSignal("");
+    [errorMessage, setErrorMessage] = createSignal("");
+  const errorBanner = createErrorBannerController(setErrorMessage);
+  const setError: Setter<string> = ((value: string | ((prev: string) => string)) => {
+    const next = typeof value === "function" ? value(errorMessage()) : value;
+    errorBanner.set(next);
+    return next;
+  }) as Setter<string>;
+  onCleanup(() => {
+    errorBanner.dispose();
+  });
   const error = createMemo(() => {
     const message = errorMessage();
     // A rejected async handler can report a QuickJS allocation failure after
