@@ -21,16 +21,8 @@ export class AppLogger extends FileLogger {
  }
  override clearLogs():Promise<void>{return super.clearLogs().then(()=>{this.d('AppLogger','日志已清空');});}
 }
-// Host-free facade lets domain modules log without importing platform services.
-let active:AppLogger|undefined;
-export function installAppLogger(logger:AppLogger|undefined){active=logger;}
-export const appLogger={
- v:(tag:string,message:string)=>active?.v(tag,message),
- d:(tag:string,message:string)=>active?.d(tag,message),
- i:(tag:string,message:string)=>active?.i(tag,message),
- w:(tag:string,message:string,error?:unknown)=>active?.w(tag,message,error),
- e:(tag:string,message:string,error?:unknown)=>active?.e(tag,message,error),
-};
+import {appLogger, installAppLogger} from './logger-facade.ts';
+export {appLogger, installAppLogger, type AppLoggerSink} from './logger-facade.ts';
 
 /** Compatibility diagnostics keep their fixed first message. Error details may contain
  * body/user input without a credential key, so warn/error never serialize extra args. */

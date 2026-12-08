@@ -16,7 +16,7 @@ import type {ReadingProgress} from '../reader/types';
 import type {Article, ArticleDownloadProgress, Channel} from '../ui/service';
 import {entriesPerPage, type CatalogEntry} from './catalog';
 import {cidPattern, concat, idPattern, naturalId, text, utf8} from './crypto';
-import {appLogger} from '../logs/app-logger';
+import {appLogger} from '../logs/logger-facade';
 import {BookPrefetch, type PrefetchBook} from './prefetch';
 import {DemandReader, type BookLocation} from './demand';
 import {SyncV3Error} from './http';

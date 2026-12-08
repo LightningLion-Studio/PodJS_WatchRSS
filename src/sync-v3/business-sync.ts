@@ -12,7 +12,7 @@ import {businessRevision, installBusinessRevision, sameBusinessRevision, type Bu
 import {watchMaterializer} from '../sync-v2/materializer';
 import {noteUpsert, upsert} from '../sync-v2/note-rows';
 import {SqlBusinessSource} from '../sync-v2/source';
-import {appLogger} from '../logs/app-logger';
+import {appLogger} from '../logs/logger-facade';
 import {businessIntents, compactTombstone, overlayUnknown, maxHlc, parseHlcMs, type V2MetadataRow} from './business-model';
 import {canonical, naturalId, randomOp, utf8, type Context, type EntityType} from './crypto';
 import {classifyPublishError, type ConflictOptions, type Intent, type Payload} from './engine';
