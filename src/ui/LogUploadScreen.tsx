@@ -19,7 +19,7 @@ export function LogUploadScreen(props:{height:number;width:number;options:LogUpl
   onMount(()=>{const consented=props.autoStart;props.consumeConsent();if(!consented)setState({phase:'empty',message:'请先阅读日志说明并再次同意，本页不会自动重新上传。'});void controller.start(consented);});
   onCleanup(()=>controller.dispose());
   const padding=24;
-  const textRows=(text:string,height=52)=>logTextEntries(text,props.width-2*padding,height);
+  const textRows=(text:string,height=52,heading=false)=>logTextEntries(text,props.width-2*padding,height,heading);
   const button=(label:string,onPress:()=>void):ScrollEntry=>({
     height:52,
     render:()=> <View onPress={onPress} focusable accessibilityRole="button" accessibilityLabel={label}
@@ -36,7 +36,7 @@ export function LogUploadScreen(props:{height:number;width:number;options:LogUpl
   };
   const entries=():ScrollEntry[]=>{
     const s=state();
-    const rows=[...textRows('日志上传',40),...textRows(s.message,84)];
+    const rows=[...textRows('日志上传',40,true),...textRows(s.message,84)];
     if(s.phase==='success'){
       const receipt=s.receipt;
       rows.push(

@@ -1873,7 +1873,7 @@ export default function WatchRSS(props: {
         }}
       >
         <Show when={!selfTitled()}>
-          <View class="absolute left-[12] right-[12] top-[8] h-[30] items-center justify-center">
+          <View class={metrics.shape === "round" ? "absolute left-[12] right-[12] top-[8] h-[30] items-center justify-center" : "absolute left-[18] right-[18] top-[8] h-[30] items-start justify-center"}>
             <Text class="text-lg text-white">{routeTitle(entryPage())}</Text>
           </View>
         </Show>

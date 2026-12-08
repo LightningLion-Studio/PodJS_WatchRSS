@@ -1,7 +1,7 @@
 import {For,createEffect,onCleanup} from "solid-js";
 import {View,Image,type NodeMirror} from "@pocketjs/framework/components";
 import {getOps} from "@pocketjs/framework/host";
-import {getDisplayMetrics} from "@podjs/framework/watch";
+import {effectivePixelScale} from "./responsive-layout.ts";
 import type {UsageGroup,UsageDay} from "../llm/usage.ts";
 export const USAGE_COLORS=["#ff6026","#ed4735","#333333","#ef5350","#66bb6a","#ffca28"];
 export function UsageTrend(props:{daily:UsageDay[];width:number}){
@@ -15,7 +15,7 @@ export function UsageBars(props:{daily:UsageDay[];width:number}){
 /** Small density-matched analytic ring, with antialiased edges and no external assets. */
 export function UsageDonut(props:{providers:UsageGroup[]}){
  let node:NodeMirror|undefined,handle=-1;
- createEffect(()=>{const providers=props.providers,density=getDisplayMetrics().density,size=Math.ceil(64*density),bytes=new Uint8Array(size*size*4),total=Math.max(1,providers.reduce((s,p)=>s+p.total,0));let sum=0;const stops=providers.map((p,i)=>{sum+=p.total/total;return {end:sum,rgb:USAGE_COLORS[i%6].slice(1).match(/../g)!.map(x=>parseInt(x,16))};});
+ createEffect(()=>{const providers=props.providers,density=effectivePixelScale(),size=Math.ceil(64*density),bytes=new Uint8Array(size*size*4),total=Math.max(1,providers.reduce((s,p)=>s+p.total,0));let sum=0;const stops=providers.map((p,i)=>{sum+=p.total/total;return {end:sum,rgb:USAGE_COLORS[i%6].slice(1).match(/../g)!.map(x=>parseInt(x,16))};});
   for(let y=0;y<size;y++)for(let x=0;x<size;x++){const dx=(x+.5)/density-32,dy=(y+.5)/density-32,r=Math.hypot(dx,dy),angle=(Math.atan2(dy,dx)/(Math.PI*2)+1.25)%1,color=stops.find(s=>angle<s.end)?.rgb;if(!color)continue;const coverage=Math.max(0,Math.min(1,(32-r)*density+.5,(r-17.6)*density+.5)),offset=(y*size+x)*4;bytes[offset]=color[0];bytes[offset+1]=color[1];bytes[offset+2]=color[2];bytes[offset+3]=Math.round(255*coverage);}
   const next=getOps().uploadTexture(bytes,size,size,3);if(node)getOps().setImage(node.id,next);if(handle>=0)getOps().freeTexture?.(handle);handle=next;
  });

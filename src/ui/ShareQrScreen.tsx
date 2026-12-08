@@ -8,6 +8,7 @@ import type { QrRect } from "@podjs/framework/watch-ui";
 import { measuredLines } from "../reader/measured-text.ts";
 import { QRCode } from "./QRCode.tsx";
 import { shareMiddleEllipsis, shareQrLayout, shareQrPixelSize } from "./share-qr-layout.ts";
+import { effectivePixelScale } from "./responsive-layout.ts";
 
 export interface ShareQrScreenProps { active?: () => boolean; width: number; height: number; title: string; url: string; topHint?:string; qrWidthRatio?:number; onClose: () => void; onError?: (message: string) => void }
 
@@ -38,7 +39,7 @@ export function ShareQrScreen(props: ShareQrScreenProps) {
   let viewport: NodeMirror | undefined;
   createGesture({ region: { node: () => viewport }, axis: "y", onTap: () => props.onClose() });
   const scale = () => Math.min(props.width / 233, props.height / 233), left = () => (props.width - 233 * scale()) / 2, top = () => (props.height - 233 * scale()) / 2;
-  const pixelSize=()=>shareQrPixelSize(layout().qr.width,scale(),metrics.density);
+  const pixelSize=()=>shareQrPixelSize(layout().qr.width,scale(),effectivePixelScale(metrics));
   return <View ref={node => viewport = node} onPress={props.onClose} focusable class="absolute inset-0 bg-black"><View class="absolute" style={{ insetL: left(), insetT: top(), width: 233, height: 233, scale: scale(), originX: 0, originY: 0 }}>
     <ShareCaption title rect={layout().title} text={content().title} />
     <ShareCaption rect={layout().subtitle} text={content().subtitle} />

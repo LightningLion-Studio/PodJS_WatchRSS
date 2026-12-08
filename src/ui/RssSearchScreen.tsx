@@ -5,6 +5,7 @@ import {getOps} from "@pocketjs/framework/host";
 import {measuredLines} from "../reader/measured-text.ts";
 import {searchHighlightLines} from "../rss/search-snippet.ts";
 import {ScrollEntries,type ScrollEntry} from "./ScrollEntries.tsx";
+import {headerAlignment,listVerticalPadding} from "./responsive-layout.ts";
 import type {Article} from "./service.ts";
 
 const SAFE=18,GAP=6,CARD_PADDING=9,TITLE_LINE=17,SUMMARY_LINE=10;
@@ -18,6 +19,8 @@ function HighlightedLine(props:{text:string;segments:{text:string;x:number;width
 }
 
 export function RssSearchScreen(props:{width:number;height:number;active:boolean;keyword:string;results:Article[];loading:boolean;onInput:()=>void;onKeywordChange:(value:string)=>void;openInlineInput?:(value:string,bounds:{x:number;y:number;width:number;height:number},onChange:(value:string)=>void,onSubmit:()=>void)=>Promise<{close():Promise<void>}>;onOpen:(article:Article)=>void;ref?:(handle:{scroller:import("@pocketjs/framework/kinetics").Scroller})=>void}){
+  const align=headerAlignment();
+  const topPad=listVerticalPadding(SAFE,10);
   const [editing,setEditing]=createSignal(false);
   let scroller:import("@pocketjs/framework/kinetics").Scroller|undefined;
   let session:{close():Promise<void>}|undefined,version=0,disposed=false;
@@ -33,7 +36,7 @@ export function RssSearchScreen(props:{width:number;height:number;active:boolean
     setEditing(true);
     const current=++version;
     try{
-      const opened=await props.openInlineInput(props.keyword,{x:SAFE,y:SAFE+20+GAP,width:props.width-2*SAFE,height:56},
+      const opened=await props.openInlineInput(props.keyword,{x:SAFE,y:topPad+20+GAP,width:props.width-2*SAFE,height:56},
         value=>{if(!disposed&&current===version)props.onKeywordChange(value);},
         ()=>{if(!disposed&&current===version)closeInput();});
       if(disposed||current!==version){void opened.close().catch(()=>{});return;}
@@ -65,10 +68,10 @@ export function RssSearchScreen(props:{width:number;height:number;active:boolean
       </View>};
   };
   const entries=createMemo<ScrollEntry[]>(()=>[
-    {height:20,render:()=> <View class="absolute inset-0"><Text accessibilityRole="header" class="absolute left-[0] right-[0] top-[1] text-[17px] leading-[20] text-center text-[#f5f5f5]">搜索</Text></View>},
+    {height:20,render:()=> <View class="absolute inset-0"><Text accessibilityRole="header" class={align.round ? "absolute left-[0] right-[0] top-[1] text-[17px] leading-[20] text-center text-[#f5f5f5]" : "absolute left-[0] right-[0] top-[1] text-[17px] leading-[20] text-left text-[#f5f5f5]"}>搜索</Text></View>},
     {height:56,render:()=> <View onPress={()=>void startInput()} focusable={!editing()} accessibilityRole="button" accessibilityLabel={props.keyword?`搜索关键词：${props.keyword}`:"输入关键词开始搜索"} class="absolute inset-0 rounded-[30] active:scale-96" style={{borderWidth:1,borderColor:"#747474"}}><Text class="absolute left-[16] right-[40] top-[18] text-[17px] leading-[21] text-[#f5f5f5]">{editing()?"":measuredLines(props.keyword||"搜索",Math.max(1,contentWidth()-40),text=>getOps().measureText(text,INPUT_SLOT),1).join("")}</Text><Image src="../assets/icons/search.svg" class="absolute right-[14] top-[16] w-[24] h-[24]"/></View>},
     ...(props.loading?[{height:48,render:()=> <Text class="absolute inset-0 text-[13px] text-center text-[#b6b6b6]">搜索中…</Text>}]:props.keyword.trim().length===0?[{height:48,render:()=> <Text class="absolute inset-0 text-[13px] text-center text-[#b6b6b6]">输入关键词开始搜索</Text>}]:props.results.length===0?[{height:48,render:()=> <Text class="absolute inset-0 text-[13px] text-center text-[#b6b6b6]">没有找到相关结果</Text>}]:props.results.map(card)),
     {height:32,render:()=> <View/>}
   ]);
-  return <ScrollEntries height={props.height} entries={entries()} gap={GAP} padding={SAFE} fixed={editing()} onManualScroll={closeInput} inputActive={()=>props.active} accessibilityLabel="频道文章搜索结果" ref={handle=>{scroller=handle.scroller;props.ref?.(handle);}}/>;
+  return <ScrollEntries height={props.height} entries={entries()} gap={GAP} padding={SAFE} verticalPadding={topPad} fixed={editing()} onManualScroll={closeInput} inputActive={()=>props.active} accessibilityLabel="频道文章搜索结果" ref={handle=>{scroller=handle.scroller;props.ref?.(handle);}}/>;
 }

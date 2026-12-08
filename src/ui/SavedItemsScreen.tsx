@@ -8,6 +8,7 @@ import {getOps} from "@pocketjs/framework/host";
 import {measuredLines} from "../reader/measured-text.ts";
 import {DownloadPhoneAppDialog} from "./DownloadPhoneAppDialog.tsx";
 import {ScrollEntries,type ScrollEntry} from "./ScrollEntries.tsx";
+import {headerAlignment,listVerticalPadding} from "./responsive-layout.ts";
 
 export interface SavedDisplayItem {
   key:string;
@@ -30,6 +31,9 @@ function savedTime(timestamp:number){if(!timestamp||timestamp<0)return "未更�
 function move<T>(items:T[],from:number,to:number){const next=items.slice(),[item]=next.splice(from,1);next.splice(to,0,item!);return next;}
 
 export function SavedItemsScreen(props:{width:number;height:number;active:boolean;type:"favorite"|"watchLater";items:SavedDisplayItem[];loading:boolean;undoVisible:boolean;onOpen:(item:SavedDisplayItem)=>void;onRemove:(item:SavedDisplayItem)=>void;onUndo:()=>void;onReorder:(items:SavedDisplayItem[])=>void;onError:(message:string)=>void;onSync?:()=>void;ref?:(handle:{scroller:Scroller})=>void}){
+  const align = headerAlignment();
+  const topPad = listVerticalPadding(SAFE, 10);
+  const itemStart = topPad + HEADER_HEIGHT + GAP + PROMPT_HEIGHT + GAP;
   const [display,setDisplay]=createSignal(props.items);
   const [dragKey,setDragKey]=createSignal<string|null>(null),[dragOffset,setDragOffset]=createSignal(0);
   const [swipeKey,setSwipeKey]=createSignal<string|null>(null),[swipeOffset,setSwipeOffset]=createSignal(0);
@@ -42,7 +46,7 @@ export function SavedItemsScreen(props:{width:number;height:number;active:boolea
   const title=()=>props.type==="favorite"?"我的收藏":"稍后再看";
   const operation=()=>props.type==="favorite"?"同步收藏":"同步稍后再看";
   const rowAt=(screenY:number)=>{
-    const y=screenY+(scroller?.offset()??0)-roundStart()-ITEM_START;
+    const y=screenY+(scroller?.offset()??0)-roundStart()-itemStart;
     if(y<0)return null;
     const index=Math.floor(y/STEP);
     return y-index*STEP<ROW_HEIGHT?display()[index]??null:null;
@@ -55,7 +59,7 @@ export function SavedItemsScreen(props:{width:number;height:number;active:boolea
     if(!commit){setDisplay(original);return;}
     if(original.map(item=>item.key).join("\u0000")!==updated.map(item=>item.key).join("\u0000"))props.onReorder(updated);
   };
-  createGesture({region:{rect:()=>props.active&&!props.loading&&display().length?{x:0,y:Math.max(0,ITEM_START+roundStart()-(scroller?.offset()??0)),w:props.width,h:props.height}:null},axis:"x",panSlop:8,
+  createGesture({region:{rect:()=>props.active&&!props.loading&&display().length?{x:0,y:Math.max(0,itemStart+roundStart()-(scroller?.offset()??0)),w:props.width,h:props.height}:null},axis:"x",panSlop:8,
     onDown:c=>{downKey=rowAt(c.y)?.key??null;touchY=c.y;},
     onLongPress:()=>{if(!downKey)return;dragStart=display().slice();setDragKey(downKey);setDragOffset(0);resetSwipe();},
     onMove:c=>{
@@ -93,7 +97,7 @@ export function SavedItemsScreen(props:{width:number;height:number;active:boolea
     <View class="absolute left-[10] top-[48] h-[8] rounded-[6] bg-[#3a3d3f]" style={{width:(props.width-2*SAFE-20)*(index%3===0?.88:index%3===1?.82:.58)}}/>
   </View>});
   const entries=createMemo<ScrollEntry[]>(()=>[
-    {height:HEADER_HEIGHT,render:()=> <View class="absolute inset-0"><Text accessibilityRole="header" class="absolute left-[0] right-[0] top-[3] text-center text-[21px] leading-[26] text-[#f5f5f5]">{title()}</Text><Text class="absolute left-[4] right-[4] top-[30] text-xs leading-[17] text-[#b6b6b6]">{lines("长按可拖动排序",12,props.width-2*SAFE-8,2)}</Text></View>},
+    {height:HEADER_HEIGHT,render:()=> <View class="absolute inset-0"><Text accessibilityRole="header" class={align.round ? "absolute left-[0] right-[0] top-[3] text-center text-[21px] leading-[26] text-[#f5f5f5]" : "absolute left-[0] right-[0] top-[3] text-left text-[21px] leading-[26] text-[#f5f5f5]"}>{title()}</Text><Text class={align.round ? "absolute left-[0] right-[0] top-[30] text-xs leading-[17] text-center text-[#b6b6b6]" : "absolute left-[0] right-[0] top-[30] text-xs leading-[17] text-left text-[#b6b6b6]"}>{lines("长按可拖动排序",12,props.width-2*SAFE-8,2)}</Text></View>},
     ...(!props.loading?[{height:PROMPT_HEIGHT,render:()=> <View class="absolute inset-0">
       <View onPress={props.onSync} focusable={!!props.onSync} accessibilityRole="button" accessibilityLabel={`开始${operation()}`} class="absolute left-[0] right-[0] top-[0] h-[48] rounded-[24] bg-[#2a2a2a] items-center justify-center active:scale-96"><Text class="text-[17px] leading-[21] text-[#f5f5f5]">开始{operation()}</Text></View>
       <View onPress={()=>setDownload(true)} focusable accessibilityRole="button" accessibilityLabel="下载手机端App" class="absolute left-[0] right-[0] top-[56] h-[52] items-center justify-center active:scale-96"><Text class="text-xs leading-[17] text-[#b6b6b6]">下载手机端App以完成{operation()}</Text></View>
@@ -103,8 +107,8 @@ export function SavedItemsScreen(props:{width:number;height:number;active:boolea
     {height:40,render:()=> <View/>}
   ]);
   return <View class="absolute inset-0 bg-black">
-    <ScrollEntries height={props.height} entries={entries()} padding={SAFE} verticalPadding={SAFE} gap={GAP} inputActive={()=>props.active} accessibilityLabel={`${title()}页面`} onScrollStateChange={scrolling=>{if(scrolling)resetSwipe();}} ref={handle=>{scroller=handle.scroller;roundStart=()=>handle.roundInsets?.().start??0;props.ref?.(handle);}}/>
-    <Show when={dragKey()}>{key=>{const item=()=>display().find(value=>value.key===key());const index=()=>display().findIndex(value=>value.key===key());return <Show when={item()}>{value=><View class="absolute rounded-[16] overflow-hidden" style={{insetL:SAFE,width:props.width-2*SAFE,height:ROW_HEIGHT,insetT:ITEM_START+roundStart()+index()*STEP-(scroller?.offset()??0)+dragOffset()}}>{card(value(),true)}</View>}</Show>;}}</Show>
+    <ScrollEntries height={props.height} entries={entries()} padding={SAFE} verticalPadding={topPad} gap={GAP} inputActive={()=>props.active} accessibilityLabel={`${title()}页面`} onScrollStateChange={scrolling=>{if(scrolling)resetSwipe();}} ref={handle=>{scroller=handle.scroller;roundStart=()=>handle.roundInsets?.().start??0;props.ref?.(handle);}}/>
+    <Show when={dragKey()}>{key=>{const item=()=>display().find(value=>value.key===key());const index=()=>display().findIndex(value=>value.key===key());return <Show when={item()}>{value=><View class="absolute rounded-[16] overflow-hidden" style={{insetL:SAFE,width:props.width-2*SAFE,height:ROW_HEIGHT,insetT:itemStart+roundStart()+index()*STEP-(scroller?.offset()??0)+dragOffset()}}>{card(value(),true)}</View>}</Show>;}}</Show>
     <Show when={props.undoVisible}><View onPress={props.onUndo} focusable accessibilityRole="button" accessibilityLabel="撤回按钮" class="absolute top-[18] w-[48] h-[48] rounded-[16] bg-[#2a2a2a] items-center justify-center active:scale-96" style={{insetL:(props.width-48)/2}}><Image src="../assets/icons/undo.svg" class="w-[20] h-[20]"/></View></Show>
     <Show when={download()}><DownloadPhoneAppDialog width={props.width} height={props.height} operation={operation()} onDismiss={()=>setDownload(false)} onError={props.onError}/></Show>
   </View>;

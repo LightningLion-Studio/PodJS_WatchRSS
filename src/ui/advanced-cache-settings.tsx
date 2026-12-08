@@ -1,10 +1,10 @@
 import {Text,View} from '@pocketjs/framework/components';
 import {getOps} from '@pocketjs/framework/host';
-import {getDisplayMetrics} from '@podjs/framework/watch';
 import {CACHE_OPTIONS_MB,MEDIA_CACHE_OPTIONS} from '../settings/store.ts';
 import {cacheSizeLabel,cachePrefetchMode} from '../cache/policy.ts';
 import {watchUiLines} from './text-layout.ts';
 import {WatchSwitch} from './AutoScrollSettingsScreen.tsx';
+import {WATCH_SWITCH_HEIGHT,WATCH_SWITCH_WIDTH} from './responsive-layout.ts';
 import type {SettingsScreenProps} from './SettingsScreen.tsx';
 import type {ScrollEntry} from './ScrollEntries.tsx';
 import {describedRows} from './round-rows.tsx';
@@ -21,5 +21,5 @@ export function advancedCacheRows(props:SettingsScreenProps,width:number,usage:n
  const changeMode=(direction:-1|1)=>{const value=MEDIA_CACHE_OPTIONS[MEDIA_CACHE_OPTIONS.indexOf(props.state.mediaCacheMode)+direction];if(value!==undefined)props.onChange({mediaCacheMode:value});};
  return [...entry('缓存上限',[usage===undefined?'正在读取缓存用量':`当前已用 ${cacheSizeLabel(Math.floor(usage/1024/1024))}`,'包含图片、预览和离线媒体；离线媒体不会自动清理'],100,()=>step(cacheSizeLabel(props.state.cacheLimitMb),lower!==undefined,higher!==undefined,()=>changeLimit(-1),()=>changeLimit(1))),
  ...entry('媒体缓存',[prefetch.summary,'用于原文媒体内容；默认推荐保留前 4 项'],100,()=>step(prefetch.label,mode>0,mode<MEDIA_CACHE_OPTIONS.length-1,()=>changeMode(-1),()=>changeMode(1))),
- ...entry('同步媒体保活',[props.state.syncMediaKeepAlive?'已开启':'已关闭（默认）','连接建立后至同步结束播放无声音频，熄屏传输更稳定；会增加同步期间耗电'],65/getDisplayMetrics().density,()=> <View class="absolute left-[0]" style={{insetT:(21-35/getDisplayMetrics().density)/2}}><WatchSwitch checked={props.state.syncMediaKeepAlive} onChange={()=>props.onChange({syncMediaKeepAlive:!props.state.syncMediaKeepAlive})}/></View>)];
+ ...entry('同步媒体保活',[props.state.syncMediaKeepAlive?'已开启':'已关闭（默认）','连接建立后至同步结束播放无声音频，熄屏传输更稳定；会增加同步期间耗电'],WATCH_SWITCH_WIDTH+2.5,()=> <View class="absolute left-[0]" style={{insetT:(21-WATCH_SWITCH_HEIGHT)/2}}><WatchSwitch checked={props.state.syncMediaKeepAlive} onChange={()=>props.onChange({syncMediaKeepAlive:!props.state.syncMediaKeepAlive})}/></View>)];
 }

@@ -9,6 +9,7 @@ import { VolumeArcCapsule, volumeArcLeftEdge } from "./VolumeArcCapsule.tsx";
 import { Image, Text, View } from "@pocketjs/framework/components";
 import type { Scroller } from "@pocketjs/framework/kinetics";
 import { ScrollEntries, type ScrollEntry } from "./ScrollEntries.tsx";
+import { headerAlignment } from "./responsive-layout.ts";
 import { roundRowRange } from "@podjs/framework/round-list";
 import { safeTopBlock } from "@podjs/framework/watch-ui";
 import type { VariableListHandle } from "@podjs/framework/variable-list";
@@ -43,11 +44,12 @@ export function SpeechPlaybackScreen(props: {
   onCleanup(()=>{removeRaw();removeLifecycle();volumeController.reset();});
   const volumeText=()=>`：${volume().percent}%`;
   const volumeWidth=()=>38+getOps().measureText(volumeText(),3);
-  const round = getDisplayMetrics().shape === "round", volumeShown = createMemo(() => volume().visible);
+  const align = headerAlignment();
+  const round = align.round, volumeShown = createMemo(() => volume().visible);
   const padding = 18, verticalPadding = 7, gap = 6, titleHeight = 22;
   const title = createMemo(() => round
     ? safeTopBlock(props.width, props.height, () => titleHeight, { minTop: 12, maxWidth: 110 })!
-    : { x: 0, y: verticalPadding, width: props.width, height: titleHeight });
+    : { x: padding, y: verticalPadding, width: props.width - 2 * padding, height: titleHeight });
   const listTop = () => title().y + title().height + gap;
   const listHeight = () => props.height - listTop();
   const roundList = () => ({ width: props.width, height: props.height,
@@ -129,7 +131,7 @@ export function SpeechPlaybackScreen(props: {
     });
   });
   return <View debugName="SpeechPlayback" class="absolute inset-0 bg-black">
-    <Text class="absolute text-lg leading-[22] text-white text-center"
+    <Text class={align.round ? "absolute text-lg leading-[22] text-white text-center" : "absolute text-lg leading-[22] text-white text-left"}
       style={{ insetL:title().x, insetT:title().y, width:title().width, height:title().height }}>朗读播控</Text>
     <View class="absolute left-[0] right-[0]" style={{ insetT:listTop(), height:listHeight() }}>
       <ScrollEntries height={listHeight()} round={round ? roundList() : null} entries={entries()}

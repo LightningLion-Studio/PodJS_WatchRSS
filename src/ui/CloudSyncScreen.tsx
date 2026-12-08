@@ -17,6 +17,7 @@ import {cloudRemediationView, cloudSyncView, type CloudRemediationControl, type 
 import {PHONE_PAGE} from './phone-connection-layout.ts';
 import {ScrollEntries, type ScrollEntry} from './ScrollEntries.tsx';
 import {centredBounds} from './round-bounds.ts';
+import {headerAlignment, responsivePillWidth} from './responsive-layout.ts';
 import {watchUiLines} from './text-layout.ts';
 import {syncV2Notices, type SyncV2Target, type SyncV2UiPort} from './sync-v2-view.ts';
 import type {SyncV2UiState} from '../sync-v2/ui-state.ts';
@@ -339,11 +340,12 @@ export function CloudSyncScreen(props: {
   });
 
   const entries = createMemo<ScrollEntry[]>(() => {
+    const align = headerAlignment();
     const view: CloudSyncView = loadFailed() ? {title:'状态读取失败',detail:'请重新读取云同步状态',tone:'error',button:{label:'重新读取',action:'reload',enabled:true}} : currentView();
     const liveProgress = view.title === '正在同步' && bound() && progressVisible();
     const rows: ScrollEntry[] = [
       // Narrow bounds let the round layout start the page higher instead of pushing a full-width row down.
-      {height: 26, bounds: centredBounds(inner(), Math.min(inner(), measure('云同步', 23) + 8), 0, 26), render: () => <Text class="absolute inset-0 text-center" style={{fontSlot: 23, lineHeight: 26, textColor: PHONE_PAGE.foreground}}>云同步</Text>},
+      {height: 26, bounds: align.round ? centredBounds(inner(), Math.min(inner(), measure('云同步', 23) + 8), 0, 26) : undefined, render: () => <Text class={align.round ? "absolute inset-0 text-center" : "absolute inset-0 text-left"} style={{fontSlot: 23, lineHeight: 26, textColor: PHONE_PAGE.foreground}}>云同步</Text>},
       gap(10),
     ];
     const headline = Math.min(inner(), 16 + measure(view.title, 22));
@@ -375,7 +377,7 @@ export function CloudSyncScreen(props: {
     }
     const button = (grantActive&&['requested','accepting','waiting','code','delivering'].includes(grant!.phase))||['requesting','pending','code','committing'].includes(approval().phase)?undefined:view.button;
     if (button && (button.action !== 'choice' || props.syncV2 && props.onSyncV2)) {
-      const width = Math.min(ACTION_WIDTH, inner());
+      const width = responsivePillWidth(inner(), ACTION_WIDTH, 240);
       rows.push(gap(14), {height: PHONE_PAGE.touchHeight, bounds: centredBounds(inner(), width, 0, PHONE_PAGE.touchHeight), render: () =>
         <View class="absolute rounded-[24] items-center justify-center active:scale-96" focusable={button.enabled}
           accessibilityRole="button" accessibilityLabel={button.label} accessibilityState={{disabled: !button.enabled}}

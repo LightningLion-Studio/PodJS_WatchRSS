@@ -7,6 +7,7 @@ import type { Scroller } from "@pocketjs/framework/kinetics";
 import { ScrollEntries, type ScrollEntry } from "./ScrollEntries.tsx";
 import { chunkLines } from "./round-rows.tsx";
 import { WatchSwitch } from "./AutoScrollSettingsScreen.tsx";
+import { headerAlignment, responsivePillWidth } from "./responsive-layout.ts";
 import { measuredLines, watchTitleLines } from "../reader/measured-text.ts";
 import type { Channel } from "./service.ts";
 
@@ -16,16 +17,18 @@ const measure=(text:string)=>getOps().measureText(text,20);
 const textEntry=(text:string,width:number):ScrollEntry[]=>chunkLines(measuredLines(text,width,measure,100),14,width).map(lines=>
   ({height:lines.length*14,render:()=> <Text class="absolute inset-0 text-[11px] leading-[14] text-center text-[#b6b6b6]">{lines.join("\n")}</Text>}));
 function button(label:string,width:number,action:()=>void,enabled=true,danger=false):ScrollEntry {
-  return {height:48,render:()=> <View onPress={enabled?action:undefined} focusable={enabled} class="absolute top-[0] h-[48] rounded-[47] bg-[#2a2a2a] items-center justify-center active:scale-96" style={{width:Math.min(160,width),insetL:Math.max(0,(width-160)/2)}}><Text class={danger?"text-[17px] leading-[23] text-[#ff5252]":enabled?"text-[17px] leading-[23] text-[#f5f5f5]":"text-[17px] leading-[23] text-[#939393]"}>{label}</Text></View>};
+  const pill=responsivePillWidth(width,160,240);
+  return {height:48,render:()=> <View onPress={enabled?action:undefined} focusable={enabled} class="absolute top-[0] h-[48] rounded-[47] bg-[#2a2a2a] items-center justify-center active:scale-96" style={{width:pill,insetL:Math.max(0,(width-pill)/2)}}><Text class={danger?"text-[17px] leading-[23] text-[#ff5252]":enabled?"text-[17px] leading-[23] text-[#f5f5f5]":"text-[17px] leading-[23] text-[#939393]"}>{label}</Text></View>};
 }
 export function ChannelDetailScreen(props:Base&{onSettings:()=>void;onSearch:()=>void;onShare:()=>void;onMarkRead:()=>void}) {
+  const align=headerAlignment();
   const entries=createMemo(()=>{
     const width=props.width-36,c=props.channel;
     const title=watchTitleLines(c.title,width,text=>getOps().measureText(text,23));
     const date=c.lastFetchedAt?new Date(c.lastFetchedAt):null;
     const updated=date?`${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,"0")}-${String(date.getDate()).padStart(2,"0")} ${String(date.getHours()).padStart(2,"0")}:${String(date.getMinutes()).padStart(2,"0")}`:"未更新";
     return [
-      {height:title.length*26,render:()=> <Text class="absolute inset-0 text-[21px] leading-[26] text-center text-[#f5f5f5]">{title.join("\n")}</Text>},
+      {height:title.length*26,render:()=> <Text class={align.round ? "absolute inset-0 text-[21px] leading-[26] text-center text-[#f5f5f5]" : "absolute inset-0 text-[21px] leading-[26] text-left text-[#f5f5f5]"}>{title.join("\n")}</Text>},
       ...textEntry(c.description??"暂无简介",width),...textEntry(c.url,width),...textEntry(`更新: ${updated}`,width),...textEntry(`未读 ${c.unreadCount??0}`,width),
       button("设置",width,props.onSettings,!props.busy),button("搜索",width,props.onSearch,!props.busy),button("分享",width,props.onShare,!props.busy),button("标记已读",width,props.onMarkRead,!props.busy&&(c.unreadCount??0)>0)
     ];
@@ -39,10 +42,11 @@ function dangerRow(label:string,action:()=>void,enabled:boolean):ScrollEntry {
   </View>};
 }
 export function ChannelSettingsScreen(props:Base&{original:boolean;onOriginal:()=>void;hasPlayableMedia:boolean;background:boolean;onBackground:()=>void;onDelete:()=>void;onClear:()=>Promise<void>}) {
+  const align=headerAlignment();
   const [confirm,setConfirm]=createSignal<false|"delete"|"clear">(false);
   const spacer=(height:number):ScrollEntry=>({height,render:()=>null});
   const entries=createMemo<ScrollEntry[]>(()=>[
-    {height:32.5,render:()=> <Text class="absolute left-[4] right-[4] top-[3.5] text-[21px] leading-[26] text-center text-[#f5f5f5]">频道设置</Text>},
+    {height:32.5,render:()=> <Text class={align.round ? "absolute left-[0] right-[0] top-[3.5] text-[21px] leading-[26] text-center text-[#f5f5f5]" : "absolute left-[0] right-[0] top-[3.5] text-[21px] leading-[26] text-left text-[#f5f5f5]"}>频道设置</Text>},
     spacer(9),
     {height:52,render:()=> <View class="absolute inset-0 rounded-[47] bg-[#2a2a2a]"><Text class="absolute left-[10] top-[15.5] text-[17px] leading-[21] text-[#f5f5f5]">原文阅读模式</Text><View class="absolute right-[15] top-[17.25]"><WatchSwitch checked={props.original} onChange={()=>{if(!props.busy)props.onOriginal();}}/></View></View>},
     {height:18,render:()=> <Text class="absolute left-[10] right-[0] top-[4] text-xs leading-[14] text-[#b6b6b6]">刷新时抓取原文正文与图片</Text>},

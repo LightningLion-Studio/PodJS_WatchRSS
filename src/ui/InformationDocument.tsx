@@ -67,7 +67,7 @@ const sameGeneration = (a: LayoutGeneration | undefined, b: LayoutGeneration) =>
  * transient preset never enters the preset store or its normalization/clamps. */
 function effectivePreset(preset: ReaderPreset, fontScale: number, pixelScale: number): ReaderPreset {
   const scaled = (style: ReaderTextStyle): ReaderTextStyle => ({
-    ...style, fontSizeSp: composeSpToPx(style.fontSizeSp, 2, fontScale) / pixelScale,
+    ...style, fontSizeSp: composeSpToPx(style.fontSizeSp, pixelScale, fontScale) / pixelScale,
   });
   const result: ReaderPreset = {...preset, body: scaled(preset.body), categoryTypographyEnabled: true};
   for (const role of ['title', 'subtitle', 'quote', 'code', 'link'] as const satisfies readonly TypographyRole[])

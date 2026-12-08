@@ -17,6 +17,7 @@ import {logBrowserOpenFailure} from '../browser/open-failure.ts';
 import {scrollTextVisibility} from './scroll-text-visibility.ts';
 import {chunkLines} from "./round-rows.tsx";
 import { ScrollEntries, type ScrollEntry } from "./ScrollEntries.tsx";
+import { headerAlignment } from "./responsive-layout.ts";
 import { GROUP_NUMBER, GROUP_URL, informationText } from "./information-data.ts";
 import { SafeQrScreen } from "./SafeQrScreen.tsx";
 import {informationDocumentStyle} from './information-document-style.ts';
@@ -44,7 +45,7 @@ export interface InformationScreenProps { height: number; width?: number; page: 
 type LabelVisibility=(row?:()=>ScrollEntry)=>boolean;
 const button = (label: string, onPress?: () => void, labelVisible?:LabelVisibility): ScrollEntry => ({ height: 52, render: row => <View onPress={onPress} focusable={!!onPress} accessibilityLabel={label} class="absolute inset-0 rounded-[30] bg-[#2a2a2a] items-center justify-center active:scale-96"><Show when={labelVisible?.(row)??true}><Text class="text-[17px] leading-[21] text-[#f5f5f5]">{label}</Text></Show></View> });
 const aboutEntry = (label: string, summary: string, onPress: () => void): ScrollEntry => ({ height: 70, render: () => <View class="absolute inset-0"><View onPress={onPress} focusable class="absolute left-[0] right-[0] top-[0] h-[52] rounded-[30] bg-[#2a2a2a] active:scale-96"><Text class="absolute left-[10] right-[10] top-[15.5] text-[17px] leading-[21] text-[#f5f5f5]">{label}</Text></View><Text class="absolute left-[10] top-[56] text-xs leading-[14] text-[#b6b6b6]">{summary}</Text></View> });
-const title = (label: string,labelVisible?:LabelVisibility): ScrollEntry => ({ height: 34, render: row => <View class="absolute inset-0 items-center justify-center"><Show when={labelVisible?.(row)??true}><Text class="text-[21px] leading-[26] text-[#f5f5f5]">{label}</Text></Show></View> });
+const title = (label: string,labelVisible?:LabelVisibility): ScrollEntry => ({ height: 34, render: row => <View class={headerAlignment().round ? "absolute inset-0 items-center justify-center" : "absolute inset-0 items-start justify-center"}><Show when={labelVisible?.(row)??true}><Text class="text-[21px] leading-[26] text-[#f5f5f5]">{label}</Text></Show></View> });
 
 function textEntries(content:string,rowWidth:number,height:number,round:boolean,offset:()=>number):ScrollEntry[] {
   const width=round?Math.floor(rowWidth*.8):rowWidth;
@@ -212,7 +213,7 @@ export function InformationScreen(props: InformationScreenProps) {
   });
   const result = createMemo<ScrollEntry[]>(() => { let result: ScrollEntry[];
   switch (props.page) {
-    case "about": result = [{height:25.5,render:()=> <View class="absolute inset-0 items-center justify-center"><Text style={{translateY:-1.25}} class="text-[21px] leading-[26] text-[#f5f5f5]">关于</Text></View>}, aboutEntry("项目自介", "腕上RSS 聚合阅读", () => props.onNavigate("info")), aboutEntry("隐私政策", "个人信息与日志说明", () => props.onNavigate("privacy")), aboutEntry("用户协议", "使用条款", () => props.onNavigate("useragreement")), aboutEntry("开源许可与清单", "第三方库信息", () => props.onNavigate("licenses")), aboutEntry("贡献者", "协作者名单", () => props.onNavigate("collaborators")), ...aboutSectionRows(aboutItems(), (props.width ?? metrics.logicalWidth) - 36, props.height, () => legacyScroller()?.offset() ?? 0), { height: 52, render: () => <View /> }]; break;
+    case "about": result = [{height:25.5,render:()=> <View class={headerAlignment(metrics).round ? "absolute inset-0 items-center justify-center" : "absolute inset-0 items-start justify-center"}><Text style={{translateY:-1.25}} class="text-[21px] leading-[26] text-[#f5f5f5]">关于</Text></View>}, aboutEntry("项目自介", "腕上RSS 聚合阅读", () => props.onNavigate("info")), aboutEntry("隐私政策", "个人信息与日志说明", () => props.onNavigate("privacy")), aboutEntry("用户协议", "使用条款", () => props.onNavigate("useragreement")), aboutEntry("开源许可与清单", "第三方库信息", () => props.onNavigate("licenses")), aboutEntry("贡献者", "协作者名单", () => props.onNavigate("collaborators")), ...aboutSectionRows(aboutItems(), (props.width ?? metrics.logicalWidth) - 36, props.height, () => legacyScroller()?.offset() ?? 0), { height: 52, render: () => <View /> }]; break;
     case "collaborators": result = [title("协作者名单"), ...[ ["闪电狮", "前端开发", "S"], ["林海阔", "前端开发", "L"], ["Nicolas", "设计师", "N"] ].map(([name, role, initial]) => ({ height: 60, render: () => <View class="absolute inset-0 rounded-[30] bg-[#2a2a2a]"><View class="absolute left-[9] top-[9] w-[42] h-[42] rounded-full bg-[#454545] items-center justify-center"><Text class="text-xs text-white">{initial}</Text></View><Text class="absolute left-[61] top-[12] text-sm text-white">{name}</Text><Text class="absolute left-[61] top-[34] text-xs text-[#b6b6b6]">{role}</Text></View> }))]; break;
     case "contact-developer": result = [title("联系开发者"), button("加群", () => props.onNavigate("join-group")), button("上传日志", () => props.onNavigate("log-upload-privacy")), button("管理已上传日志", props.onManageLogs)]; break;
     case "join-group": result = []; break;
@@ -245,17 +246,17 @@ export function InformationScreen(props: InformationScreenProps) {
               <WatchProgressIndicator active={props.active} />
             </View>
           }>
-            <InformationError width={props.width ?? 233} height={props.height} active={props.active} message={committed().error!} onRetry={() => setRetry(value => value + 1)} />
+            <InformationError width={props.width ?? metrics.logicalWidth} height={props.height} active={props.active} message={committed().error!} onRetry={() => setRetry(value => value + 1)} />
           </Show>
         }>
-          <InformationDocument title={documentTitle()} content={documentContent()!} width={props.width ?? 233} height={props.height}
+          <InformationDocument title={documentTitle()} content={documentContent()!} width={props.width ?? metrics.logicalWidth} height={props.height}
             preset={informationDocumentStyle.preset} fonts={informationDocumentStyle.fonts}
             active={props.active} accessibilityLabel={props.accessibilityLabel} restoredScrollOffsetPx={restoreOffset()} restoredListAnchor={pendingAnchor() ?? undefined}
             onBeian={() => props.onNavigate('beian')} ref={mountDocument} onDispose={unmountDocument} />
         </Show>
       </Show>
     }>
-      <SafeQrScreen width={props.width ?? 233} height={props.height} title="加入 QQ 群" value={GROUP_URL} status={`用手机 QQ 扫码\n群号 ${GROUP_NUMBER}`}
+      <SafeQrScreen width={props.width ?? metrics.logicalWidth} height={props.height} title="加入 QQ 群" value={GROUP_URL} status={`用手机 QQ 扫码\n群号 ${GROUP_NUMBER}`}
         actionLabel={groupAction() ? "链接" : undefined} onAction={groupAction() ? () => void openGroupLink() : undefined}
         accessibilityLabel={`加群页面。扫描二维码加入QQ群，群号：${GROUP_NUMBER}。`}
         qrAccessibilityLabel="QQ群二维码，扫描后可在手机上加入群聊"
@@ -264,7 +265,7 @@ export function InformationScreen(props: InformationScreenProps) {
         actionAccessibilityLabel="打开加群链接"
         ref={value => setLegacyScroller(value.scroller)} />
     </Show>
-  }><BeianScreen width={props.width ?? 233} height={props.height} active={props.active} /></Show></View>;
+  }><BeianScreen width={props.width ?? metrics.logicalWidth} height={props.height} active={props.active} /></Show></View>;
 }
 
 interface ErrorTextLayout {widthPx:number;heightPx:number;rows:Array<{topPx:number;options:SystemTextLineOptions}>}
@@ -288,10 +289,10 @@ function InformationError(props:{width:number;height:number;message:string;activ
       const environment = await textLayout.environment();
       if (!current) return;
       if (!Number.isFinite(environment.fontScale) || environment.fontScale <= 0) throw Error('Invalid system font scale');
-      const fontSizePx = composeSpToPx(14, 2, environment.fontScale);
+      const fontSizePx = composeSpToPx(14, pixelScale, environment.fontScale);
       const paragraph = (text:string, widthPx:number):TextLayoutOptions => ({
         text, widthPx,  fontWeight:400, fontSizePx,
-        lineHeightPx:composeLineHeightPx(17, fontSizePx, 2, environment.fontScale),
+        lineHeightPx:composeLineHeightPx(17, fontSizePx, pixelScale, environment.fontScale),
         lineHeightMode:'span', fallbackLineSpacing:true, lineBreak:'simple', align:'center', textMotion:'static', colorArgb:0xfff5f5f5,
       });
       // Each label keeps its own natural text box and the same native typography.

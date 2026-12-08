@@ -8,6 +8,7 @@ import {BluetoothConnectionController,type BluetoothConnectionOptions,type Bluet
 import {PHONE_PAGE,phonePageText,type PhoneTextKind} from './phone-connection-layout.ts';
 import {chunkLines} from './round-rows.tsx';
 import {ScrollEntries,type ScrollEntry} from './ScrollEntries.tsx';
+import {headerAlignment} from './responsive-layout.ts';
 import {WatchProgressIndicator} from './WatchProgressIndicator.tsx';
 
 export interface BluetoothConnectionScreenProps extends BluetoothConnectionOptions {
@@ -26,9 +27,11 @@ export function BluetoothConnectionScreen(props:BluetoothConnectionScreenProps){
  onCleanup(()=>controller.dispose());
  const measure=(text:string,slot:number)=>getOps().measureText(text,slot);
  // Long explanations become several rows so each part can scroll fully into view on a round screen.
+ const align=headerAlignment();
  const textRow=(text:string,kind:PhoneTextKind):ScrollEntry[]=>{
   const line=phonePageText(text,kind,props.width-36,measure);
-  return chunkLines(line.text.split('\n'),line.lineHeight,props.width-36).map(lines=>({height:lines.length*line.lineHeight,render:()=> <Text class="absolute inset-0 text-center" style={{fontSlot:line.slot,lineHeight:line.lineHeight,textColor:line.color}}>{lines.join('\n')}</Text>}));
+  const textClass=kind==='title'?align.textClass:'text-center';
+  return chunkLines(line.text.split('\n'),line.lineHeight,props.width-36).map(lines=>({height:lines.length*line.lineHeight,render:()=> <Text class={textClass === 'text-center' ? "absolute inset-0 text-center" : "absolute inset-0 text-left"} style={{fontSlot:line.slot,lineHeight:line.lineHeight,textColor:line.color}}>{lines.join('\n')}</Text>}));
  };
  const button=(label:string,press:()=>void):ScrollEntry=>({height:PHONE_PAGE.touchHeight,render:()=>{
   const width=Math.min(props.width-36,Math.max(58,measure(label,1)+48));

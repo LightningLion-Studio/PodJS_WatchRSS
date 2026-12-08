@@ -9,6 +9,7 @@ import {formatSyncTime} from './cloud-sync-view.ts';
 import {PHONE_PAGE} from './phone-connection-layout.ts';
 import {ScrollEntries, type ScrollEntry} from './ScrollEntries.tsx';
 import {centredBounds} from './round-bounds.ts';
+import {headerAlignment} from './responsive-layout.ts';
 import {choiceOptions, historyLabel, previewLines, syncV2ErrorText, type SyncV2HistoryItem, type SyncV2Target, type SyncV2UiPort} from './sync-v2-view.ts';
 import {watchUiLines} from './text-layout.ts';
 
@@ -150,10 +151,11 @@ export function SyncV2Screen(props: {
   };
 
   const entries = createMemo<ScrollEntry[]>(() => {
+    const align = headerAlignment();
     const target = props.target(), s = state();
     const title = TITLES[target], titleWidth = Math.min(inner(), measure(title, 23) + 8);
     const rows: ScrollEntry[] = [
-      {height: 26, bounds: centredBounds(inner(), titleWidth, 0, 26), render: () => <Text class="absolute inset-0 text-center" style={{fontSlot: 23, lineHeight: 26, textColor: PHONE_PAGE.foreground}}>{title}</Text>},
+      {height: 26, bounds: align.round ? centredBounds(inner(), titleWidth, 0, 26) : undefined, render: () => <Text class={align.round ? "absolute inset-0 text-center" : "absolute inset-0 text-left"} style={{fontSlot: 23, lineHeight: 26, textColor: PHONE_PAGE.foreground}}>{title}</Text>},
       gap(10),
     ];
     if (target === 'choice' && checking()) {

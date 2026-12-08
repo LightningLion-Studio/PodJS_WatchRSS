@@ -9,6 +9,7 @@ import {TtsConfigStore} from '../tts/config-store.ts';
 import {RemoteInputQr,useInputQrTransition} from './RemoteInputScreen.tsx';
 import {DownloadPhoneAppDialog} from './DownloadPhoneAppDialog.tsx';
 import {watchUiLines} from './text-layout.ts';
+import {headerAlignment} from './responsive-layout.ts';
 
 const title='配置朗读语音';
 const hint='请使用手机版扫描下方二维码';
@@ -44,14 +45,16 @@ export function TtsConfigScreen(props:{width:number;height:number;active:()=>boo
  const height=createMemo(()=>26+12+(state()?17+(started()?8+hintLines().length*14+12+48:0):120+8+hintLines().length*14+(completed()?12+17+12+48:0))+8+downloadLines().length*14);
  const top=()=>Math.max(10,(props.height-height())/2),contentTop=()=>top()+38,linkTop=()=>top()+height()-downloadLines().length*14;
  const buttonTop=()=>contentTop()+(state()?25+hintLines().length*14+12:128+17+12);
+ const align=headerAlignment();
+ const closeWidth=()=>Math.min(200,props.width-28);
  return <View class="absolute inset-0" style={{bgColor:background()}}>
-  <Text class="absolute left-[14] right-[14] text-[21px] leading-[26] text-center" style={{insetT:top(),textColor:foreground()}}>{title}</Text>
+  <Text class={align.round ? "absolute left-[18] right-[18] text-[21px] leading-[26] text-center" : "absolute left-[18] right-[18] text-[21px] leading-[26] text-left"} style={{insetT:top(),textColor:foreground()}}>{title}</Text>
   <Show when={qr()&&!state()} fallback={<Text class="absolute left-[14] right-[14] text-sm leading-[17] text-center" style={{insetT:contentTop(),textColor:unavailable()?'#b00020':foreground(),opacity:unavailable()?1:.7}}>{state()}</Text>}>
    <View class="absolute" style={{insetL:(props.width-120)/2,insetT:contentTop(),width:120,height:120,bgColor:'#000000'}}><RemoteInputQr value={qr()} onError={message=>{setFailure(true);props.onError(message);}}/></View>
   </Show>
   <Show when={started()}>
    <Text class="absolute left-[14] right-[14] text-xs leading-[14] text-center" style={{insetT:contentTop()+(state()?25:128),textColor:completed()?transition()>.5?'#1976d2':'#64b5f6':foreground(),opacity:completed()?1:.7}}>{completed()?'已同步至手机端':hintLines().join('\n')}</Text>
-   <Show when={state()||completed()}><View onPress={props.onDismiss} focusable class="absolute w-[200] h-[48] rounded-[47] items-center justify-center active:scale-96" style={{insetL:(props.width-200)/2,insetT:buttonTop(),bgColor:transition()>.5?'#e0e0e0':'#2c2c2c'}}><Text class="text-[17px]" style={{textColor:foreground()}}>关闭</Text></View></Show>
+   <Show when={state()||completed()}><View onPress={props.onDismiss} focusable class="absolute h-[48] rounded-[47] items-center justify-center active:scale-96" style={{insetL:(props.width-closeWidth())/2,width:closeWidth(),insetT:buttonTop(),bgColor:transition()>.5?'#e0e0e0':'#2c2c2c'}}><Text class="text-[17px]" style={{textColor:foreground()}}>关闭</Text></View></Show>
   </Show>
   <View onPress={()=>setDownload(true)} focusable class="absolute left-[14] right-[14] items-center justify-center" style={{insetT:linkTop(),height:downloadLines().length*14}}><Text class="text-xs leading-[14] text-center" style={{textColor:foreground(),opacity:.8}}>{downloadLines().join('\n')}</Text></View>
   <Show when={download()}><DownloadPhoneAppDialog width={props.width} height={props.height} operation={title} onDismiss={()=>setDownload(false)} onError={props.onError}/></Show>

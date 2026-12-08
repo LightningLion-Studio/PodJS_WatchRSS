@@ -12,6 +12,7 @@ import { createGesture } from "@pocketjs/framework/gesture";
 import {managedCache} from "../cache/host.ts";
 import {prefetchInlineImages} from "../cache/prefetch.ts";
 import {useReaderTitle} from "./reader-title.ts";
+import {headerAlignment,headerTitleMaxWidth,listVerticalPadding} from "./responsive-layout.ts";
 import {useReaderFonts} from "./reader-fonts.ts";
 import {SystemTextLine} from "@podjs/framework/text";
 import {systemTextOptions,requiresReaderSystemText} from "../reader/system-text.ts";
@@ -195,11 +196,11 @@ function ReaderScreenImpl(props:{
   const [nativeTitle,setNativeTitle]=createSignal<NativeBlockLayouts>(new Map());
   const layOutTitle=createContentLayouter((text,slot)=>getOps().measureText(text,slot),undefined,getFontMetrics);
   createEffect(()=>{
-    const block=titleBlock(),width=Math.min(chromeWidth()-28,190),size=props.fontSize,preset=props.preset;
+    const metrics=getDisplayMetrics();
+    const block=titleBlock(),width=headerTitleMaxWidth(chromeWidth()-28,metrics),size=props.fontSize,preset=props.preset;
     setNativeTitle(new Map());
     if(!hasCapability("text.layout"))return;
-    const metrics=getDisplayMetrics();
-    const task=requestReaderLayout([block],width,size,metrics.physicalWidth/metrics.logicalWidth,preset,args=>textLayout.layout(args),setNativeTitle,error=>logConsole.warn("Reader title layout",String(error)),fonts());
+    const task=requestReaderLayout([block],width,size,metrics.physicalWidth/metrics.logicalWidth,preset,args=>{args.align=headerAlignment(metrics).textAlign;return textLayout.layout(args);},setNativeTitle,error=>logConsole.warn("Reader title layout",String(error)),fonts());
     onCleanup(()=>task.cancel());
   });
   const titleLayout=createMemo(()=>layOutTitle([titleBlock()],chromeWidth()-28,props.fontSize,{},props.preset,nativeTitle()));
@@ -258,11 +259,12 @@ function ReaderScreenImpl(props:{
     </View></Show>,
   };
   const titleHeader=createMemo<ScrollEntry[]>(()=>{
-    const entry:ScrollEntry={height:titleLayout().height,render:()=> <View onPress={()=>handle()?.tap()} class="absolute inset-0">{titleRects().map(rect=><View debugName="SpeechTitleHighlight" class="absolute" style={{insetL:rect.left,insetT:rect.top,width:rect.width,height:rect.height,bgColor:highlightColor()}}/>)}{titleRows().map(row=><View class="absolute left-[0] right-[0]" style={{insetT:row.top,height:row.lineHeight}}>{requiresReaderSystemText(row.text,props.preset,"title")&&hasCapability("text.raster")?<SystemTextLine pixelScale={getDisplayMetrics().physicalWidth/getDisplayMetrics().logicalWidth} options={systemTextOptions({...row,textAlign:1},"title",props.fontSize,chromeWidth()-28,getDisplayMetrics().physicalWidth/getDisplayMetrics().logicalWidth,props.preset,getFontMetrics(row.fontSlot),fonts())} onCarets={positions=>setTitleCarets(previous=>{const next=new Map(previous);if(positions)next.set(row,positions);else next.delete(row);return next;})} fallback={<Text class="absolute text-center text-lg font-bold" style={{insetL:0,insetT:row.textOffsetY??0,width:(chromeWidth()-28)/row.scale,fontSlot:row.fontSlot,scale:row.scale,originX:-.5,originY:-.5,lineHeight:row.lineHeight/row.scale,textColor:row.color}}>{row.text}</Text>}/>:<Text class="absolute text-center text-lg font-bold" style={{insetL:0,insetT:row.textOffsetY??0,width:(chromeWidth()-28)/row.scale,fontSlot:row.fontSlot,scale:row.scale,originX:-.5,originY:-.5,lineHeight:row.lineHeight/row.scale,textColor:row.color}}>{row.text}</Text>}</View>)}</View>};
+    const align=headerAlignment();
+    const entry:ScrollEntry={height:titleLayout().height,render:()=> <View onPress={()=>handle()?.tap()} class="absolute inset-0">{titleRects().map(rect=><View debugName="SpeechTitleHighlight" class="absolute" style={{insetL:rect.left,insetT:rect.top,width:rect.width,height:rect.height,bgColor:highlightColor()}}/>)}{titleRows().map(row=><View class="absolute left-[0] right-[0]" style={{insetT:row.top,height:row.lineHeight}}>{requiresReaderSystemText(row.text,props.preset,"title")&&hasCapability("text.raster")?<SystemTextLine pixelScale={getDisplayMetrics().physicalWidth/getDisplayMetrics().logicalWidth} options={systemTextOptions({...row,textAlign:align.numericAlign},"title",props.fontSize,chromeWidth()-28,getDisplayMetrics().physicalWidth/getDisplayMetrics().logicalWidth,props.preset,getFontMetrics(row.fontSlot),fonts())} onCarets={positions=>setTitleCarets(previous=>{const next=new Map(previous);if(positions)next.set(row,positions);else next.delete(row);return next;})} fallback={<Text class={align.round ? "absolute text-center text-lg font-bold" : "absolute text-left text-lg font-bold"} style={{insetL:0,insetT:row.textOffsetY??0,width:(chromeWidth()-28)/row.scale,fontSlot:row.fontSlot,scale:row.scale,originX:-.5,originY:-.5,lineHeight:row.lineHeight/row.scale,textColor:row.color}}>{row.text}</Text>}/>:<Text class={align.round ? "absolute text-center text-lg font-bold" : "absolute text-left text-lg font-bold"} style={{insetL:0,insetT:row.textOffsetY??0,width:(chromeWidth()-28)/row.scale,fontSlot:row.fontSlot,scale:row.scale,originX:-.5,originY:-.5,lineHeight:row.lineHeight/row.scale,textColor:row.color}}>{row.text}</Text>}</View>)}</View>};
     return props.pageMode?titleRows().map(row=>({height:row.height,render:()=> <View class="absolute inset-0 overflow-hidden"><View class="absolute left-[0] right-[0]" style={{insetT:-row.top,height:entry.height}}>{entry.render()}</View></View>})):[entry];
   });
   const header=createMemo<ScrollEntry[]>(()=>[
-   spacer(22),
+   spacer(listVerticalPadding(22,10)),
    ...titleHeader(),
    ...(!novel()&&(!imported()||props.llmEnabled)?[spacer(6),actionRow]:[]),
    ...(!novel()&&props.llmEnabled&&expanded()?[

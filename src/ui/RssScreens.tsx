@@ -10,6 +10,7 @@ import { Image, Text, View } from "@pocketjs/framework/components";
 import type { Scroller } from "@pocketjs/framework/kinetics";
 import { ScrollEntries, type ScrollEntry, type IndexedScrollEntries } from "./ScrollEntries.tsx";
 import { SwipeCard } from "./SwipeCard.tsx";
+import { headerAlignment, headerOffsetX, headerTitleMaxWidth, listVerticalPadding, responsivePillWidth } from "./responsive-layout.ts";
 import {createFeedCardLayouts, type FeedCardGeometry} from "./feed-card-layout.ts";
 import {createFontGeometryRevision} from "@podjs/framework/font-geometry";
 import {onMemoryTrim} from "@podjs/framework/memory";
@@ -51,13 +52,20 @@ export function RssFeedScreen(props:{width:number;height:number;title:string;act
   const INFO_ADVANCE=18.5,INFO_BOX=19.2;
   // watchTitleLines drops spaces in CJK titles, so the hint is measured as its own unit ("ⓘ" = space + icon).
   const titleMeasure=(text:string)=>text.endsWith("ⓘ")?measureFor(21)(text.slice(0,-1).trimEnd())+INFO_ADVANCE:measureFor(21)(text);
+  const align = headerAlignment();
   const fontRevision=createFontGeometryRevision([1,19,23]);
-  const header=createMemo(()=>{fontRevision();return watchTitleLines(props.onInfo?`${props.title}ⓘ`:props.title,props.width-36,titleMeasure,150,190,props.onInfo?"ⓘ":undefined,2);});
+  const header=createMemo(()=>{
+    fontRevision();
+    const contentWidth = props.width - 36;
+    const maxW = headerTitleMaxWidth(contentWidth);
+    const preferredW = align.round ? Math.min(150, maxW) : maxW;
+    return watchTitleLines(props.onInfo?`${props.title}ⓘ`:props.title,contentWidth,titleMeasure,preferredW,maxW,props.onInfo?"ⓘ":undefined,2);
+  });
   const headerText=(line:string)=>line.endsWith("ⓘ")?line.slice(0,-1).trimEnd():line;
   const entries=createMemo<ScrollEntry[]>(()=>[
-    {height:18+header().length*27+16,render:()=> <View onPress={()=>{if(openSwipeId())setOpenSwipeId(null);else props.onInfo?.();}} focusable={!!props.onInfo} class="absolute inset-0 items-center"><For each={header()}>{(line,index)=>{const text=headerText(line),icon=line.endsWith("ⓘ"),width=()=>measureFor(21)(text)+(icon?INFO_ADVANCE:0),left=()=>(props.width-36-width())/2;
+    {height:18+header().length*27+16,render:()=> <View onPress={()=>{if(openSwipeId())setOpenSwipeId(null);else props.onInfo?.();}} focusable={!!props.onInfo} class={align.round ? "absolute inset-0 items-center" : "absolute inset-0 items-start"}><For each={header()}>{(line,index)=>{const text=headerText(line),icon=line.endsWith("ⓘ"),width=()=>measureFor(21)(text)+(icon?INFO_ADVANCE:0),left=()=>headerOffsetX(props.width-36,width());
         return icon?<><Text class="absolute top-[0] text-[21px] leading-[27] text-[#f5f5f5]" style={{insetL:left(),insetT:9.5+index()*27}}>{text}</Text><Image src="../assets/icons/info-hint.svg" class="absolute w-[18.6] h-[18.6]" style={{insetL:left()+measureFor(21)(text)-0.6,insetT:9.5+index()*27+4.65}}/></>
-          :<Text class="absolute left-[0] right-[0] text-[21px] leading-[27] text-center text-[#f5f5f5]" style={{insetT:9.5+index()*27}}>{text}</Text>;}}</For><Text class="absolute left-[0] right-[0] text-[9px] leading-[12] text-center text-[#b6b6b6]" style={{insetT:11+header().length*27}}>{props.refreshing?"正在刷新中...":"下拉刷新"}</Text></View>},
+          :<Text class={align.round ? "absolute left-[0] right-[0] text-[21px] leading-[27] text-center text-[#f5f5f5]" : "absolute left-[0] right-[0] text-[21px] leading-[27] text-left text-[#f5f5f5]"} style={{insetT:9.5+index()*27}}>{text}</Text>;}}</For><Text class={align.round ? "absolute left-[0] right-[0] text-[9px] leading-[12] text-center text-[#b6b6b6]" : "absolute left-[0] right-[0] text-[9px] leading-[12] text-left text-[#b6b6b6]"} style={{insetT:11+header().length*27}}>{props.refreshing?"正在刷新中...":"下拉刷新"}</Text></View>},
     ...(props.leading??[]),
   ]);
   type ArticleRowData = {article: Article; geometry: FeedCardGeometry; imageUrl: Article["imageUrl"]};
@@ -128,6 +136,6 @@ export function RssActionsScreen(props:{width:number;height:number;article:Artic
     {label:"分享",act:props.onShare,enabled:!props.busy&&shareActionEnabled(props.article.title,props.article.link,!!props.systemShare)},
     ...(isDeletableLocalContentChannel(props.channelUrl)?[{label:"删除",act:()=>setConfirm(true),enabled:!props.busy}]:[]),
     {label:"取消",act:props.onBack,enabled:!props.busy}
-  ].map(item=>({height:48,render:()=> <View onPress={item.enabled?item.act:undefined} focusable={item.enabled} class="absolute top-[0] h-[48] rounded-[47] bg-[#2a2a2a] items-center justify-center active:scale-96" style={{width:Math.min(160,props.width-44),insetL:Math.max(0,(props.width-44-160)/2)}}><Text class={item.enabled?"text-[17px] leading-[23] text-[#f5f5f5]":"text-[17px] leading-[23] text-[#939393]"}>{item.label}</Text></View>}));
-  return <><ScrollEntries height={props.height} entries={entries()} padding={22} verticalPadding={22} gap={8} inputActive={()=>!confirm()&&!props.busy} ref={value=>props.ref?.({...value,goBack})}/><Show when={confirm()}><DeleteConfirmDialog width={props.width} height={props.height} title="删除内容" message="删除后会从本机和下次同步中移除此内容" busy={props.busy} onCancel={()=>setConfirm(false)} onConfirm={props.onDelete}/></Show></>;
+  ].map(item=>{const pill=responsivePillWidth(props.width-44,160,240);return {height:48,render:()=> <View onPress={item.enabled?item.act:undefined} focusable={item.enabled} class="absolute top-[0] h-[48] rounded-[47] bg-[#2a2a2a] items-center justify-center active:scale-96" style={{width:pill,insetL:Math.max(0,(props.width-44-pill)/2)}}><Text class={item.enabled?"text-[17px] leading-[23] text-[#f5f5f5]":"text-[17px] leading-[23] text-[#939393]"}>{item.label}</Text></View>};});
+  return <><ScrollEntries height={props.height} entries={entries()} padding={22} verticalPadding={listVerticalPadding(22,10)} gap={8} inputActive={()=>!confirm()&&!props.busy} ref={value=>props.ref?.({...value,goBack})}/><Show when={confirm()}><DeleteConfirmDialog width={props.width} height={props.height} title="删除内容" message="删除后会从本机和下次同步中移除此内容" busy={props.busy} onCancel={()=>setConfirm(false)} onConfirm={props.onDelete}/></Show></>;
 }

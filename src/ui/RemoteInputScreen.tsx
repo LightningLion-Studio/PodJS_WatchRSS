@@ -10,6 +10,7 @@ import {remoteInputQrContent} from '../remote-input/http.ts';
 import {QRCode} from './QRCode.tsx';
 import {DownloadPhoneAppDialog} from './DownloadPhoneAppDialog.tsx';
 import {watchUiLines} from './text-layout.ts';
+import {headerAlignment,rasterPixelSize} from './responsive-layout.ts';
 
 /** Both pairing pages wait three seconds before their one-second color transition. */
 export function useInputQrTransition(active:()=>boolean){
@@ -35,7 +36,7 @@ export function useInputQrTransition(active:()=>boolean){
 }
 
 export function RemoteInputQr(props:{value:string;onError?:(message:string)=>void}){
- return <View class="relative w-[120] h-[120] bg-black"><View class="absolute left-[6] top-[6] w-[108] h-[108]"><QRCode value={props.value} size={108} nativeWatch onError={props.onError}/></View></View>;
+ return <View class="relative w-[120] h-[120] bg-black"><View class="absolute left-[6] top-[6] w-[108] h-[108]"><QRCode value={props.value} size={108} pixelSize={rasterPixelSize(108)} nativeWatch onError={props.onError}/></View></View>;
 }
 export function RemoteInputScreen(props:{exportMode?:HttpExportMode;width:number;height:number;active:()=>boolean;onUrl:(url:string)=>void;onDismiss:()=>void;onError:(message:string)=>void;ref?:(value:{onRootBack:()=>boolean})=>void}){
  const [endpoint,setEndpoint]=createSignal<{port:number;addresses:string[]}>();
@@ -58,8 +59,10 @@ export function RemoteInputScreen(props:{exportMode?:HttpExportMode;width:number
  const top=()=>Math.max(10,(props.height-height())/2);
  const contentTop=()=>top()+38;
  const linkTop=()=>top()+height()-downloadHint().length*14;
+ const align=headerAlignment();
+ const closeWidth=()=>Math.min(200,props.width-28);
  return <View class="absolute inset-0" style={{bgColor:background()}}>
-  <Text class="absolute left-[14] right-[14] text-[21px] leading-[26] text-center" style={{insetT:top(),textColor:foreground()}}>{title()}</Text>
+  <Text class={align.round ? "absolute left-[18] right-[18] text-[21px] leading-[26] text-center" : "absolute left-[18] right-[18] text-[21px] leading-[26] text-left"} style={{insetT:top(),textColor:foreground()}}>{title()}</Text>
   <Show when={state()} fallback={<View class="absolute" style={{insetL:(props.width-120)/2,insetT:contentTop(),width:120,height:120,bgColor:'#000000'}}><RemoteInputQr value={qr()} onError={setFailure}/></View>}>
    <Text class="absolute left-[14] right-[14] text-sm leading-[17] text-center" style={{insetT:contentTop(),textColor:unavailable()?'#b00020':foreground(),opacity:unavailable()?1:.7}}>{state()}</Text>
   </Show>
@@ -68,7 +71,7 @@ export function RemoteInputScreen(props:{exportMode?:HttpExportMode;width:number
    <Text class="absolute left-[14] right-[14] text-xs leading-[14] text-center" style={{insetT:contentTop()+(state()?25:128),textColor:foreground(),opacity:.7}}>{hint().join('\n')}</Text>
    </Show>
    <Show when={synced()&&!state()}><Text class="absolute left-[14] right-[14] text-sm leading-[17] text-center" style={{insetT:contentTop()+128,textColor:transition()>.5?'#1976d2':'#64b5f6'}}>已同步至手机端</Text></Show>
-   <Show when={state()||synced()}><View onPress={props.onDismiss} focusable class="absolute w-[200] h-[48] rounded-[47] items-center justify-center active:scale-96" style={{insetL:(props.width-200)/2,insetT:contentTop()+(state()?25+hint().length*14+12:128+17+12),bgColor:transition()>.5?'#e0e0e0':'#2c2c2c'}}><Text class="text-[17px]" style={{textColor:foreground()}}>关闭</Text></View></Show>
+   <Show when={state()||synced()}><View onPress={props.onDismiss} focusable class="absolute h-[48] rounded-[47] items-center justify-center active:scale-96" style={{insetL:(props.width-closeWidth())/2,width:closeWidth(),insetT:contentTop()+(state()?25+hint().length*14+12:128+17+12),bgColor:transition()>.5?'#e0e0e0':'#2c2c2c'}}><Text class="text-[17px]" style={{textColor:foreground()}}>关闭</Text></View></Show>
   </Show>
   <View onPress={()=>setDownload(true)} focusable class="absolute left-[14] right-[14] items-center justify-center" style={{insetT:linkTop(),height:downloadHint().length*14}}><Text class="text-xs leading-[14] text-center" style={{textColor:foreground(),opacity:.8}}>{downloadHint().join("\n")}</Text></View>
   <Show when={download()}><DownloadPhoneAppDialog width={props.width} height={props.height} operation={title()} onDismiss={()=>setDownload(false)} onError={props.onError}/></Show>

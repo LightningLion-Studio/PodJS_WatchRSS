@@ -5,6 +5,7 @@ import {createEffect, createMemo, createSignal, onCleanup, Show} from 'solid-js'
 import {accountCloudLines,type AccountStatusSnapshot} from '../account/status.ts';
 import {DownloadPhoneAppDialog} from './DownloadPhoneAppDialog.tsx';
 import {ScrollEntries, type ScrollEntry} from './ScrollEntries.tsx';
+import {headerAlignment} from './responsive-layout.ts';
 import {watchUiLines} from './text-layout.ts';
 import {platformCardEntry,platformNoticeEntry} from './PlatformNotice.tsx';
 import {accessBoundary,platformNotice} from '../announcement/platform.ts';
@@ -45,8 +46,9 @@ export function AccountStatusScreen(props: {
       width: props.width - 56, measure: text => getOps().measureText(text, 22),
     });
     const promptHeight = Math.max(52, prompt.length * 21 + 16);
+    const align = headerAlignment();
     const rows: ScrollEntry[] = [
-      {height:26,render:()=><Text class="absolute inset-0 text-[21px] leading-[26] text-center text-[#f5f5f5]">账号</Text>},
+      {height:26,render:()=><Text class={align.round ? "absolute inset-0 text-[21px] leading-[26] text-center text-[#f5f5f5]" : "absolute inset-0 text-[21px] leading-[26] text-left text-[#f5f5f5]"}>账号</Text>},
       {height:4,render:()=>null},
       platformNoticeEntry(props.width - 36, platformNotice('哔哩哔哩', true)),
       platformNoticeEntry(props.width - 36, platformNotice('抖音', true)),

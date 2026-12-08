@@ -7,9 +7,9 @@ import {managedCache} from "../cache/host.ts";
 import {advancedCacheRows} from "./advanced-cache-settings.tsx";
 import { mediaVolumeSettingsRows } from "./media-volume-settings.tsx";
 import {getOps} from "@pocketjs/framework/host";
-import {getDisplayMetrics} from "@podjs/framework/watch";
 import {watchUiLines} from "./text-layout.ts";
 import { WatchSwitch } from "./AutoScrollSettingsScreen.tsx";
+import { WATCH_SWITCH_HEIGHT, WATCH_SWITCH_WIDTH, headerAlignment } from "./responsive-layout.ts";
 import { SUMMARY_PRESETS } from "../llm/summary.ts";
 import { Text, View } from "@pocketjs/framework/components";
 import { createMemo, createSignal, createEffect, onCleanup } from "solid-js";
@@ -37,15 +37,15 @@ const stepper = (label:string,value:string,detail:string,width:number,dec:()=>vo
  <Text class="absolute right-[38] top-[18] w-[30] text-center text-xs text-white">{value}</Text>
  <View onPress={inc} focusable class="absolute right-[10] top-[14] h-[24] w-[24] rounded-full bg-[#45454a] items-center justify-center active:scale-96"><Text class="text-lg text-white">＋</Text></View>
  </View><Text class="absolute left-[10] top-[56] text-xs leading-[14] text-[#b6b6b6]">{detail}</Text></View>}];
-const heading=(text:string):ScrollEntry=>({height:34,render:()=> <View class="absolute inset-0 items-center justify-center"><Text class="text-[21px] leading-[26] text-[#f5f5f5]">{text}</Text></View>});
+const heading=(text:string):ScrollEntry=>({height:34,render:()=> <View class={headerAlignment().round ? "absolute inset-0 items-center justify-center" : "absolute inset-0 items-start justify-center"}><Text class="text-[21px] leading-[26] text-[#f5f5f5]">{text}</Text></View>});
 function aiRows(props:Props,width:number):ScrollEntry[] {
  const entry=(label:string,detail:string,value:string,route:"llm-preset"|"llm-usage"):ScrollEntry[]=>{
   const lines=watchUiLines(detail,{width:width-10,measure:t=>getOps().measureText(t,0)}),open=()=>props.onNavigate(route);
   return describedRows(width,{height:52,render:()=> <View onPress={open} focusable class="absolute left-[0] right-[0] top-[0] h-[52] rounded-[47] bg-[#2a2a2a] active:scale-96"><Text class="absolute left-[10] top-[15.5] text-[17px] leading-[21] text-[#f5f5f5]">{label}</Text>{route==="llm-preset"?<Text class="absolute right-[10] top-[19] text-xs leading-[14] text-[#b6b6b6]">{value}</Text>:<View onPress={open} focusable class="absolute right-[10] top-[16] w-[20] h-[20] rounded-full overflow-hidden bg-[#444444] active:scale-96"><Text class="absolute left-[0] top-[-11] w-[20] text-[17px] leading-[21] text-center text-[#f5f5f5]">{"进\n入"}</Text></View>}</View>},[lines]);
  };
  const toggle=(label:string,detail:string,key:"llmEnabled"|"llmAutoSummarize"|"llmShowTokenUsage"):ScrollEntry[]=>{
-  const density=getDisplayMetrics().density,lines=watchUiLines(detail,{width:width-10,measure:t=>getOps().measureText(t,0)}),labelLines=watchUiLines(label,{width:width-25-60/density,measure:t=>getOps().measureText(t,22)}),pillHeight=Math.max(52,16+labelLines.length*21);
-  return describedRows(width,{height:pillHeight,render:()=> <View class="absolute left-[0] right-[0] top-[0] rounded-[47] bg-[#2a2a2a]" style={{height:pillHeight}}><Text class="absolute left-[10] text-[17px] leading-[21] text-[#f5f5f5]" style={{insetT:(pillHeight-labelLines.length*21)/2,width:width-25-60/density}}>{labelLines.join("\n")}</Text><View class="absolute right-[15]" style={{insetT:(pillHeight-35/density)/2}}><WatchSwitch checked={props.state[key]} onChange={()=>props.onChange({[key]:!props.state[key]})}/></View></View>},[lines]);
+  const lines=watchUiLines(detail,{width:width-10,measure:t=>getOps().measureText(t,0)}),labelWidth=width-25-WATCH_SWITCH_WIDTH,labelLines=watchUiLines(label,{width:labelWidth,measure:t=>getOps().measureText(t,22)}),pillHeight=Math.max(52,16+labelLines.length*21);
+  return describedRows(width,{height:pillHeight,render:()=> <View class="absolute left-[0] right-[0] top-[0] rounded-[47] bg-[#2a2a2a]" style={{height:pillHeight}}><Text class="absolute left-[10] text-[17px] leading-[21] text-[#f5f5f5]" style={{insetT:(pillHeight-labelLines.length*21)/2,width:labelWidth}}>{labelLines.join("\n")}</Text><View class="absolute right-[15]" style={{insetT:(pillHeight-WATCH_SWITCH_HEIGHT)/2}}><WatchSwitch checked={props.state[key]} onChange={()=>props.onChange({[key]:!props.state[key]})}/></View></View>},[lines]);
  };
  return [...toggle("AI 总结功能","在 RSS 文章详情页显示 AI 总结按钮","llmEnabled"),...(props.state.llmEnabled?[
  {height:0,render:()=> <View/>},...toggle("进入详情自动开始总结",props.state.llmAutoSummarize?"进入文章时自动在顶部显示总结":"详情页顶部显示总结按钮，手动触发","llmAutoSummarize"),
@@ -59,10 +59,10 @@ export function settingsFooterEntry(onPress:()=>void):ScrollEntry {
 }
 export function systemShareRows(props:Props,width:number):ScrollEntry[] {
  if(!props.systemShareSupported)return [];
- const density=getDisplayMetrics().density,labelWidth=width-25-60/density;
+ const labelWidth=width-25-WATCH_SWITCH_WIDTH;
  const lines=watchUiLines("使用系统分享方式",{width:labelWidth,measure:t=>getOps().measureText(t,22)}),height=Math.max(52,16+lines.length*21);
  const descriptions=[props.state.shareUseSystem?"当前：系统分享":"当前：二维码分享","开启后直接调用系统分享面板；关闭后显示二维码供扫码分享","便于配合其他第三方应用使用"].map(text=>watchUiLines(text,{width:width-10,measure:t=>getOps().measureText(t,0)}));
- return describedRows(width,{height,render:()=> <View class="absolute left-[0] right-[0] top-[0] rounded-[47] bg-[#2a2a2a]" style={{height}}><Text class="absolute left-[10] text-[17px] leading-[21] text-[#f5f5f5]" style={{width:labelWidth,insetT:(height-lines.length*21)/2}}>{lines.join("\n")}</Text><View class="absolute right-[15]" style={{insetT:(height-35/density)/2}}><WatchSwitch checked={props.state.shareUseSystem} onChange={()=>props.onChange({shareUseSystem:!props.state.shareUseSystem})}/></View></View>},descriptions);
+ return describedRows(width,{height,render:()=> <View class="absolute left-[0] right-[0] top-[0] rounded-[47] bg-[#2a2a2a]" style={{height}}><Text class="absolute left-[10] text-[17px] leading-[21] text-[#f5f5f5]" style={{width:labelWidth,insetT:(height-lines.length*21)/2}}>{lines.join("\n")}</Text><View class="absolute right-[15]" style={{insetT:(height-WATCH_SWITCH_HEIGHT)/2}}><WatchSwitch checked={props.state.shareUseSystem} onChange={()=>props.onChange({shareUseSystem:!props.state.shareUseSystem})}/></View></View>},descriptions);
 }
 export function AdvancedSettingsScreen(props: Props) {
  const width=props.width-36,[usage,setUsage]=createSignal<number>();

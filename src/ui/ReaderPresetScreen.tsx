@@ -11,6 +11,7 @@ import { watchUiLines } from "./text-layout.ts";
 import { cardSlices } from "./round-rows.tsx";
 import { ScrollEntries, type ScrollEntry } from "./ScrollEntries.tsx";
 import { DownloadPhoneAppDialog } from "./DownloadPhoneAppDialog.tsx";
+import { headerAlignment, listVerticalPadding } from "./responsive-layout.ts";
 import type { Scroller } from "@pocketjs/framework/kinetics";
 import type { ReaderPreset } from "../reader/preset.ts";
 import { useReaderBackgrounds } from "./ReaderBackground.tsx";
@@ -71,11 +72,13 @@ export function ReaderPresetScreen(props: ReaderPresetScreenProps) {
   const outlined = (label: string, press: () => void, top = 0) => <View onPress={press} focusable class="absolute left-[0] right-[0] h-[40] rounded-[20] active:scale-96" style={{ insetT: top, borderWidth: 1, borderColor: "#2c3135" }}>
     <Text class="absolute left-[12] right-[12] top-[11.5] text-sm leading-[17] text-center text-[#ff6026]">{label}</Text>
   </View>;
+  const align = headerAlignment();
+  const topPad = listVerticalPadding(26, 10);
   const entries = createMemo<ScrollEntry[]>(() => {
     const explanation = lines("手表端只选择手机同步的预设，不提供新建或编辑。");
     const prompt = lines("下载手机端App以完成同步阅读器预设", width - 20, 22);
     const rows: ScrollEntry[] = [
-      { height: 28, render: () => <Text class="absolute inset-0 text-[23px] leading-[28] text-center text-[#f5f5f5]">阅读器预设</Text> },
+      { height: 28, render: () => <Text class={align.round ? "absolute inset-0 text-[23px] leading-[28] text-center text-[#f5f5f5]" : "absolute inset-0 text-[23px] leading-[28] text-left text-[#f5f5f5]"}>阅读器预设</Text> },
       { height: explanation.length * 14 - 1, render: () => <Text class="absolute inset-0 text-xs leading-[14] text-[#f5f5f5]">{explanation.join("\n")}</Text> },
       { height: Math.max(52, prompt.length * 21 + 15), render: () => <View onPress={() => setDownload(true)} focusable class="absolute inset-0 rounded-[47] bg-[#2a2a2a] active:scale-96"><Text class="absolute left-[10] right-[10] top-[8] text-[17px] leading-[21] text-[#f5f5f5]">{prompt.join("\n")}</Text></View> },
       { height: 17, render: () => <Text class="absolute inset-0 text-sm leading-[17] text-[#f5f5f5]">当前：{active().name}</Text> },
@@ -88,10 +91,13 @@ export function ReaderPresetScreen(props: ReaderPresetScreenProps) {
       const fixed = schedule().mode === "FIXED_TIME";
       // Rule header and its controls are two slices of one card so each fits the round screen.
       rows.push(...cardSlices([
-        { height: 85, render: () => <>
+        { height: 85, render: () => {
+          const half = Math.max(40, (width - 24) / 2);
+          return <>
         <Text class="absolute left-[10] right-[10] top-[10] text-sm leading-[17] text-[#f5f5f5]">自动切换规则</Text>
-        {(["FIXED_TIME", "SUNRISE_SUNSET"] as const).map((mode, index) => <View onPress={() => { if (mode === "SUNRISE_SUNSET" && (schedule().latitude === null || schedule().longitude === null)) void updateLocation(); else props.onSchedule({ mode }); }} focusable class="absolute top-[43] h-[32] rounded-[8] items-center justify-center active:scale-96" style={{ insetL: 10 + index * 92, width: index ? width - 112 : 88, bgColor: schedule().mode === mode ? "#2a2a2a" : "#23272a", borderWidth: schedule().mode === mode ? 0 : 1, borderColor: "#2c3135" }}><Text class="absolute left-[16] right-[16] text-sm leading-[17] text-[#f5f5f5]">{index ? lines("日出日落", width - 144, 1).join("\n") : "固定时间"}</Text></View>)}
-        </> },
+        {(["FIXED_TIME", "SUNRISE_SUNSET"] as const).map((mode, index) => <View onPress={() => { if (mode === "SUNRISE_SUNSET" && (schedule().latitude === null || schedule().longitude === null)) void updateLocation(); else props.onSchedule({ mode }); }} focusable class="absolute top-[43] h-[32] rounded-[8] items-center justify-center active:scale-96" style={{ insetL: 10 + index * (half + 4), width: half, bgColor: schedule().mode === mode ? "#2a2a2a" : "#23272a", borderWidth: schedule().mode === mode ? 0 : 1, borderColor: "#2c3135" }}><Text class="absolute left-[8] right-[8] text-center text-sm leading-[17] text-[#f5f5f5]">{index ? lines("日出日落", Math.max(24, half - 16), 1).join("\n") : "固定时间"}</Text></View>)}
+        </>;
+        } },
         fixed
           ? { height: 120, bounds: { x: 10, y: 10, width: width - 20, height: 96 }, render: () => <View class="absolute left-[10] right-[10] top-[10] h-[96]">{outlined(`浅色开始  ${formatScheduleMinutes(schedule().lightStartMinutes)}`, () => void pickTime("lightStartMinutes"))}{outlined(`深色开始  ${formatScheduleMinutes(schedule().darkStartMinutes)}`, () => void pickTime("darkStartMinutes"), 56)}</View> }
           : { height: 72 + solarLines.length * 14, bounds: { x: 10, y: 6, width: width - 20, height: 52 + solarLines.length * 14 }, render: () => <>
@@ -101,7 +107,7 @@ export function ReaderPresetScreen(props: ReaderPresetScreenProps) {
       ], 10, "#23272a"));
     }
     for (const kind of ["light", "dark"] as const) {
-      const rowTop = 26 + rows.reduce((total, row) => total + row.height + 10, 0);
+      const rowTop = topPad + rows.reduce((total, row) => total + row.height + 10, 0);
       const selectedName = () => kind === "dark" && props.state.selection.darkFollowsLight ? "跟随浅色" : presets().find(preset => preset.id === (kind === "light" ? props.state.selection.lightPresetId : props.state.selection.darkPresetId))?.name ?? "请选择";
       rows.push({ height: 69, render: () => <View class="absolute inset-0">
         <Text class="absolute left-[0] top-[0] text-sm leading-[17] text-[#f5f5f5]">{kind === "light" ? "浅色预设" : "深色预设"}</Text>
@@ -123,7 +129,7 @@ export function ReaderPresetScreen(props: ReaderPresetScreenProps) {
   };
   const menuWidth = () => Math.min(props.width - 36, Math.max(112, ...menuItems().map(item => { const font = item.preset ? presetContentFont(item.preset, "body") : contentFont(14, "body"); return getOps().measureText(item.name, font.fontSlot) * font.scale + (item.id === null ? 24 : 40); })));
   return <View class="absolute inset-0 bg-black">
-    <ScrollEntries height={props.height} entries={entries()} padding={18} verticalPadding={26} gap={10} inputActive={() => props.active() && !download() && !menu()} ref={value => { scroller = value.scroller; roundStart = () => value.roundInsets().start; props.ref({ ...value, goBack }); }} />
+    <ScrollEntries height={props.height} entries={entries()} padding={18} verticalPadding={topPad} gap={10} inputActive={() => props.active() && !download() && !menu()} ref={value => { scroller = value.scroller; roundStart = () => value.roundInsets().start; props.ref({ ...value, goBack }); }} />
     <Show when={menu()}>{selection => { const box = () => menuBox(selection().top); return <View class="absolute inset-0">
       {/* Taps resolve to the nearest focusable, so the dismiss scrim is a focusable sibling behind the menu. */}
       <View class="absolute inset-0" focusable accessibilityRole="button" accessibilityLabel="关闭菜单" onPress={() => setMenu(undefined)}/>

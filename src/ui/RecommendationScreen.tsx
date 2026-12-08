@@ -4,14 +4,16 @@ import { createListHitSlop } from "@podjs/framework/list-hit-slop";
 import { ScrollEntries, type ScrollEntry } from "./ScrollEntries.tsx";
 import { recommendationGroups, type RecommendedChannel } from "../rss/recommendations.ts";
 import { layoutText } from "../reader/index.ts";
+import { headerAlignment } from "./responsive-layout.ts";
 export function wrapBody(text: string, width: number): string[] {
   return layoutText(text, { width, measure: value => Array.from(value).reduce((n,c) => n+(c.codePointAt(0)! > 255 ? 12 : 6),0) });
 }
 export function RecommendationScreen(props: {height:number; width:number; groupId?:string; onGroup:(id:string)=>void; onAdd:(channel:RecommendedChannel)=>void; ref?:(value:{scroller:Scroller})=>void}) {
   const padding = 18;
+  const align = headerAlignment();
   const group = () => recommendationGroups.find(g => g.id === props.groupId);
   const entries = ():ScrollEntry[] => [
-    {height:48,render:()=> <View class="absolute inset-0 items-center"><Text class="absolute left-[0] right-[0] text-center top-[4] text-[21px] leading-[26] text-[#f5f5f5]">RSS推荐</Text><Text class="absolute left-[0] right-[0] text-center top-[30] text-xs leading-[14] text-[#b6b6b6]">{group()?.name ?? "点击媒体查看频道"}</Text></View>},
+    {height:48,render:()=> <View class={align.round ? "absolute inset-0 items-center" : "absolute inset-0 items-start"}><Text class={align.round ? "absolute left-[0] right-[0] text-center top-[4] text-[21px] leading-[26] text-[#f5f5f5]" : "absolute left-[0] right-[0] text-left top-[4] text-[21px] leading-[26] text-[#f5f5f5]"}>RSS推荐</Text><Text class={align.round ? "absolute left-[0] right-[0] text-center top-[30] text-xs leading-[14] text-[#b6b6b6]" : "absolute left-[0] right-[0] text-left top-[30] text-xs leading-[14] text-[#b6b6b6]"}>{group()?.name ?? "点击媒体查看频道"}</Text></View>},
     ...(group() ? group()!.channels.map(channel => {
       const lines = wrapBody(channel.url, props.width-36-48).slice(0,2);
       const right = 6, size = 20, top = 20;

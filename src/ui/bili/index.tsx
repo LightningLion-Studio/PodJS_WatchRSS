@@ -19,6 +19,7 @@ import { layoutUiText } from "../../reader/line-break.ts";
 import { measuredLines } from "../../reader/measured-text.ts";
 import { getOps } from "@pocketjs/framework/host";
 import { ScrollEntries, type ScrollEntry } from "../ScrollEntries.tsx";
+import { headerAlignment, headerOffsetX } from "../responsive-layout.ts";
 import { platformCardEntry, platformNoticeEntry } from "../PlatformNotice.tsx";
 import { platformNotice, platformScope } from "../../announcement/platform.ts";
 import { RemoteImage } from "../RemoteImage.tsx";
@@ -87,8 +88,8 @@ function asyncData<S, T>(first: (() => S) | (() => Promise<T>), second?: (source
   return { value, loading, error, refetch: () => setRetry(value => value + 1) };
 }
 
-function titleEntry(label: string, summary?: string): ScrollEntry { return { height: summary ? 48 : 34, render: () => <View class="absolute inset-0"><Text class="absolute left-[0] right-[0] top-[0] text-[21px] leading-[26] text-[#f5f5f5] text-center">{label}</Text><Show when={summary}><Text class="absolute left-[0] right-[0] top-[28] text-[9px] leading-[17] text-[#aaa] text-center">{summary}</Text></Show></View> }; }
-function wrappedTitleEntry(label: string, width: number, summary?: string): ScrollEntry { const wrapped = lines(label, width - 44, 21); const titleHeight = wrapped.length * 25; return { height: titleHeight + (summary ? 18 : 4), render: () => <View class="absolute inset-0"><Text class="absolute left-[0] right-[0] top-[0] text-[21px] leading-[25] text-[#f5f5f5] text-center">{wrapped.join("\n")}</Text><Show when={summary}><Text style={{ insetT: titleHeight + 1 }} class="absolute left-[0] right-[0] text-[9px] leading-[17] text-[#aaa] text-center">{summary}</Text></Show></View> }; }
+function titleEntry(label: string, summary?: string): ScrollEntry { const align = headerAlignment(); return { height: summary ? 48 : 34, render: () => <View class="absolute inset-0"><Text class={align.round ? "absolute left-[0] right-[0] top-[0] text-[21px] leading-[26] text-[#f5f5f5] text-center" : "absolute left-[0] right-[0] top-[0] text-[21px] leading-[26] text-[#f5f5f5] text-left"}>{label}</Text><Show when={summary}><Text class={align.round ? "absolute left-[0] right-[0] top-[28] text-[9px] leading-[17] text-[#aaa] text-center" : "absolute left-[0] right-[0] top-[28] text-[9px] leading-[17] text-[#aaa] text-left"}>{summary}</Text></Show></View> }; }
+function wrappedTitleEntry(label: string, width: number, summary?: string): ScrollEntry { const align = headerAlignment(); const wrapped = lines(label, width - 44, 21); const titleHeight = wrapped.length * 25; return { height: titleHeight + (summary ? 18 : 4), render: () => <View class="absolute inset-0"><Text class={align.round ? "absolute left-[0] right-[0] top-[0] text-[21px] leading-[25] text-[#f5f5f5] text-center" : "absolute left-[0] right-[0] top-[0] text-[21px] leading-[25] text-[#f5f5f5] text-left"}>{wrapped.join("\n")}</Text><Show when={summary}><Text style={{ insetT: titleHeight + 1 }} class={align.round ? "absolute left-[0] right-[0] text-[9px] leading-[17] text-[#aaa] text-center" : "absolute left-[0] right-[0] text-[9px] leading-[17] text-[#aaa] text-left"}>{summary}</Text></Show></View> }; }
 function buttonEntry(label: string, onPress?: () => void, accent = false): ScrollEntry { return { height: 48, render: () => <View onPress={onPress} focusable={!!onPress} class={accent ? "absolute inset-0 rounded-[24] bg-[#fb7299] items-center justify-center active:scale-96" : "absolute inset-0 rounded-[24] bg-[#292929] items-center justify-center active:scale-96"}><Text class="text-[17px] leading-[21] text-white">{label}</Text></View> }; }
 function messageEntry(message: string, width: number): ScrollEntry { const wrapped = lines(message, width - 36); return { height: Math.max(42, wrapped.length * 18 + 18), render: () => <View class="absolute inset-0 rounded-[16] bg-[#1d1d1d] items-center justify-center"><Text class="absolute left-[12] right-[12] top-[9] text-[13px] leading-[18] text-[#bbb] text-center">{wrapped.join("\n")}</Text></View> }; }
 function rssFeedEntry(item: BiliItem, width: number, onPress: () => void): ScrollEntry {
@@ -159,13 +160,14 @@ function FeedScreen(props: BiliScreenProps) {
   });
   const entries = createMemo<ScrollEntry[]>(() => {
     const values = feed.state().items, loggedIn = authenticated(session.value());
+    const align = headerAlignment();
     // Native BiliFeedHeader: "哔哩哔哩 ⓘ" (19sp bold #BDBDBD hint) then 6dp gap and the 9sp login caption.
     const contentWidth = (props.width ?? 233) - 36, titleWidth = measureFor(21)("哔哩哔哩"), hintGap = 7, hintBox = 19.2;
-    const groupLeft = (contentWidth - (titleWidth + hintGap + 16)) / 2;
+    const groupLeft = headerOffsetX(contentWidth, titleWidth + hintGap + 16);
     return [{ height: 49, render: () => <View onPress={() => props.onNavigate({ name: "channel-info" })} focusable accessibilityRole="button" accessibilityLabel="哔哩哔哩频道信息" class="absolute inset-0">
       <Text style={{ insetL: groupLeft }} class="absolute top-[1] text-[21px] leading-[26] text-white">哔哩哔哩</Text>
       <Image src="../assets/icons/info-hint.svg" style={{ insetL: groupLeft + titleWidth + hintGap - 3.6, width: hintBox, height: hintBox }} class="absolute top-[3.9]" />
-      <Text class="absolute left-[0] right-[0] top-[32.5] text-[9px] leading-[17] text-[#b6b6b6] text-center">{loggedIn ? "已登录" : "未登录"}</Text>
+      <Text class={align.round ? "absolute left-[0] right-[0] top-[32.5] text-[9px] leading-[17] text-[#b6b6b6] text-center" : "absolute left-[0] right-[0] top-[32.5] text-[9px] leading-[17] text-[#b6b6b6] text-left"}>{loggedIn ? "已登录" : "未登录"}</Text>
     </View> } as ScrollEntry,
       platformNoticeEntry(contentWidth, platformNotice("哔哩哔哩", true)),
       ...(!session.loading() && !loggedIn ? [buttonEntry("登录", () => props.onNavigate({ name: "login" }), true)] : []),
@@ -269,10 +271,11 @@ function emptyStateEntry(title: string, subtitle: string, width: number): Scroll
 /** Native BiliListScreen: 21sp title + 9sp 下拉刷新 header, BiliFeedCard items 8dp apart, auto load-more near the end. */
 function BiliListPage(props: BiliScreenProps & { title: string; items: ScrollEntry[]; loading: boolean; error?: unknown; canLoadMore?: boolean; onRefresh: () => void; onMore?: () => void }) {
   const width = () => props.width ?? 233;
+  const align = headerAlignment();
   const entries = createMemo<ScrollEntry[]>(() => [
     { height: 48, render: () => <View class="absolute inset-0">
-      <Text class="absolute left-[0] right-[0] top-[0] text-[21px] leading-[25] text-center text-[#f5f5f5]">{props.title}</Text>
-      <Text class="absolute left-[0] right-[0] top-[31] text-[9px] leading-[17] text-center text-[#b6b6b6]">下拉刷新</Text>
+      <Text class={align.round ? "absolute left-[0] right-[0] top-[0] text-[21px] leading-[25] text-center text-[#f5f5f5]" : "absolute left-[0] right-[0] top-[0] text-[21px] leading-[25] text-left text-[#f5f5f5]"}>{props.title}</Text>
+      <Text class={align.round ? "absolute left-[0] right-[0] top-[31] text-[9px] leading-[17] text-center text-[#b6b6b6]" : "absolute left-[0] right-[0] top-[31] text-[9px] leading-[17] text-left text-[#b6b6b6]"}>下拉刷新</Text>
     </View> },
     ...(!props.items.length && !props.loading ? [props.error ? emptyStateEntry("加载失败", String(props.error instanceof Error ? props.error.message : props.error), width()) : emptyStateEntry("暂无内容", "稍后再试", width())] : []),
     ...props.items,

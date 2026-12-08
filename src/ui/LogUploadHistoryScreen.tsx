@@ -60,9 +60,9 @@ export function LogUploadHistoryScreen(props: {
     </View>,
   });
   const padding=18;
-  const textRows=(text:string,height:number)=>logTextEntries(text,props.width-2*padding,height);
+  const textRows=(text:string,height:number,heading=false)=>logTextEntries(text,props.width-2*padding,height,heading);
   const entries = (): ScrollEntry[] => [
-    ...textRows("已上传日志", 40),
+    ...textRows("已上传日志", 40, true),
     row("迁移诊断回执",50,()=>{void takeover.openSupport().catch(()=>setMessage("迁移诊断回执暂不可用，请稍后重试。"));}),
     ...(message() ? textRows(message(), 70) : []),
     ...(error() ? textRows(`删除失败：${error()}`, 70) : []),

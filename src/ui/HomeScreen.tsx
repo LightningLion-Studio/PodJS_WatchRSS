@@ -6,6 +6,7 @@ import { Text, View } from "@pocketjs/framework/components";
 import { createListHitSlop } from "@podjs/framework/list-hit-slop";
 import { ScrollEntries, type ScrollEntry } from "./ScrollEntries.tsx";
 import { centredBounds, textWidthBound } from "./round-bounds.ts";
+import { homeHeaderLayout, listVerticalPadding, responsivePillWidth } from "./responsive-layout.ts";
 import type { Scroller } from "@pocketjs/framework/kinetics";
 import type { Channel } from "./service.ts";
 import { DeleteConfirmDialog } from "./DeleteConfirmDialog.tsx";
@@ -45,7 +46,7 @@ function formatTime(timestamp: number): string {
 /** Native ActionDialogScreen/ActionButton: centred 160x48dp pill (narrower on round screens so the
  * ends stay inside the circle), 8dp gaps, 17sp label, disabled text at 60%. */
 function actionEntry(width:number, label:string, action:()=>void, enabled=true, danger=false):ScrollEntry {
-  const pill=Math.min(160,width-36-18);
+  const pill=responsivePillWidth(width-36-18,160,240);
   return {height:48,render:()=> <View onPress={enabled?action:undefined} focusable={enabled} accessibilityRole="button" accessibilityLabel={label} class="absolute top-[0] h-[48] rounded-[24] bg-[#2a2a2a] items-center justify-center active:scale-96" style={{insetL:(width-36-pill)/2,width:pill}}>
     <Text class={danger?"text-[17px] leading-[23] text-[#e54d4d]":enabled?"text-[17px] leading-[23] text-[#f5f5f5]":"text-[17px] leading-[23] text-[#f5f5f599]"}>{label}</Text>
   </View>};
@@ -141,30 +142,44 @@ export default function HomeScreen(props: HomeScreenProps) {idleHit(3);
     return {key:`add:${props.width}`,height:56,bounds,hitSlop,render:() => <View class="absolute inset-0 items-center"><View ref={hitSlop.ref} onPress={props.onAdd} focusable style={{insetL:bounds.x,insetT:bounds.y,width:bounds.width,height:bounds.height}} class="absolute rounded-[47] bg-[#23272a] items-center justify-center active:scale-96"><Text class="text-base leading-[17] text-[#f5f5f5]">+</Text></View></View>};
   };
   const caption=(text:string)=>textWidthBound(text,9);
-  const rows=createMemo<Array<{entry:ScrollEntry;channel?:Channel;notes?:boolean}>>(()=>[
-    {entry:{key:"profile",height: 73, bounds:centred(Math.max(44,caption("点击进入我的")),4,65), render: () => <View class="absolute inset-0 items-center">
-      <View onPress={props.onProfile} focusable style={{insetL:(props.width-36-44)/2}} class="absolute top-[4] w-[44] h-[44] rounded-full bg-[#1c1f21] border-[#ff6026] border-[0.7] items-center justify-center active:scale-96">
-        <Text class="text-sm leading-[17] text-[#f5f5f5]">我</Text>
-      </View>
-      <View class="absolute top-[52] left-[0] right-[0] items-center justify-center"><Text class="text-[9px] leading-[17] text-[#b6b6b6]">点击进入我的</Text></View>
-    </View>}},
-    ...(speechCard()?[{entry:speechCard()!}]:[]),
-    ...movableHomeEntries(props.channels,props.notesPlacement).map(item=>item.kind==="notes"
-      ? {entry:card("notes",{title:"备忘录",summary:"纯文本编辑 · 手机同步",onPress:props.onNotes,summaryLines:1,pinned:item.isPinned,titleSize:16}),notes:true}
-      : {entry:channelCard(item.channel),channel:item.channel}),
-    ...(shouldShowHomeEmptyState(props.channels)?[{entry:card("empty",{title:"还没有 RSS 频道",summary:"点击下方添加你的第一个订阅源",summaryLines:1,titleSize:17})}]:[]),
-    {entry:card("recommend",{title:"RSS推荐",summary:"一键加入官方支持频道",onPress:props.onRecommend,summaryLines:1,titleSize:17})},
-    {entry:addButton()},
-    {entry:{key:"beian",height:25,bounds:centred(caption("浙ICP备2024111886号-5A"),4,17),render:() => <View onPress={props.onBeian} focusable class="absolute inset-0 items-center justify-center"><Text class="text-[9px] leading-[17] text-[#b6b6b6]">浙ICP备2024111886号-5A</Text></View>}},
-  ]);
+  const verticalPadding = listVerticalPadding(18, 10);
+  const rows=createMemo<Array<{entry:ScrollEntry;channel?:Channel;notes?:boolean}>>(()=>{
+    const header = homeHeaderLayout(cardWidth());
+    const profileEntry: ScrollEntry = header.round
+      ? {key:"profile",height: header.height, bounds:centred(Math.max(44,caption("点击进入我的")),4,65), render: () => <View class="absolute inset-0 items-center">
+        <View onPress={props.onProfile} focusable style={{insetL:header.avatarX}} class="absolute top-[4] w-[44] h-[44] rounded-full bg-[#1c1f21] border-[#ff6026] border-[0.7] items-center justify-center active:scale-96">
+          <Text class="text-sm leading-[17] text-[#f5f5f5]">我</Text>
+        </View>
+        <View class="absolute top-[52] left-[0] right-[0] items-center justify-center"><Text class="text-[9px] leading-[17] text-[#b6b6b6]">点击进入我的</Text></View>
+      </View>}
+      : {key:"profile",height: header.height, render: () => <View onPress={props.onProfile} focusable accessibilityRole="button" accessibilityLabel="我的，点击进入我的" class="absolute inset-0 active:scale-96">
+        <View style={{insetL:header.avatarX,insetT:header.avatarY}} class="absolute w-[44] h-[44] rounded-full bg-[#1c1f21] border-[#ff6026] border-[0.7] items-center justify-center">
+          <Text class="text-sm leading-[17] text-[#f5f5f5]">我</Text>
+        </View>
+        <Text style={{insetL:header.titleX,insetT:header.titleY}} class="absolute right-[0] text-[21px] leading-[26] text-left text-[#f5f5f5]">我的</Text>
+        <Text style={{insetL:header.subtitleX,insetT:header.subtitleY}} class="absolute right-[0] text-xs leading-[14] text-left text-[#b6b6b6]">点击进入我的</Text>
+      </View>};
+    return [
+      {entry:profileEntry},
+      ...(speechCard()?[{entry:speechCard()!}]:[]),
+      ...movableHomeEntries(props.channels,props.notesPlacement).map(item=>item.kind==="notes"
+        ? {entry:card("notes",{title:"备忘录",summary:"纯文本编辑 · 手机同步",onPress:props.onNotes,summaryLines:1,pinned:item.isPinned,titleSize:16}),notes:true}
+        : {entry:channelCard(item.channel),channel:item.channel}),
+      ...(shouldShowHomeEmptyState(props.channels)?[{entry:card("empty",{title:"还没有 RSS 频道",summary:"点击下方添加你的第一个订阅源",summaryLines:1,titleSize:17})}]:[]),
+      {entry:card("recommend",{title:"RSS推荐",summary:"一键加入官方支持频道",onPress:props.onRecommend,summaryLines:1,titleSize:17})},
+      {entry:addButton()},
+      {entry:{key:"beian",height:25,bounds:centred(caption("浙ICP备2024111886号-5A"),4,17),render:() => <View onPress={props.onBeian} focusable class="absolute inset-0 items-center justify-center"><Text class="text-[9px] leading-[17] text-[#b6b6b6]">浙ICP备2024111886号-5A</Text></View>}},
+    ];
+  });
   const entries=createMemo(()=>rows().map(row=>row.entry));
   const hitEntries=()=>rows().map<HomeHitEntry>(row=>({height:row.entry.height,channel:row.channel,notes:row.notes}));
+  const refreshBannerWidth = () => Math.min(props.width - 36, 120);
   return <View class="absolute inset-0 bg-[#000000]">
-    <ScrollEntries height={props.height} entries={entries()} inputActive={()=>props.active!==false&&!selected()&&!props.busy} onRefresh={props.onRefresh} onLongPress={contact=>{
-      const target=homeEntryAtLongPress(hitEntries(),contact.x,contact.y-roundStart(),props.width,scroller?.offset()??0);
+    <ScrollEntries height={props.height} verticalPadding={verticalPadding} entries={entries()} inputActive={()=>props.active!==false&&!selected()&&!props.busy} onRefresh={props.onRefresh} onLongPress={contact=>{
+      const target=homeEntryAtLongPress(hitEntries(),contact.x,contact.y-roundStart(),props.width,scroller?.offset()??0,18,6,verticalPadding);
       if(target){scroller?.stop();setSelected(target);}
     }} ref={handle=>{scroller=handle.scroller;roundStart=()=>handle.roundInsets?.().start??0;props.ref?.(handle);}}/>
-    <Show when={props.refreshing}><View class="absolute top-[8] left-[68] right-[68] h-[24] rounded-[12] bg-[#214536] items-center justify-center"><Text class="text-xs text-[#9ff0c9]">正在刷新全部…</Text></View></Show>
+    <Show when={props.refreshing}><View class="absolute top-[8] h-[24] rounded-[12] bg-[#214536] items-center justify-center" style={{insetL:(props.width-refreshBannerWidth())/2,width:refreshBannerWidth()}}><Text class="text-xs text-[#9ff0c9]">正在刷新全部…</Text></View></Show>
     <Show when={selected()}>{target=>{
       const forChannel=(action:(channel:Channel)=>Promise<void>)=>async()=>{const t=target();if(t.kind==="channel")await action(t.channel);};
       return <ChannelActions width={props.width} height={props.height} target={target()} notesPinned={props.notesPlacement.isPinned} busy={props.busy} onClose={()=>setSelected()}

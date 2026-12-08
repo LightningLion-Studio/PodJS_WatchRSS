@@ -5,6 +5,7 @@ import { layoutText } from "../reader/index.ts";
 import { QRCode } from "./QRCode.tsx";
 import { ScrollEntries, type ScrollEntry } from "./ScrollEntries.tsx";
 import { safeQrLayout } from "./safe-qr-layout.ts";
+import { rasterPixelSize } from "./responsive-layout.ts";
 
 export interface SafeQrScreenProps {
   width: number;
@@ -39,7 +40,7 @@ export function SafeQrScreen(props: SafeQrScreenProps) {
       <Text accessibilityHidden={!!props.titleAccessibilityLabel} style={{ lineHeight: 15 }} class="absolute inset-0 text-[13px] text-white text-center">{title()}</Text>
     </View>
     <View accessibilityRole={props.qrAccessibilityLabel ? "image" : undefined} accessibilityLabel={props.qrAccessibilityLabel} style={{ insetL: layout().qr.x, insetT: layout().qr.y, width: layout().qr.width, height: layout().qr.height }} class="absolute items-center justify-center">
-      <View accessibilityHidden={!!props.qrAccessibilityLabel}>{props.value ? <QRCode value={props.value} size={Math.floor(layout().qr.width)} onError={props.onError} /> : null}</View>
+      <View accessibilityHidden={!!props.qrAccessibilityLabel}>{props.value ? <QRCode value={props.value} size={Math.floor(layout().qr.width)} pixelSize={rasterPixelSize(Math.floor(layout().qr.width), undefined, { canvasScale: scale() })} onError={props.onError} /> : null}</View>
     </View>
     <View accessibilityRole="text" accessibilityLabel={props.statusAccessibilityLabel} onPress={statusPages() > 1 ? () => setStatusPage((statusPage() + 1) % statusPages()) : undefined} focusable={statusPages() > 1} style={{ insetL: layout().status.x, insetT: layout().status.y, width: layout().status.width, height: layout().status.height }} class="absolute"><Text accessibilityHidden={!!props.statusAccessibilityLabel} style={{ lineHeight: statusLineHeight() }} class="absolute inset-0 text-[11px] text-[#b6b6b6] text-center">{visibleStatus().join("\n")}</Text></View>
     <Show when={props.actionLabel && props.onAction}><View accessibilityRole="link" accessibilityLabel={props.actionAccessibilityLabel} onPress={props.onAction} focusable style={{ insetL: layout().action.x, insetT: layout().action.y, width: layout().action.width, height: layout().action.height }} class="absolute rounded-[7] bg-[#2a2a2a] items-center justify-center"><Text accessibilityHidden={!!props.actionAccessibilityLabel} class="text-[9px] leading-[13] text-white">{props.actionLabel}</Text></View></Show>

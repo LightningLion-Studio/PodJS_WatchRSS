@@ -8,6 +8,7 @@ import {getDisplayMetrics} from '@podjs/framework/watch';
 import {QRCode as FrameworkQRCode,qrPixels} from '@podjs/framework/qr';
 import {chunkLines} from './round-rows.tsx';
 import {centredBounds} from './round-bounds.ts';
+import {listVerticalPadding,rasterPixelSize} from './responsive-layout.ts';
 import {ScrollEntries,type ScrollEntry} from './ScrollEntries.tsx';
 import {PHONE_PAGE,phonePageText,type PhoneTextKind} from './phone-connection-layout.ts';
 import {WatchProgressIndicator} from './WatchProgressIndicator.tsx';
@@ -91,16 +92,19 @@ export function MiniProgramPairingPanel(props:{width:number;height:number;active
   const current=state();
   switch(current.kind){
    case 'permission':case 'idle':case 'starting':return [spinner(pairingStartingLabel(transport())),gap(12),...text(pairingStartingLabel(transport()),'body'),gap(16),pill('取消',cancel)];
-   case 'scan':return [
-    gap(Math.max(0,(props.height-qrTile())/2-18)),
-    {height:qrTile(),render:()=> <View class="absolute top-[0] rounded-[16] bg-white" style={{insetL:(inner()-qrTile())/2,width:qrTile(),height:qrTile()}} accessibilityLabel="配对二维码">
-     <View class="absolute" style={{insetL:QR_QUIET,insetT:QR_QUIET,width:qrCode(),height:qrCode()}}><FrameworkQRCode value={current.qr} size={qrCode()} pixelSize={Math.min(512,Math.max(1,Math.round(qrCode()*getDisplayMetrics().density)))} raster={pairingRaster} invalidSizeMessage="配对码生成失败" uploadErrorMessage="配对码生成失败"/></View>
-    </View>},
+   case 'scan':{
+    const topPad=listVerticalPadding(18,10);
+    return [
+     gap(Math.max(0,(props.height-qrTile())/2-topPad)),
+     {height:qrTile(),render:()=> <View class="absolute top-[0] rounded-[16] bg-white" style={{insetL:(inner()-qrTile())/2,width:qrTile(),height:qrTile()}} accessibilityLabel="配对二维码">
+      <View class="absolute" style={{insetL:QR_QUIET,insetT:QR_QUIET,width:qrCode(),height:qrCode()}}><FrameworkQRCode value={current.qr} size={qrCode()} pixelSize={rasterPixelSize(qrCode())} raster={pairingRaster} invalidSizeMessage="配对码生成失败" uploadErrorMessage="配对码生成失败"/></View>
+     </View>},
     {height:(props.height-qrTile())/2,render:()=> <Text class="absolute left-[0] right-[0] top-[8] text-center" style={{fontSlot:0,lineHeight:14,textColor:PHONE_PAGE.secondary}}>下滑查看操作</Text>},
     ...text('用手机扫码绑定','body',PHONE_PAGE.foreground),gap(6),...text(pairingScanHint(current.transport),'body',PHONE_PAGE.secondary),gap(4),
     countdown(current.expiresAt),gap(12),
-    pill('取消',cancel),
-   ];
+     pill('取消',cancel),
+    ];
+   }
    case 'confirm':{
     // The digits come from the QR secret; the account label is only what the scanner claims.
     const sas=current.sas?.length===8?`${current.sas.slice(0,4)} ${current.sas.slice(4)}`:'';

@@ -1,21 +1,20 @@
 import { Text, View } from "@pocketjs/framework/components";
 import { getOps } from "@pocketjs/framework/host";
-import { getDisplayMetrics } from "@podjs/framework/watch";
 import { adjacentPlaybackStartVolumeLimit, formatPlaybackStartVolumeLimit, normalizePlaybackStartVolumeLimit } from "../media/start-volume.ts";
 import { WatchSwitch } from "./AutoScrollSettingsScreen.tsx";
+import { WATCH_SWITCH_HEIGHT, WATCH_SWITCH_WIDTH } from "./responsive-layout.ts";
 import type { SettingsScreenProps } from "./SettingsScreen.tsx";
 import type { ScrollEntry } from "./ScrollEntries.tsx";
 import { watchUiLines } from "./text-layout.ts";
 import { describedRows } from "./round-rows.tsx";
 
 export function mediaVolumeSettingsRows(props: SettingsScreenProps, width: number): ScrollEntry[] {
-  const density = getDisplayMetrics().density;
   const lines = (text: string, available: number, slot = 0) => watchUiLines(text, {
     width: available, measure: value => getOps().measureText(value, slot),
   });
   const unavailable = () => props.onUnsupported?.("仅在启用滚轮调节音量后可使用音量调节防干扰");
   const toggle = (label: string, descriptions: string[], key: "mediaVolumeControl" | "mediaVolumeGuard", enabled = true): ScrollEntry[] => {
-    const labelWidth = width - 25 - 60 / density;
+    const labelWidth = width - 25 - WATCH_SWITCH_WIDTH;
     const labelLines = lines(label, labelWidth, 22);
     const pillHeight = Math.max(52, 16 + labelLines.length * 21);
     const details = descriptions.map(text => lines(text, width - 10));
@@ -27,7 +26,7 @@ export function mediaVolumeSettingsRows(props: SettingsScreenProps, width: numbe
     return describedRows(width, { height: pillHeight, render: () =>
       <View onPress={enabled ? undefined : unavailable} focusable={!enabled} class="absolute left-[0] right-[0] top-[0] rounded-[47] bg-[#2a2a2a] active:scale-96" style={{ height: pillHeight }}>
         <Text class="absolute left-[10] text-[17px] leading-[21] text-[#f5f5f5]" style={{ insetT: (pillHeight - labelLines.length * 21) / 2, width: labelWidth }}>{labelLines.join("\n")}</Text>
-        <View class="absolute right-[15]" style={{ insetT: (pillHeight - 35 / density) / 2, opacity: enabled ? 1 : .5 }}><WatchSwitch checked={props.state[key]} onChange={change}/></View>
+        <View class="absolute right-[15]" style={{ insetT: (pillHeight - WATCH_SWITCH_HEIGHT) / 2, opacity: enabled ? 1 : .5 }}><WatchSwitch checked={props.state[key]} onChange={change}/></View>
       </View> }, details);
   };
   const labelWidth = width - 120;

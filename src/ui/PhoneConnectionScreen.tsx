@@ -4,6 +4,7 @@ import { Text, View } from "@pocketjs/framework/components";
 import { getOps } from "@pocketjs/framework/host";
 import type { Scroller } from "@pocketjs/framework/kinetics";
 import { ScrollEntries, type ScrollEntry } from "./ScrollEntries.tsx";
+import { headerAlignment } from "./responsive-layout.ts";
 import { watchUiLines } from "./text-layout.ts";
 import { DownloadPhoneAppDialog } from "./DownloadPhoneAppDialog.tsx";
 import { MiniProgramPairingPanel } from './MiniProgramPairingPanel.tsx';
@@ -49,9 +50,10 @@ export function PhoneConnectionScreen(props: { width: number; height: number; ac
   };
 
   const entries = createMemo<ScrollEntry[]>(() => {
+    const align = headerAlignment();
     const prompt = watchUiLines("还没装？下载手机端App", { width: props.width - 56, measure: text => measure(text, 1) });
     return [
-      { height: 26, render: () => <Text class="absolute inset-0 text-center" style={{ fontSlot: 23, lineHeight: 26, textColor: PHONE_PAGE.foreground }}>连接手机</Text> },
+      { height: 26, render: () => <Text class={align.round ? "absolute inset-0 text-center" : "absolute inset-0 text-left"} style={{ fontSlot: 23, lineHeight: 26, textColor: PHONE_PAGE.foreground }}>连接手机</Text> },
       gap(12),
       option("扫码绑定", "用手机 App 或小程序扫一扫", () => setPairing(true), true),
       gap(10),

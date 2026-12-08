@@ -14,12 +14,14 @@ import type {ReaderPreset} from '../reader/preset.ts';
 import type {ReaderFontResolver} from '../reader/font-assets.ts';
 import type {ContentBlock} from '../reader/content.ts';
 import type {ScrollEntry} from './ScrollEntries.tsx';
+import {headerAlignment,headerOffsetX,headerTitleMaxWidth} from './responsive-layout.ts';
 
 /** Native DetailTitle outside an article, with the same preset/font pipeline. */
 export function useReaderTitleEntry(text:Accessor<string>,width:Accessor<number>,preset:Accessor<ReaderPreset>,fonts:Accessor<ReaderFontResolver>,color:Accessor<string>,onLayoutState?:(state:ReaderTitleLayoutState)=>void):Accessor<ScrollEntry>{
  const [planning,setPlanning]=createSignal<ReaderTitleLayoutState>({settled:false,native:false});
  const title=useReaderTitle(text,width,preset,fonts,'compose',setPlanning);
- const textWidth=createMemo(()=>Math.min(width(),190));
+ const align=()=>headerAlignment();
+ const textWidth=createMemo(()=>headerTitleMaxWidth(width()));
  const block=createMemo<Extract<ContentBlock,{type:'text'}>>(()=>({type:'text',text:title().join('\n'),style:'title'}));
  const paragraphInputs=createMemo(()=>({block:block(),width:textWidth(),preset:preset(),fonts:fonts(),color:color()}));
  const [paragraph,setParagraph]=createSignal<ReaderTitleLayoutState&{inputs:ReturnType<typeof paragraphInputs>}>();
@@ -38,7 +40,7 @@ export function useReaderTitleEntry(text:Accessor<string>,width:Accessor<number>
   const task=requestReaderLayout([value],w,p.body.fontSizeSp,metrics.physicalWidth/metrics.logicalWidth,p,args=>{
    // requestReaderLayout retains this owned request as the raster paragraph.
    // Its paint must receive the same overrides as the visible title row.
-   args.align='center';args.justify=false;args.colorArgb=colorArgb;
+   args.align=headerAlignment(metrics).textAlign;args.justify=false;args.colorArgb=colorArgb;
    return textLayout.layout(args);
   },layouts=>{
    if(!isCurrent()||!layouts.get(value)?.length)return;
@@ -58,10 +60,10 @@ export function useReaderTitleEntry(text:Accessor<string>,width:Accessor<number>
  });
  const layout=createMemo(()=>layOut([block()],textWidth(),preset().body.fontSizeSp,{},preset(),native()));
  const pixelScale=()=>{const metrics=getDisplayMetrics();return metrics.physicalWidth/metrics.logicalWidth;};
- return createMemo(()=>({height:layout().height,render:()=> <View class="absolute top-[0] bottom-[0]" style={{insetL:(width()-textWidth())/2,width:textWidth()}}>{layout().rows.map(row=>{
+ return createMemo(()=>{const alignment=align();return {height:layout().height,render:()=> <View class="absolute top-[0] bottom-[0]" style={{insetL:headerOffsetX(width(),textWidth()),width:textWidth()}}>{layout().rows.map(row=>{
   if(row.kind!=='text')return null;
-  const value={...row,textAlign:1,color:color()};
-  const fallback=<Text class="absolute" style={{insetL:0,insetT:row.textOffsetY??0,width:textWidth()/row.scale,fontSlot:row.fontSlot,scale:row.scale,originX:-.5,originY:-.5,lineHeight:row.lineHeight/row.scale,textColor:color(),textAlign:1}}>{row.text}</Text>;
+  const value={...row,textAlign:alignment.numericAlign,color:color()};
+  const fallback=<Text class="absolute" style={{insetL:0,insetT:row.textOffsetY??0,width:textWidth()/row.scale,fontSlot:row.fontSlot,scale:row.scale,originX:-.5,originY:-.5,lineHeight:row.lineHeight/row.scale,textColor:color(),textAlign:alignment.numericAlign}}>{row.text}</Text>;
   return <View class="absolute left-[0] right-[0]" style={{insetT:row.top,height:row.lineHeight}}>{hasCapability('text.raster')?<SystemTextLine pixelScale={pixelScale()} options={systemTextOptions(value,'title',preset().body.fontSizeSp,textWidth(),pixelScale(),preset(),getFontMetrics(row.fontSlot),fonts())} fallback={fallback}/>:fallback}</View>;
- })}</View>}));
+ })}</View>};});
 }

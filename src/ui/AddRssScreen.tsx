@@ -7,6 +7,7 @@ import {Text,View} from "@pocketjs/framework/components";
 import { createListHitSlop } from "@podjs/framework/list-hit-slop";
 import {ScrollEntries,type ScrollEntry} from "./ScrollEntries.tsx";
 import {centredBounds} from "./round-bounds.ts";
+import {headerAlignment,isRoundDisplay} from "./responsive-layout.ts";
 import type {Scroller} from "@pocketjs/framework/kinetics";
 import type {AddChannelPreview,Channel} from "./service.ts";
 import {rssAcquisitionState,subscribeRssAcquisition,type RssAcquisitionState} from "../rss/acquisition.ts";
@@ -27,8 +28,10 @@ export function AddRssScreen(props:{width:number;height:number;active:boolean;in
   const localNote=()=>{const value=acquisition();if(value?.purpose!=="add"||value.mode!=="local")return "";
     const why=value.reason==="expired"?"登录已失效":value.reason==="unbound"?"未绑定账号":"";
     return why?`${why}，仅存手表本机\n绑定后自动并入公共池`:"本地专用源，仅存手表本机";};
-  let editingPadding=SAFE;
-  const verticalPadding=()=>editing()?editingPadding:step()==="preview"?26:step()==="existing"?52:!url().length&&!error()?40:error()?16:SAFE;
+  const round = isRoundDisplay();
+  const align = headerAlignment();
+  let editingPadding=round?SAFE:10;
+  const verticalPadding=()=>editing()?editingPadding:!round?10:step()==="preview"?26:step()==="existing"?52:!url().length&&!error()?40:error()?16:SAFE;
   const rowGap=()=>step()==="input"?GAP:4;
   const inputTop=()=>verticalPadding()+30+GAP+2+GAP;
   let scroller:Scroller|undefined,session:{close():Promise<void>}|undefined,editVersion=0,previewVersion=0,disposed=false;
@@ -78,7 +81,7 @@ export function AddRssScreen(props:{width:number;height:number;active:boolean;in
   onMount(()=>{if(restorePreview()&&!props.initialPreview&&url().trim())void submit();});
   createEffect(()=>{if(!props.active&&editing())closeInput();});
   onCleanup(()=>{disposed=true;previewVersion++;closeInput();});
-  const heading=(label:string):ScrollEntry=>({height:step()==="input"?30:18,render:()=> <View class="absolute inset-0 items-center justify-center" style={{translateY:step()==="input"?2:0}}><Text accessibilityRole="header" class={step()==="input"?"text-2xl leading-[26] text-[#f5f5f5]":"text-xs leading-[17] text-[#f5f5f5]"}>{label}</Text></View>});
+  const heading=(label:string):ScrollEntry=>({height:step()==="input"?30:18,render:()=> <View class={align.round ? "absolute inset-0 items-center justify-center" : "absolute inset-0 items-start justify-center"} style={{translateY:step()==="input"?2:0}}><Text accessibilityRole="header" class={step()==="input"?"text-2xl leading-[26] text-[#f5f5f5]":"text-xs leading-[17] text-[#f5f5f5]"}>{label}</Text></View>});
   const button=(label:string,press:()=>void,disabled=false):ScrollEntry=>({height:48,render:()=> <View onPress={disabled?undefined:press} focusable={!disabled} accessibilityRole="button" accessibilityLabel={label} class="absolute left-[18] right-[18] top-[0] bottom-[0] rounded-[47] bg-[#23272a] items-center justify-center active:scale-96"><Text class="text-[17px] leading-[21] text-[#f5f5f5]">{label}</Text></View>});
   const retryActions=():ScrollEntry=>({height:40,render:()=> <View class="absolute inset-0 flex-row items-center justify-center gap-[12]">
     <View onPress={()=>void submit()} focusable accessibilityRole="button" accessibilityLabel="重试按钮" class="w-[76] h-[40] rounded-[24] bg-[#23272a] items-center justify-center active:scale-96"><Text class="text-base text-[#f5f5f5]">重试</Text></View>
