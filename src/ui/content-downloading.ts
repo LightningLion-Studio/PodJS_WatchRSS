@@ -1,4 +1,5 @@
 import {createSignal,type Accessor} from "solid-js";
+import {getReaderBodyError} from "../reader/body-state.ts";
 
 /** Stages a body download reports to the watch. `error` is terminal until the user retries. */
 export type ContentDownloadStage='connecting'|'catalog'|'body'|'preparing'|'error';
@@ -26,6 +27,86 @@ export const CONTENT_DOWNLOAD_MISSING='文章不存在，请返回后重试';
 export const CONTENT_DOWNLOAD_FAILED='正文下载失败，请稍后重试';
 export const CONTENT_DOWNLOAD_NOT_READY='云端正文尚未就绪，请稍后重试';
 export const CONTENT_DOWNLOAD_INTERRUPTED='下载中断，请检查网络后重试';
+export const CONTENT_DOWNLOAD_DB_BUSY='本地数据库繁忙，请稍后重试';
+export const CONTENT_DOWNLOAD_INTEGRITY='正文校验失败，请重试';
+export const CONTENT_DOWNLOAD_STORAGE='本地存储异常，请稍后重试';
+
+export type ContentDownloadErrorCategory='db_busy'|'integrity'|'storage'|'network'|'unknown';
+
+interface ErrorMetadata{name:string;code?:string;status?:number;text:string}
+
+function readErrorMetadata(error:unknown):ErrorMetadata{
+ const parts:string[]=[];
+ let name='Error',code:string|undefined,status:number|undefined;
+ const seen=new Set<unknown>();
+ let current:unknown=error;
+ for(let depth=0;depth<3&&current!==undefined&&current!==null&&!seen.has(current);depth++){
+  seen.add(current);
+  if(typeof current==='object'){
+   const record=current as {name?:unknown;code?:unknown;status?:unknown;message?:unknown;cause?:unknown};
+   if(depth===0&&typeof record.name==='string'&&record.name.trim())name=record.name.trim();
+   if(code===undefined&&(typeof record.code==='string'||typeof record.code==='number')){
+    const raw=String(record.code).trim();
+    if(raw)code=raw;
+   }
+   if(status===undefined&&typeof record.status==='number'&&Number.isFinite(record.status))status=record.status;
+   if(typeof record.message==='string'&&record.message.trim())parts.push(record.message.trim());
+   current=record.cause;
+  }else{
+   const raw=String(current).trim();
+   if(raw)parts.push(raw);
+   break;
+  }
+ }
+ return {name,code,status,text:[name,code,parts.join(' | ')].filter(Boolean).join(' ')};
+}
+
+function sanitizeDiagnosticText(value:string):string{
+ return value
+  .replace(/https?:\/\/[^\s]+/gi,'<url>')
+  .replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi,'<redacted>')
+  .replace(/\b[A-Za-z0-9_-]{24,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,'<jwt>')
+  .replace(/\b[0-9a-f]{32,}\b/gi,'<hex>')
+  .replace(/\s+/g,' ')
+  .trim()
+  .slice(0,120);
+}
+
+/** Classify a content download exception into a concise user-facing Chinese reason. */
+export function classifyContentDownloadError(error:unknown):{category:ContentDownloadErrorCategory;message:string}{
+ const meta=readErrorMetadata(error);
+ const text=meta.text;
+ if(/\b(?:SQLITE_BUSY|SQLITE_LOCKED|SQLITE_INTERRUPT|SQLITE_PROTOCOL)\b|database(?:\s+table|\s+schema)?\s+is\s+locked|sqlite.*(?:busy|locked|interrupt)|(?:sql\.|sqlite_).*(?:busy|locked|interrupt)/i.test(text)){
+  return {category:'db_busy',message:CONTENT_DOWNLOAD_DB_BUSY};
+ }
+ if(/\b(?:hash_mismatch|signature_invalid|aead_invalid|fingerprint_mismatch|invalid_schema|invalid_encoding|closure_incomplete|object_missing|blob_missing|missing_blob|cloud_snapshot_object_integrity|cloud_snapshot_object_missing|key_unavailable|book_body_unavailable|invalid_manifest|checksum_mismatch|digest_mismatch)\b|blob\s+not\s+found|corrupt(?:ed)?\s+blob|integrity\s+(?:check|error|failed)|decrypt(?:ion)?\s+failed/i.test(text)){
+  return {category:'integrity',message:CONTENT_DOWNLOAD_INTEGRITY};
+ }
+ if(/\b(?:SQLITE_FULL|SQLITE_IOERR|SQLITE_CORRUPT|SQLITE_CANTOPEN|ENOSPC|EDQUOT|EIO|STORAGE_PRESSURE|LOCAL_IO|io_error)\b|database\s+or\s+disk\s+is\s+full|no\s+space\s+left|disk\s+full/i.test(text)){
+  return {category:'storage',message:CONTENT_DOWNLOAD_STORAGE};
+ }
+ if((typeof meta.status==='number'&&meta.status>=400)||/\b(?:offline|network|network_error|network_timeout|transport_error|timeout|timed\s*out|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|fetch\s+failed|socket|dns|tls|ssl|http\s*(?:error|status|\d{3})|SyncV3Error|SyncV2Error|CloudRequestError)\b/i.test(text)){
+  return {category:'network',message:CONTENT_DOWNLOAD_INTERRUPTED};
+ }
+ return {category:'unknown',message:CONTENT_DOWNLOAD_FAILED};
+}
+
+/** Emit a concise, secret-free diagnostic line so logcat records the root cause. */
+export function logContentDownloadError(stage:string,error:unknown,category?:ContentDownloadErrorCategory):void{
+ const meta=readErrorMetadata(error);
+ const resolved=category??classifyContentDownloadError(error).category;
+ const rawMessage=error instanceof Error?error.message:typeof error==='string'?error:meta.text;
+ const reason=sanitizeDiagnosticText(rawMessage||meta.name);
+ const fields=[
+  `stage=${stage}`,
+  `category=${resolved}`,
+  `name=${sanitizeDiagnosticText(meta.name)||'Error'}`,
+  ...(meta.code?[`code=${sanitizeDiagnosticText(meta.code)}`]:[]),
+  ...(meta.status!==undefined?[`status=${meta.status}`]:[]),
+  ...(reason?[`reason=${reason}`]:[]),
+ ];
+ console.warn(`[ContentDownload] ${fields.join(' ')}`);
+}
 
 const STAGE_LABEL:Record<ContentDownloadStage,string>={
  connecting:'正在连接云端',catalog:'正在获取目录',body:'正在下载正文',preparing:'正在准备阅读',error:'下载失败',
@@ -133,6 +214,8 @@ export interface ContentLoadOptions<T>{
  state:(value:T)=>ContentBodyState;
  alive:()=>boolean;
  sleep:(milliseconds:number)=>Promise<void>;
+ /** Optional extractor for an underlying error carried by a `failed` body value. */
+ error?:(value:T)=>unknown;
  /** Called once a read shows the body is still on its way. */
  onRestoring?:()=>void;
  retryDelays?:readonly number[];
@@ -146,12 +229,25 @@ export async function loadContentUntilReady<T>(options:ContentLoadOptions<T>):Pr
   if(!options.alive())return {kind:'cancelled'};
   let value:T|null;
   try{value=await options.load();}
-  catch{return options.alive()?{kind:'failed',message:CONTENT_DOWNLOAD_INTERRUPTED}:{kind:'cancelled'};}
+  catch(error){
+   if(!options.alive())return {kind:'cancelled'};
+   const classified=classifyContentDownloadError(error);
+   logContentDownloadError('load',error,classified.category);
+   return {kind:'failed',message:classified.message};
+  }
   if(!options.alive())return {kind:'cancelled'};
   if(!value)return {kind:'failed',message:CONTENT_DOWNLOAD_MISSING};
   const state=options.state(value);
   if(state==='ready')return {kind:'ready',value};
-  if(state==='failed')return {kind:'failed',message:CONTENT_DOWNLOAD_FAILED};
+  if(state==='failed'){
+   const cause=options.error?options.error(value):getReaderBodyError(value);
+   if(cause!==undefined){
+    const classified=classifyContentDownloadError(cause);
+    logContentDownloadError('body-state',cause,classified.category);
+    return {kind:'failed',message:classified.message};
+   }
+   return {kind:'failed',message:CONTENT_DOWNLOAD_FAILED};
+  }
   options.onRestoring?.();
   const wait=delays[attempt];
   if(wait===undefined)return {kind:'failed',message:CONTENT_DOWNLOAD_NOT_READY};
@@ -234,7 +330,11 @@ export function createContentDownloadSession<T>(options:ContentDownloadSessionOp
   if(result.kind==='ready'){
    setProgress({stage:'preparing',percent:100});
    try{await options.onReady(result.value);}
-   catch{if(current())setProgress({stage:'error',message:CONTENT_DOWNLOAD_FAILED});}
+   catch(error){
+    const classified=classifyContentDownloadError(error);
+    logContentDownloadError('onReady',error,classified.category);
+    if(current())setProgress({stage:'error',message:classified.message});
+   }
   }else if(result.kind==='failed')setProgress({stage:'error',message:result.message});
   if(token===run){setRunning(false);stop();}
  };

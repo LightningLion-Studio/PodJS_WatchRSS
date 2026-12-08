@@ -1,7 +1,8 @@
-import {expect,test} from "bun:test";
+import {expect,spyOn,test} from "bun:test";
+import {attachReaderBodyError} from "../src/reader/body-state.ts";
 import {
- CONTENT_DOWNLOAD_FAILED,CONTENT_DOWNLOAD_INTERRUPTED,CONTENT_DOWNLOAD_MISSING,CONTENT_DOWNLOAD_NOT_READY,
- clampLines,contentDownloadActions,contentDownloadBlocks,contentDownloadHint,contentDownloadMetrics,contentDownloadPercent,contentDownloadProgressSource,contentDownloadStageLabel,contentDownloadSweep,
+ CONTENT_DOWNLOAD_DB_BUSY,CONTENT_DOWNLOAD_FAILED,CONTENT_DOWNLOAD_INTEGRITY,CONTENT_DOWNLOAD_INTERRUPTED,CONTENT_DOWNLOAD_MISSING,CONTENT_DOWNLOAD_NOT_READY,CONTENT_DOWNLOAD_STORAGE,
+ clampLines,classifyContentDownloadError,contentDownloadActions,contentDownloadBlocks,contentDownloadHint,contentDownloadMetrics,contentDownloadPercent,contentDownloadProgressSource,contentDownloadStageLabel,contentDownloadSweep,
  createContentDownloadSession,loadContentUntilReady,safeBandWidth,settleWithin,stackBlocks,
  type ContentBodyState,type ContentDownloadProgress,
 } from "../src/ui/content-downloading.ts";
@@ -239,4 +240,57 @@ test("the Sync v3 subscribeArticleDownloadProgress hook is optional and bound to
  const source=contentDownloadProgressSource(services)!;
  source('1',()=>{});
  expect(services.calls).toBe(1);
+});
+
+test("classifyContentDownloadError distinguishes SQLite, integrity, storage, network and unknown errors",()=>{
+ const hostBusy=Object.assign(new Error('sql.query failed: database is locked'),{name:'HostServiceError',code:'SQLITE_BUSY'});
+ expect(classifyContentDownloadError(hostBusy)).toEqual({category:'db_busy',message:CONTENT_DOWNLOAD_DB_BUSY});
+ expect(classifyContentDownloadError(new Error('SQLITE_INTERRUPT: query interrupted'))).toEqual({category:'db_busy',message:CONTENT_DOWNLOAD_DB_BUSY});
+
+ expect(classifyContentDownloadError(new Error('hash_mismatch'))).toEqual({category:'integrity',message:CONTENT_DOWNLOAD_INTEGRITY});
+ expect(classifyContentDownloadError(new Error('blob_missing'))).toEqual({category:'integrity',message:CONTENT_DOWNLOAD_INTEGRITY});
+ expect(classifyContentDownloadError(new Error('cloud_snapshot_object_integrity'))).toEqual({category:'integrity',message:CONTENT_DOWNLOAD_INTEGRITY});
+ expect(classifyContentDownloadError(new Error('aead_invalid'))).toEqual({category:'integrity',message:CONTENT_DOWNLOAD_INTEGRITY});
+
+ expect(classifyContentDownloadError(new Error('SQLITE_FULL: database or disk is full'))).toEqual({category:'storage',message:CONTENT_DOWNLOAD_STORAGE});
+ expect(classifyContentDownloadError(Object.assign(new Error('write failed'),{code:'ENOSPC'}))).toEqual({category:'storage',message:CONTENT_DOWNLOAD_STORAGE});
+
+ expect(classifyContentDownloadError(new Error('network_timeout'))).toEqual({category:'network',message:CONTENT_DOWNLOAD_INTERRUPTED});
+ expect(classifyContentDownloadError(Object.assign(new Error('upstream unavailable'),{name:'SyncV3Error',status:503}))).toEqual({category:'network',message:CONTENT_DOWNLOAD_INTERRUPTED});
+ expect(classifyContentDownloadError(new Error('offline'))).toEqual({category:'network',message:CONTENT_DOWNLOAD_INTERRUPTED});
+
+ expect(classifyContentDownloadError(new Error('unexpected failure'))).toEqual({category:'unknown',message:CONTENT_DOWNLOAD_FAILED});
+});
+
+test("loadContentUntilReady classifies thrown and attached body errors and logs secret-free diagnostics",async()=>{
+ const warn=spyOn(console,'warn').mockImplementation(()=>{});
+ try{
+  const sqliteErr=Object.assign(new Error('SQLITE_BUSY: database is locked https://secret.example/x?token=abc Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456.sig1234567890 deadbeef0123456789abcdef01234567'),{name:'HostServiceError',code:'SQLITE_BUSY'});
+  expect(await loadContentUntilReady<Body>({load:async()=>{throw sqliteErr;},state:b=>b.state,alive:()=>true,sleep:async()=>{}}))
+   .toEqual({kind:'failed',message:CONTENT_DOWNLOAD_DB_BUSY});
+
+  const lastLog=String(warn.mock.calls.at(-1)?.[0]??'');
+  expect(lastLog).toContain('[ContentDownload]');
+  expect(lastLog).toContain('stage=load');
+  expect(lastLog).toContain('category=db_busy');
+  expect(lastLog).toContain('name=HostServiceError');
+  expect(lastLog).toContain('code=SQLITE_BUSY');
+  expect(lastLog).not.toContain('secret.example');
+  expect(lastLog).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+  expect(lastLog).not.toContain('deadbeef0123456789abcdef01234567');
+
+  const integrityBody=attachReaderBodyError<Body>({id:'2',state:'failed'},new Error('hash_mismatch'));
+  expect(await loadContentUntilReady<Body>({load:async()=>integrityBody,state:b=>b.state,alive:()=>true,sleep:async()=>{}}))
+   .toEqual({kind:'failed',message:CONTENT_DOWNLOAD_INTEGRITY});
+  const bodyLog=String(warn.mock.calls.at(-1)?.[0]??'');
+  expect(bodyLog).toContain('stage=body-state');
+  expect(bodyLog).toContain('category=integrity');
+  expect(bodyLog).toContain('hash_mismatch');
+
+  const netBody=attachReaderBodyError<Body>({id:'3',state:'failed'},new Error('network_timeout'));
+  expect(await loadContentUntilReady<Body>({load:async()=>netBody,state:b=>b.state,alive:()=>true,sleep:async()=>{}}))
+   .toEqual({kind:'failed',message:CONTENT_DOWNLOAD_INTERRUPTED});
+ }finally{
+  warn.mockRestore();
+ }
 });

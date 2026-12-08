@@ -1,6 +1,6 @@
 /** P6 independent body carrier. This never applies legacy business state. */
 import {hex,sha256Hex} from '@podjs/framework/crypto';
-import {WatchCloudCodec,validateManifest,type SnapshotCrypto,type LogicalObject,type CloudManifest} from '../cloud/codec';
+import {sealBodyObjects,decryptCloudManifest,restoreCloudObjects,validateManifest,type SnapshotCrypto,type LogicalObject,type CloudManifest} from '../cloud/codec-core';
 import {ContentSha256} from '@podjs/framework/content-sha256';
 import {indexWrss,readWrssEntry} from '../cloud/wrss';
 import {cloudCompatibility,cloudHasUnknownData} from '../cloud/compatibility';
@@ -12,7 +12,6 @@ export type BodyKind='book'|'asset';
 export type BodyAnchor={commitOid:string;revision:string;rollbackGeneration:string};
 export type BodyBinding={entityKey:string;bodyRevision:string;kind:BodyKind;logicalId:string};
 export type Carrier={body:{version:1;purpose:string;scope:Scope;carrierId:string;authorDeviceId:string;entityKey:string;bodyRevision:string;keyVersion:number;anchor:BodyAnchor;sourceSnapshotId:string|null;manifest:{sha256:string;sizeBytes:number};chunks:{sha256:string;sizeBytes:number}[]};signature:string};
-const guard={require(){}};
 export const carrierUuid=(id:string)=>{hexId(id,32);return id.slice(0,8)+'-'+id.slice(8,12)+'-'+id.slice(12,16)+'-'+id.slice(16,20)+'-'+id.slice(20);};
 /** Shared application mapping: raw immutable bytes bind the placeholder row.
  * Metadata edits alone cannot replace a body with the same revision. */
@@ -38,14 +37,14 @@ export async function prepareCarrier(options:{crypto:SnapshotCrypto;signer:Signi
  if(key.length!==32||options.objects.length!==1||options.objects[0]!.name!==bodyObjectName(binding.kind,binding.logicalId))throw Error('source_identity_missing');
  const plaintextSha256=sha256Hex(options.objects[0]!.bytes);
  if(carrierBodyRevision(binding.kind,binding.entityKey,plaintextSha256)!==binding.bodyRevision)throw Error('body_revision_changed');
- const id=hex(await crypto.random(16)),uuid=carrierUuid(id),codec=new WatchCloudCodec(crypto,guard);
- const snapshot=await codec.create({accountKey:key,keyVersion,sourceDeviceId:authorDeviceId,sequence:1,snapshotId:uuid,createdAtMillis:0,parentHeads:{},observedHeads:{},objects:options.objects.map(o=>({...o,contentSha256:sha256Hex(o.bytes)}))});
- const plain=jsonBytes({version:1,purpose:BODY_PURPOSE,scope,...binding,plaintextSha256,objects:snapshot.manifest.objects});
+ const id=hex(await crypto.random(16)),uuid=carrierUuid(id);
+ const sealedBody=await sealBodyObjects(crypto,key,options.objects.map(o=>({...o,contentSha256:sha256Hex(o.bytes)})));
+ const plain=jsonBytes({version:1,purpose:BODY_PURPOSE,scope,...binding,plaintextSha256,objects:sealedBody.objects});
  const salt=await crypto.random(16),derived=await crypto.hkdf(key,salt,bytes('watchrss/cloud/manifest/v2/'+uuid));
  let sealed:Awaited<ReturnType<SnapshotCrypto['encrypt']>>;try{sealed=await crypto.encrypt(derived,bytes('watchrss-cloud-manifest-v2:'+uuid),plain);}finally{derived.fill(0);}
  const manifest=new Uint8Array(35+sealed.ciphertext.length);manifest.set(bytes('WRSSCM3'));manifest.set(salt,7);manifest.set(sealed.nonce,23);manifest.set(sealed.ciphertext,35);
- const hash=sha256Hex(manifest),objects=new Map(snapshot.newChunks);objects.set(hash,manifest);
- const descriptor=await signControl(options.signer,options.alias,BODY_DOMAIN,{version:1,purpose:BODY_PURPOSE,scope,carrierId:id,authorDeviceId,...{entityKey:binding.entityKey,bodyRevision:binding.bodyRevision},keyVersion,anchor:options.anchor,sourceSnapshotId:null,manifest:{sha256:hash,sizeBytes:manifest.length},chunks:[...snapshot.newChunks].map(([sha256,b])=>({sha256,sizeBytes:b.length})).sort((a,b)=>a.sha256<b.sha256?-1:a.sha256>b.sha256?1:0)}) as Carrier;
+ const hash=sha256Hex(manifest),objects=new Map(sealedBody.newChunks);objects.set(hash,manifest);
+ const descriptor=await signControl(options.signer,options.alias,BODY_DOMAIN,{version:1,purpose:BODY_PURPOSE,scope,carrierId:id,authorDeviceId,...{entityKey:binding.entityKey,bodyRevision:binding.bodyRevision},keyVersion,anchor:options.anchor,sourceSnapshotId:null,manifest:{sha256:hash,sizeBytes:manifest.length},chunks:[...sealedBody.newChunks].map(([sha256,b])=>({sha256,sizeBytes:b.length})).sort((a,b)=>a.sha256<b.sha256?-1:a.sha256>b.sha256?1:0)}) as Carrier;
  validateCarrier(descriptor,scope);return {descriptor,objects};
 }
 export async function verifyCarrier(descriptor:Carrier,scope:Scope,binding:BodyBinding,signer:SigningPort,publicKey:string){
@@ -65,13 +64,13 @@ export async function openCarrier(options:{descriptor:Carrier;scope:Scope;bindin
   if(b.sourceSnapshotId!==null){
    // A frozen v1 manifest is a byte locator, never a business input. Only the
    // necessary body object is selected; all bundled state is ignored.
-   const codec=new WatchCloudCodec(crypto,guard),legacy=await codec.decryptManifest(key,b.sourceSnapshotId,manifest);
+   const legacy=await decryptCloudManifest(crypto,key,b.sourceSnapshotId,manifest);
    if(legacy.keyVersion!==b.keyVersion||cloudCompatibility(legacy).readOnly||cloudHasUnknownData(legacy))throw Error('body_legacy_mapping_unavailable');
    const selected=legacy.objects.filter(o=>o.name===(binding.kind==='book'?bodyObjectName('book',binding.logicalId):'notes-assets.zip'));
    if(selected.length!==1||selected.some(o=>o.entryRef||o.originalBytes>64*1024*1024||cloudCompatibility(o).readOnly||cloudHasUnknownData(o)))throw Error('body_legacy_mapping_unavailable');
    const closure=new Map<string,number>();for(const o of selected)for(const c of o.chunks){if(closure.has(c.ciphertextSha256)&&closure.get(c.ciphertextSha256)!==c.ciphertextBytes)throw Error('closure_incomplete');closure.set(c.ciphertextSha256,c.ciphertextBytes);}
    if(closure.size!==b.chunks.length||b.chunks.some(c=>closure.get(c.sha256)!==c.sizeBytes))throw Error('closure_incomplete');
-   const objects=await codec.restore(key,legacy,hash=>read(hash,closure.get(hash)!),selected),body=objects.get(selected[0]!.name)!;
+   const objects=await restoreCloudObjects(crypto,key,legacy,hash=>read(hash,closure.get(hash)!),selected),body=objects.get(selected[0]!.name)!;
    let raw=body;
    if(binding.kind==='asset'){const path=bodyObjectName('asset',binding.logicalId),directory=indexWrss(body);if(!directory.has(path)||directory.get(path)!.length>5*1024*1024)throw Error('source_identity_missing');raw=(await readWrssEntry(body,path,crypto.gunzip,{},directory))!;}
    if(carrierBodyRevision(binding.kind,binding.entityKey,sha256Hex(raw))!==binding.bodyRevision)throw Error('hash_mismatch');
@@ -91,7 +90,7 @@ export async function openCarrier(options:{descriptor:Carrier;scope:Scope;bindin
    for(const c of o.chunks){exact(c,['plaintextSha256','ciphertextSha256','plaintextBytes','ciphertextBytes','saltBase64','nonceBase64']);if(closure.has(c.ciphertextSha256)&&closure.get(c.ciphertextSha256)!==c.ciphertextBytes)throw Error('closure_incomplete');closure.set(c.ciphertextSha256,c.ciphertextBytes);}
   }
   if(closure.size!==b.chunks.length||b.chunks.some(c=>closure.get(c.sha256)!==c.sizeBytes))throw Error('closure_incomplete');
-  const decoded=await new WatchCloudCodec(crypto,guard).restore(key,snapshot,hash=>read(hash,closure.get(hash)!));
+  const decoded=await restoreCloudObjects(crypto,key,snapshot,hash=>read(hash,closure.get(hash)!));
   const digest=new ContentSha256();for(const o of m.objects){const raw=decoded.get(o.name)!;
    for(let at=0;at<raw.length;at+=262144){digest.update(raw.subarray(at,Math.min(raw.length,at+262144)));if(at+262144<raw.length)await options.yieldControl?.();}
   }

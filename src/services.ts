@@ -11,7 +11,8 @@ import {registerNoteAssetPath} from './notes/presentation';
 import {idleHit} from './diagnostics/idle-counters';
 import {clearCloudSqlState} from './cloud/state-sql';
 import {createNoteAssetStat,createNoteAssetReader,createNoteAssetWriter,createNoteAssetCollector} from './notes/cloud-assets';
-import {readReaderBody} from './reader/body-state.ts';
+import {attachReaderBodyError,getReaderBodyError,readReaderBody} from './reader/body-state.ts';
+import {logContentDownloadError} from './ui/content-downloading.ts';
 import {querySyncPages} from './sync/sql-pages.ts';
 import {readNovelDirectory} from "./reader/novel.ts";
 import {followCurrentReaderTheme} from './browser/open';
@@ -493,7 +494,10 @@ export const services: AppServices = {
         const article=await (await openWatchV3Books())?.chapter(id, reportDownload(id));
         if(article?.rawContent)article.contentBlocks=await buildArticleBlocksAsync(article.rawContent,article);
         return article??null;
-      }catch{ return {id,title:previous?.id===id?previous.title:'章节',link:previous?.id===id?previous.link:undefined,content:'',readerBodyState:'failed'}; }
+      }catch(error){
+        logContentDownloadError('getArticle.syncV3Book',error);
+        return attachReaderBodyError<Article>({id,title:previous?.id===id?previous.title:'章节',link:previous?.id===id?previous.link:undefined,content:'',readerBodyState:'failed'},error);
+      }
     }
     appLogger.d('DetailScreen','Load article');
     await init();
@@ -514,7 +518,7 @@ export const services: AppServices = {
     const body=await readReaderBody(db,importedTextStore,id,link,async()=>{
       const native=await repo.getArticleBody(Number(id));
       if(native?.trim())return native;
-      return cloudBody().catch(()=>null);
+      return cloudBody().catch(error=>{logContentDownloadError('getArticle.cloudBody',error);return null;});
     },rows[0].description,async itemId=>{
       const chapter=await readSyncV3PendingBookChapter(db,itemId,undefined,reportDownload(id));
       if(chapter)return chapter;
@@ -526,6 +530,8 @@ export const services: AppServices = {
     const article=traceServiceWork("reader.mapArticle",()=>mapArticle(rows[0]));
     article.importedText=body.importedText;
     article.readerBodyState=body.readerBodyState;
+    const bodyError=getReaderBodyError(body);
+    if(bodyError!==undefined)attachReaderBodyError(article,bodyError);
     article.rawContent=String(body.rawContent??"");
     const reused=reusableArticleContent(previous,article);
     const useFallbackBlocks=!article.rawContent&&!!body.contentBlocks;
