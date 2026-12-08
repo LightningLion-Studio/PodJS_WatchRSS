@@ -14,6 +14,20 @@ export interface FeedCardGeometry {
   top: number;
 }
 
+export const RESUME_CARD_HORIZONTAL_PADDING = 14;
+
+export function formatResumeChapterTitle(
+  title: string,
+  cardWidth: number,
+  measure: (text: string) => number,
+  horizontalPadding = RESUME_CARD_HORIZONTAL_PADDING,
+): string {
+  const normalized = title.replace(/\s+/g, ' ').trim();
+  if (!normalized) return '';
+  const available = Math.max(1, cardWidth - 2 * horizontalPadding);
+  return measuredLines(normalized, available, measure, 1)[0] ?? '';
+}
+
 export function createFeedCardLayouts(measure: Measure) {
   const cache = createKeyedMemo<string>();
   const titleWidth = measure(14);

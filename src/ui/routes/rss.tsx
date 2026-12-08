@@ -2,7 +2,9 @@ import {isSyncV3Book} from '../../sync-v3/book-id';
 import {useModalInput} from '../modal-input.ts';
 import {novelBookSource,novelResumeChapter,type NovelChapter} from "../../reader/novel.ts";
 import {Text,View} from "@pocketjs/framework/components";
+import {getOps} from "@pocketjs/framework/host";
 import {createEffect,createSignal,onCleanup,Show} from "solid-js";
+import {formatResumeChapterTitle} from "../feed-card-layout.ts";
 import {
   CHANNEL_SHARE_QR_HINT,
   type ShareHandler,
@@ -95,6 +97,49 @@ export function RssRoutes(props: RssRoutesProps) {
     if(active&&props.services.listNovelChapters)void props.services.listNovelChapters(source).then(chapters=>{if(!cancelled)setResumeChapter(novelResumeChapter(chapters));}).catch(error=>{if(!cancelled)props.setError(String(error));});
     onCleanup(()=>{cancelled=true;});
   });
+
+  const resumeEntry = () => {
+    const chapter = resumeChapter();
+    if (!chapter) return [];
+    return [
+      {
+        height: 54,
+        render: () => {
+          const current = () => resumeChapter() ?? chapter;
+          const title = () =>
+            formatResumeChapterTitle(
+              current().title,
+              props.width - 36,
+              (text) => getOps().measureText(text, 0),
+            );
+          return (
+            <View
+              focusable
+              accessibilityRole="button"
+              accessibilityLabel={`继续阅读：${current().title}`}
+              onPress={() => {
+                const target = resumeChapter();
+                if (target && !props.busy()) void props.openArticle(target);
+              }}
+              class="absolute inset-0 rounded-[20] bg-[#23272a] overflow-hidden active:scale-96"
+            >
+              <Text
+                class="absolute left-[14] right-[14] h-[18] overflow-hidden text-sm leading-[18] text-center text-[#f5f5f5]"
+                style={{ insetT: title() ? 10 : 18 }}
+              >
+                继续阅读
+              </Text>
+              <Show when={title()}>
+                <Text class="absolute left-[14] right-[14] top-[30] h-[14] overflow-hidden text-xs leading-[14] text-center text-[#b6b6b6]">
+                  {title()}
+                </Text>
+              </Show>
+            </View>
+          );
+        },
+      },
+    ];
+  };
 
   return (
     <>
@@ -225,7 +270,7 @@ export function RssRoutes(props: RssRoutesProps) {
       </Show>
       <Show when={props.page() === "articles"}>
         <RssFeedScreen
-          leading={resumeChapter()?[{height:54,render:()=> <View focusable accessibilityRole="button" accessibilityLabel={'继续阅读：'+resumeChapter()!.title} onPress={()=>{const chapter=resumeChapter();if(chapter&&!props.busy())void props.openArticle(chapter);}} class="absolute inset-0 rounded-[20] bg-[#23272a] items-center justify-center active:scale-96"><Text class="text-sm text-[#f5f5f5]">继续阅读</Text><Text class="text-xs text-[#b6b6b6]">{resumeChapter()!.title.length>16?resumeChapter()!.title.slice(0,16)+'…':resumeChapter()!.title}</Text></View>}]:[]}
+          leading={resumeEntry()}
           width={props.width}
           height={props.height}
           active={props.active()}
