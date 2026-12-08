@@ -6,7 +6,7 @@ const scenarios=['4','8','delayed','timeout','reader-timeout-warning','reader-ba
  'bluetooth-revalidation','bluetooth-background-replacement',
  'bluetooth-rss-action-confirm','bluetooth-rss-action-delete','bluetooth-rss-action-unread','bluetooth-rss-action-later',
  'bluetooth-rss-action-qr','bluetooth-rss-action-system','bluetooth-rss-action-leave','bluetooth-rss-action-cancel',
- 'bluetooth-video-pan','bluetooth-feed-open','bluetooth-feed-open-slow','bluetooth-feed-open-slow-fail','bluetooth-feed-open-slow-back','bluetooth-feed-open-slow-background','bluetooth-feed-open-slow-account','bluetooth-feed-open-with-warning','bluetooth-feed-actions','bluetooth-feed-actions-leave','bluetooth-feed-reload','bluetooth-feed-stalled-reload-leave','bluetooth-search-restore',
+ 'bluetooth-video-pan','bluetooth-feed-mark-read-background','bluetooth-feed-open','bluetooth-feed-open-slow','bluetooth-feed-open-slow-fail','bluetooth-feed-open-slow-back','bluetooth-feed-open-slow-background','bluetooth-feed-open-slow-account','bluetooth-feed-open-with-warning','bluetooth-feed-actions','bluetooth-feed-actions-leave','bluetooth-feed-reload','bluetooth-feed-stalled-reload-leave','bluetooth-search-restore',
  'bluetooth-home-disclosure','bluetooth-safe-home','bluetooth-safe-articles','bluetooth-safe-notes','bluetooth-safe-settings','bluetooth-safe-settings-background-read','bluetooth-safe-settings-account-query',
  'bluetooth-idle-input','bluetooth-list-pull','bluetooth-list-fling','bluetooth-swipe-menu',
  'bluetooth-share-query','bluetooth-feed-restored-stall','bluetooth-feed-open-slow-cloud-init',

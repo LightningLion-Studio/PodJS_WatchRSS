@@ -32,6 +32,8 @@ const rssAction=mode.startsWith('bluetooth-rss-action-');
 const rssProbe=mode.startsWith('bluetooth-feed-');
 const slowArticleOpen=mode.startsWith('bluetooth-feed-open-slow');
 const warningThenOpen=mode.startsWith('bluetooth-feed-open-with-warning');
+const slowMarkRead=mode==='bluetooth-feed-mark-read-background';
+const pendingArticleFetch=mode==='bluetooth-feed-open'||warningThenOpen||slowArticleOpen;
 const restoredFeedStall=mode==='bluetooth-feed-restored-stall';
 const shareQuery=mode==='bluetooth-share-query';
 const listPull=mode==='bluetooth-list-pull';
@@ -100,7 +102,10 @@ ops.loadPakImage=(source:string)=>{const id=next++;textures.set(id,source);retur
 ops.setImage=(id:number,handle:number)=>images.set(id,textures.get(handle)??'');ops.uploadTexture=()=>next++;ops.freeTexture=()=>{};ops.measureText=(s:string)=>s.length*8;
 ops.wrapText=()=>[];ops.getLayout=()=>({x:0,y:0,w:233,h:193});ops.getProp=(id:number,key:number)=>props.get(id)?.get(key)??0;
 (globalThis as any).pod={capabilities:()=>JSON.stringify(['data.kv','runtime.timer','text.layout','net.discovery','input.text','system.share',...(videoCase?['media.video']:[]),...(hostPending?['data.sqlite']:[])]),displayMetrics:()=>JSON.stringify({logicalWidth:233,logicalHeight:233,physicalWidth:466,physicalHeight:466,density:2,shape:'round',safeInsets:{top:0,right:0,bottom:0,left:0}}),kvGet:(k:string)=>kv.get(k),kvSet:(k:string,v:string)=>{kv.set(k,v);return 0;},kvDelete:(k:string)=>{kv.delete(k);return 0;},kvKeys:()=>JSON.stringify([...kv.keys()]),takeEvents:()=>JSON.stringify(events.splice(0)),emit:(line:string)=>{const r=JSON.parse(line);if(r.t==='service.cancel'){timers.delete(r.id);return;}if(r.t!=='service.request')return;let value:any=null;const {method,id,args}=r;
- if(method==='runtime.delay'){if(args.milliseconds===2500)exitTimerStarted=true;timers.set(id,clockMs+args.milliseconds);return;}
+ if(method==='runtime.delay'){if(args.milliseconds===2500)exitTimerStarted=true;// These cases isolate route ownership while the fast article path is pending.
+  if(!pendingArticleFetch||args.milliseconds!==60)timers.set(id,clockMs+args.milliseconds);
+  return;
+ }
  if(method==='application.activityState.write'||method==='app.activityState.write'){}
  else if(method==='input.inline.open'){
   inlineOpens++;
@@ -178,7 +183,7 @@ if(hostPending){
 if(noteCase||noteActionsCase||noteAction||noteDownload||noteListLoad||safeRoute==='notes'){
  const {memoRepository}=await import('../src/services.ts');
  memoRepository.initialize=async()=>{};
- memoRepository.list=async()=>{
+ memoRepository.listSummaries=async()=>{
   if(noteListLoad)await new Promise<void>(resolve=>{releaseNotes=resolve;});
   return [existingNote];
  };
@@ -238,13 +243,14 @@ if(rssAction){
  services.deleteArticle=writeRss;
 }
 let releaseSecondOpen:(()=>void)|undefined;
-if(mode==='bluetooth-feed-open'||warningThenOpen||slowArticleOpen)services.markRead=()=>{
- if(releaseOperation)return new Promise<void>(resolve=>{releaseSecondOpen=resolve;});
- return new Promise<void>((resolve,reject)=>{
+if(pendingArticleFetch)services.getArticle=()=>{
+ if(releaseOperation)return new Promise(resolve=>{releaseSecondOpen=()=>resolve(article);});
+ return new Promise((resolve,reject)=>{
   releaseOperation=mode.endsWith('-fail')||mode.endsWith('-error')
-   ?()=>reject(new Error('fixture markRead failed')):resolve;
+   ?()=>reject(new Error('fixture article fetch failed')):()=>resolve(article);
  });
 };
+if(slowMarkRead)services.markRead=deferOperation;
 if(articleActionsBackProbe||mode.startsWith('bluetooth-feed-actions'))services.getArticle=async()=>{await deferOperation();return article;};
 if(rssFromReader||restoredFeedStall)services.listArticles=async()=>{
  await new Promise<void>(resolve=>{releaseFeed=resolve;});
@@ -833,6 +839,16 @@ if(mode.startsWith('bluetooth')||noteActionsCase)test(`production route: ${mode}
    await assertOnce('articles');
    return;
   }
+  if(slowMarkRead){
+   press('Article');
+   await pump();
+   expect(releaseOperation).toBeDefined();
+   expect(state().at(-1)).toBe('reader');
+   releaseOperation!();
+   await pump();
+   expect(state().at(-1)).toBe('reader');
+   return;
+  }
   if(warningThenOpen){
    const open=pressHandler('Article');
    await network(true);
@@ -862,7 +878,7 @@ if(mode.startsWith('bluetooth')||noteActionsCase)test(`production route: ${mode}
     expect(warnings()).toHaveLength(1);
     close();
     await pump();
-    expect(displayed('Error: fixture markRead failed')).toBe(true);
+    expect(displayed('Error: fixture article fetch failed')).toBe(true);
    }else{
     expect(state().at(-1)).toBe('reader');
     if(mode.endsWith('-stale-continue'))close();
@@ -966,7 +982,7 @@ if(mode.startsWith('bluetooth')||noteActionsCase)test(`production route: ${mode}
     expect(warnings()).toHaveLength(1);
     press('继续');
     await pump();
-    expect(displayed('Error: fixture markRead failed')).toBe(true);
+    expect(displayed('Error: fixture article fetch failed')).toBe(true);
    }else{
     if(releaseSecondOpen){
      expect(state().at(-1)).toBe('articles');
