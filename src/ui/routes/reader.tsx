@@ -170,6 +170,7 @@ export function ReaderRoutes(props: ReaderRoutesProps) {
               progress={download().progress()}
               active={props.active()}
               onRetry={() => download().retry()}
+              onBack={() => { props.popPage(); }}
             />
           );
         }}

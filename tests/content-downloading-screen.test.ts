@@ -1,7 +1,7 @@
 import {expect,test} from "bun:test";
 import {
  CONTENT_DOWNLOAD_FAILED,CONTENT_DOWNLOAD_INTERRUPTED,CONTENT_DOWNLOAD_MISSING,CONTENT_DOWNLOAD_NOT_READY,
- clampLines,cometOpacity,contentDownloadHint,contentDownloadPercent,contentDownloadProgressSource,contentDownloadStageLabel,
+ clampLines,contentDownloadActions,contentDownloadBlocks,contentDownloadHint,contentDownloadMetrics,contentDownloadPercent,contentDownloadProgressSource,contentDownloadStageLabel,contentDownloadSweep,
  createContentDownloadSession,loadContentUntilReady,safeBandWidth,settleWithin,stackBlocks,
  type ContentBodyState,type ContentDownloadProgress,
 } from "../src/ui/content-downloading.ts";
@@ -52,34 +52,61 @@ test("round bands keep every corner inside the display circle",()=>{
  expect(safeBandWidth(200,240,0,18,false,14)).toBe(172);
 });
 
-test("downloading and error stacks fit the 233 round display",()=>{
- const size=233;
- const check=(blocks:Parameters<typeof stackBlocks>[1],widths:Partial<Record<string,number>>)=>{
-  const tops=stackBlocks(size,blocks);
-  for(const block of blocks){
-   const need=widths[block.key];
-   if(need!==undefined)expect(safeBandWidth(size,size,tops[block.key],block.height,true,6)).toBeGreaterThanOrEqual(need);
-  }
-  return tops;
- };
- // Two title lines of ≥140 px, the 66 px ring and a one-line hint.
- const downloading=check([{key:'title',height:36,gap:0},{key:'ring',height:66,gap:10},{key:'stage',height:18,gap:10},{key:'hint',height:15,gap:2}],{title:140,ring:66,hint:140});
- expect(downloading.title).toBeGreaterThan(30);
- // Error: one title line, badge, two hint lines and the 120 px retry pill.
- check([{key:'title',height:18,gap:0},{key:'ring',height:40,gap:10},{key:'stage',height:18,gap:8},{key:'hint',height:30,gap:2},{key:'button',height:32,gap:10}],{title:120,hint:120,button:120});
+test("downloading and error stacks stay inside every supported round display",()=>{
+ for(const size of [195,233,265]){
+  const metrics=contentDownloadMetrics(size,size,true);
+  const fits=(blocks:ReturnType<typeof contentDownloadBlocks>,need:Partial<Record<string,number>>)=>{
+   const tops=stackBlocks(size,blocks);
+   expect(tops[blocks[0]!.key]).toBeGreaterThanOrEqual(metrics.margin);
+   const last=blocks[blocks.length-1]!;
+   expect(tops[last.key]+last.height).toBeLessThanOrEqual(size-metrics.margin);
+   for(const block of blocks)
+    expect(safeBandWidth(size,size,tops[block.key],block.height,true,metrics.margin)).toBeGreaterThanOrEqual(need[block.key]??0);
+   return tops;
+  };
+  // Tallest downloading stack: ring, full title, stage and a one-line hint (10 CJK glyphs ≈ 120).
+  fits(contentDownloadBlocks(metrics,false,metrics.titleLines,1,0),{ring:metrics.ring,title:120,stage:112,hint:120});
+  // Tallest error stack: badge, failure title, two reason lines and both action pills.
+  const blocks=contentDownloadBlocks(metrics,true,0,2,2);
+  const tops=fits(blocks,{ring:metrics.badge,stage:80,hint:120,button:104});
+  const pills=contentDownloadActions(safeBandWidth(size,size,tops.button,metrics.button,true,metrics.margin),2);
+  expect(pills.width).toBeGreaterThanOrEqual(48);
+  expect(metrics.button).toBeGreaterThanOrEqual(34);
+ }
+});
+
+test("metrics scale with the display and cap text columns off round screens",()=>{
+ expect(contentDownloadMetrics(195,195,true)).toMatchObject({ring:59,badge:36,button:34,titleLines:1,margin:6});
+ expect(contentDownloadMetrics(233,233,true)).toMatchObject({ring:70,badge:44,button:36,titleLines:2});
+ expect(contentDownloadMetrics(265,265,true).ring).toBe(80);
+ expect(contentDownloadMetrics(360,800,false)).toMatchObject({ring:80,margin:14,textCap:280});
+ expect(contentDownloadMetrics(200,240,false).textCap).toBe(172);
+ // The error stack has no article title; the downloading stack has no action row.
+ const metrics=contentDownloadMetrics(233,233,true);
+ expect(contentDownloadBlocks(metrics,true,2,2,0).map(block=>block.key)).toEqual(['ring','stage','hint']);
+ expect(contentDownloadBlocks(metrics,false,2,1,2).map(block=>block.key)).toEqual(['ring','title','stage','hint']);
+});
+
+test("action pills share the band and never exceed it",()=>{
+ expect(contentDownloadActions(113,2)).toEqual({width:52,total:112});
+ expect(contentDownloadActions(300,2)).toEqual({width:96,total:200});
+ expect(contentDownloadActions(300,1)).toEqual({width:132,total:132});
+ expect(contentDownloadActions(90,1)).toEqual({width:90,total:90});
+ expect(contentDownloadActions(300,0)).toEqual({width:0,total:0});
+});
+
+test("ring sweep is quantized to whole degrees and never collapses to a box",()=>{
+ expect(contentDownloadSweep(0)).toBe(.1);
+ expect(contentDownloadSweep(50.04)).toBe(180);
+ expect(contentDownloadSweep(50.1)).toBe(180);
+ expect(contentDownloadSweep(100)).toBe(360);
+ expect(contentDownloadSweep(140)).toBe(360);
 });
 
 test("titles clamp with an ellipsis that fits the line",()=>{
  const measure=(text:string)=>[...text].length*10;
  expect(clampLines(['一二三四五','六七八九十','十一'],2,50,measure)).toEqual(['一二三四五','六七八九…']);
  expect(clampLines(['短'],2,50,measure)).toEqual(['短']);
-});
-
-test("comet tail fades behind the head and wraps around the ring",()=>{
- expect(cometOpacity(5,20,5,9)).toBe(1);
- expect(cometOpacity(4,20,5,9)).toBeGreaterThan(cometOpacity(3,20,5,9));
- expect(cometOpacity(19,20,1,9)).toBeGreaterThan(.16);
- expect(cometOpacity(6,20,5,9)).toBe(.16);
 });
 
 test("settleWithin opens directly only for work that beats the timer",async()=>{

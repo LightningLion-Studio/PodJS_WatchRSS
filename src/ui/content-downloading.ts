@@ -77,10 +77,55 @@ export function stackBlocks(height:number,blocks:readonly ContentDownloadBlock[]
  return tops;
 }
 
-/** Comet tail: 1 at the head, fading over `tail` dots, never below `floor`. */
-export function cometOpacity(index:number,count:number,head:number,tail:number,floor=.16):number{
- const behind=((head-index)%count+count)%count;
- return behind>=tail?floor:floor+(1-floor)*Math.pow(1-behind/tail,1.6);
+export const CONTENT_TITLE_LINE=18,CONTENT_STAGE_LINE=18,CONTENT_FAILED_LINE=20,CONTENT_HINT_LINE=15;
+export interface ContentDownloadMetrics{
+ /** Progress ring diameter and stroke. */
+ ring:number;stroke:number;
+ /** Failure badge diameter. */
+ badge:number;
+ /** Action pill height. */
+ button:number;
+ /** Title lines shown while downloading. */
+ titleLines:number;
+ /** Distance kept from the display edge. */
+ margin:number;
+ /** Widest text column, so phones do not stretch one line across the screen. */
+ textCap:number;
+}
+/** Sizes for 195/233/265 round watches, square watches and phones, in logical units. */
+export function contentDownloadMetrics(width:number,height:number,round:boolean):ContentDownloadMetrics{
+ const side=Math.min(width,height),compact=side<210,margin=round?6:14;
+ return {
+  ring:Math.max(56,Math.min(80,Math.round(side*.3))),stroke:4,badge:compact?36:44,button:compact?34:36,
+  titleLines:compact?1:2,margin,textCap:round?side:Math.max(0,Math.min(280,width-2*margin)),
+ };
+}
+
+/** Ring on top (narrowest band), text in the wide middle, actions below. */
+export function contentDownloadBlocks(metrics:ContentDownloadMetrics,failed:boolean,titleLines:number,hintLines:number,actions:number):ContentDownloadBlock[]{
+ if(failed)return [
+  {key:'ring',height:metrics.badge,gap:0},
+  {key:'stage',height:CONTENT_FAILED_LINE,gap:8},
+  {key:'hint',height:hintLines*CONTENT_HINT_LINE,gap:4},
+  ...(actions>0?[{key:'button' as const,height:metrics.button,gap:12}]:[]),
+ ];
+ return [
+  {key:'ring',height:metrics.ring,gap:0},
+  ...(titleLines>0?[{key:'title' as const,height:titleLines*CONTENT_TITLE_LINE,gap:10}]:[]),
+  {key:'stage',height:CONTENT_STAGE_LINE,gap:4},
+  {key:'hint',height:hintLines*CONTENT_HINT_LINE,gap:1},
+ ];
+}
+
+/** Whole-degree sweep, so equal frames write nothing. A zero sweep would draw a plain box. */
+export const contentDownloadSweep=(percent:number)=>Math.max(.1,Math.round(Math.max(0,Math.min(100,percent))*3.6));
+
+export const CONTENT_ACTION_GAP=8;
+/** Equal pills centered in `band`: one wide pill, or two that share the band. */
+export function contentDownloadActions(band:number,count:number):{width:number;total:number}{
+ if(count<=0)return {width:0,total:0};
+ const width=Math.max(0,Math.min(count>1?96:132,Math.floor((band-(count-1)*CONTENT_ACTION_GAP)/count)));
+ return {width,total:width*count+(count-1)*CONTENT_ACTION_GAP};
 }
 
 export interface ContentLoadOptions<T>{
