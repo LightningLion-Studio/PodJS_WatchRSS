@@ -5,7 +5,7 @@ import {memoizeSchemaInit, missingDdlStatements} from '../core/schema-memo';
 import type {SqlDatabase} from '../core/types';
 import type {BusinessRevision} from '../sync-v2/business-revision';
 import type {LocalCipher} from '../sync-v2/store';
-import {canonical, type EntityType} from './crypto';
+import {canonical, planes, type EntityType} from './crypto';
 import type {Intent, Outbox, OutboxQuarantineRecord, Projection, PullPageMeta, PullQuarantineRecord, SyncStore} from './engine';
 import {HlcClock} from './hlc';
 import type {Entity, Op} from './http';
@@ -19,7 +19,8 @@ const P = 'sync3_watch_';
 const T_ADOPTED = P + 'adopted', T_ADOPTION = P + 'adoption', T_RECEIPTS = P + 'receipts',
   T_CAS = P + 'cas', T_CURSOR = P + 'cursor', T_ENTITIES = P + 'entities', T_OUTBOX = P + 'outbox',
   T_QUARANTINE = P + 'quarantine', T_OUTBOX_QUARANTINE = P + 'outbox_quarantine', T_HLC = P + 'hlc',
-  T_META = P + 'meta';
+  T_META = P + 'meta', T_DEFERRED = P + 'deferred';
+const isQuotaExemptIntent = (intent: Intent) => planes[intent.entityType] === 'state' || intent.payload.deleted === true;
 const REV = 'business_sync_revision', CT = 'CREATE TABLE IF NOT EXISTS ' + P;
 const WS = ' WHERE scope=?', WK = WS + ' AND kind=? AND id=?';
 const INS = 'INSERT OR REPLACE INTO ', DEL = 'DELETE FROM ', SEL = 'SELECT ';
@@ -34,11 +35,12 @@ const schema = [
   CT + `cursor (scope TEXT PRIMARY KEY,library_id${NT},seq${NT})`,
   CT + `entities (${SC},stage INTEGER NOT NULL,kind${NT},id${NT},deleted INTEGER NOT NULL,owner TEXT,value${NT},PRIMARY KEY(scope,stage,kind,id))`,
   `CREATE INDEX IF NOT EXISTS ${T_ENTITIES}_owner ON ${T_ENTITIES}(scope,stage,owner) WHERE owner IS NOT NULL`,
-  CT + `outbox (${SC},kind${NT},id${NT},value${NT},op TEXT,legacy_blocked INTEGER NOT NULL DEFAULT 0,shelve_attempts INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(scope,kind,id))`,
+  CT + `outbox (${SC},kind${NT},id${NT},value${NT},op TEXT,legacy_blocked INTEGER NOT NULL DEFAULT 0,shelve_attempts INTEGER NOT NULL DEFAULT 0,quota_exempt INTEGER NOT NULL DEFAULT 0,quota_deferred_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(scope,kind,id))`,
   CT + `quarantine (${SC},kind${NT},id${NT},revision${NT},reason${NT},updated_at INTEGER NOT NULL,envelope TEXT,PRIMARY KEY(scope,kind,id))`,
   CT + `outbox_quarantine (${SC},kind${NT},id${NT},value${NT},reason${NT},updated_at INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 1,next_retry_at INTEGER NOT NULL DEFAULT 0,app_version${NT} DEFAULT '',PRIMARY KEY(scope,kind,id))`,
   CT + `hlc (scope TEXT PRIMARY KEY,last_hlc${NT},offset_ms INTEGER NOT NULL DEFAULT 0)`,
   CT + `meta (scope TEXT PRIMARY KEY,key_ring_version INTEGER NOT NULL)`,
+  CT + `deferred (${SC},phase${NT},library_id${NT},kind${NT},id${NT},version_key${NT},reason${NT},updated_at INTEGER NOT NULL,PRIMARY KEY(scope,phase,kind,id))`,
 ];
 const aad = (scope: string, area: string, kind: string, id: string) => canonical(['sync3-watch', scope, area, kind, id]);
 const revWhere = REV + ' WHERE epoch=? AND revision=CAST(? AS INTEGER)';
@@ -129,7 +131,11 @@ async function ensureColumns(db: Database) {
       }
     }
   };
-  await migrate(T_OUTBOX, [['shelve_attempts', 'INTEGER NOT NULL DEFAULT 0']]);
+  await migrate(T_OUTBOX, [
+    ['shelve_attempts', 'INTEGER NOT NULL DEFAULT 0'],
+    ['quota_exempt', 'INTEGER NOT NULL DEFAULT 0'],
+    ['quota_deferred_at', 'INTEGER NOT NULL DEFAULT 0'],
+  ]);
   await migrate(T_OUTBOX_QUARANTINE, [
     ['attempts', 'INTEGER NOT NULL DEFAULT 1'],
     ['next_retry_at', 'INTEGER NOT NULL DEFAULT 0'],
@@ -261,8 +267,8 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
           };
           const sealed = await this.c.seal(aad(this.s, 'intent', kind, id), intent);
           const stmt: Statement = {
-            sql: `INSERT OR IGNORE INTO ${T_OUTBOX} (scope,kind,id,value,op,legacy_blocked,shelve_attempts) VALUES (?,?,?,?,NULL,0,0)`,
-            params: [this.s, kind, id, sealed],
+            sql: `INSERT OR IGNORE INTO ${T_OUTBOX} (scope,kind,id,value,op,legacy_blocked,shelve_attempts,quota_exempt,quota_deferred_at) VALUES (?,?,?,?,NULL,0,0,?,0)`,
+            params: [this.s, kind, id, sealed, isQuotaExemptIntent(intent) ? 1 : 0],
           };
           const stmtBytes = encodeUtf8(JSON.stringify(stmt), 'strict').length;
           if (batch.length && (batch.length >= 4 || batchBytes + stmtBytes > 256 * 1024)) {
@@ -338,7 +344,7 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
     const {entityType: kind, entityId: id} = intent;
     const value = await this.c.seal(aad(this.s, 'intent', kind, id), intent);
     const statements: Statement[] = [
-      {sql: `${INS}${T_OUTBOX} (scope,kind,id,value,op,legacy_blocked,shelve_attempts) VALUES (?,?,?,?,NULL,0,0)`, params: [this.s, kind, id, value]},
+      {sql: `${INS}${T_OUTBOX} (scope,kind,id,value,op,legacy_blocked,shelve_attempts,quota_exempt,quota_deferred_at) VALUES (?,?,?,?,NULL,0,0,?,0)`, params: [this.s, kind, id, value, isQuotaExemptIntent(intent) ? 1 : 0]},
       {sql: `${DEL}${T_OUTBOX_QUARANTINE}${WK}`, params: [this.s, kind, id]},
     ];
     if (basis) await writeBusiness(this.d, basis, statements);
@@ -378,8 +384,23 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
         },
       ]);
     }
-    const rows = await this.d.query(`${SEL}pending.kind,pending.id,pending.value FROM ${T_OUTBOX} AS pending WHERE pending.scope=? AND pending.legacy_blocked=0 AND NOT EXISTS (${SEL}1 FROM ${T_ENTITIES} AS parent WHERE parent.scope=pending.scope AND parent.stage=0 AND parent.id=pending.id AND parent.deleted=1 AND ((parent.kind='book' AND pending.kind='book_progress') OR (parent.kind='channel' AND pending.kind='channel_cursor'))) ORDER BY CASE WHEN pending.kind IN ('book','channel','folder') THEN 0 ELSE 1 END, pending.rowid LIMIT 8`, [this.s]);
+    const rows = await this.d.query(`${SEL}pending.kind,pending.id,pending.value FROM ${T_OUTBOX} AS pending WHERE pending.scope=? AND pending.legacy_blocked=0 AND NOT EXISTS (${SEL}1 FROM ${T_ENTITIES} AS parent WHERE parent.scope=pending.scope AND parent.stage=0 AND parent.id=pending.id AND parent.deleted=1 AND ((parent.kind='book' AND pending.kind='book_progress') OR (parent.kind='channel' AND pending.kind='channel_cursor'))) ORDER BY pending.quota_deferred_at ASC, CASE WHEN pending.kind IN ('book','channel','folder') THEN 0 ELSE 1 END, pending.rowid LIMIT 8`, [this.s]);
     return Promise.all(rows.map(row => readIntent(this.s, this.c, row)));
+  }
+  async pendingQuotaExempt(): Promise<Intent[]> {
+    await this.initialize();
+    const rows = await this.d.query(`${SEL}pending.kind,pending.id,pending.value FROM ${T_OUTBOX} AS pending WHERE pending.scope=? AND pending.legacy_blocked=0 AND (pending.quota_exempt=1 OR pending.kind IN ('book_progress','channel_cursor')) AND NOT EXISTS (${SEL}1 FROM ${T_ENTITIES} AS parent WHERE parent.scope=pending.scope AND parent.stage=0 AND parent.id=pending.id AND parent.deleted=1 AND ((parent.kind='book' AND pending.kind='book_progress') OR (parent.kind='channel' AND pending.kind='channel_cursor'))) ORDER BY CASE WHEN pending.kind IN ('book','channel','folder') THEN 0 ELSE 1 END, pending.rowid LIMIT 8`, [this.s]);
+    return Promise.all(rows.map(row => readIntent(this.s, this.c, row)));
+  }
+  async deferQuotaRejected(intents: readonly Intent[], nowMs: number = Date.now()) {
+    const targets = intents.filter(intent => !isQuotaExemptIntent(intent));
+    if (!targets.length) return;
+    await this.initialize();
+    const stamp = Math.max(1, Math.trunc(nowMs));
+    await this.d.transaction(targets.map(intent => ({
+      sql: `UPDATE ${T_OUTBOX} SET quota_deferred_at=?${WK} AND quota_exempt=0`,
+      params: [stamp, this.s, intent.entityType, intent.entityId],
+    })));
   }
   async prepare(intent: Intent, seal: () => Promise<Op>) {
     const row = await exact(this.d, this.s, this.c, intent);
@@ -402,12 +423,12 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
       const {entityType: kind, entityId: id} = retry;
       const value = await this.c.seal(aad(this.s, 'intent', kind, id), retry);
       if (id === intent.entityId) {
-        await this.d.transaction([{sql: `UPDATE ${T_OUTBOX} SET value=?,op=NULL${clauses}`, params: [value, ...params]}]);
+        await this.d.transaction([{sql: `UPDATE ${T_OUTBOX} SET value=?,op=NULL,quota_exempt=?,quota_deferred_at=0${clauses}`, params: [value, isQuotaExemptIntent(retry) ? 1 : 0, ...params]}]);
         return !!await exact(this.d, this.s, this.c, retry);
       }
       statements.push({
-        sql: `INSERT INTO ${T_OUTBOX} (scope,kind,id,value) ${SEL}?,?,?,? WHERE EXISTS (${SEL}1 FROM ${T_OUTBOX}${clauses})`,
-        params: [this.s, kind, id, value, ...params],
+        sql: `INSERT INTO ${T_OUTBOX} (scope,kind,id,value,quota_exempt,quota_deferred_at) ${SEL}?,?,?,?,?,0 WHERE EXISTS (${SEL}1 FROM ${T_OUTBOX}${clauses})`,
+        params: [this.s, kind, id, value, isQuotaExemptIntent(retry) ? 1 : 0, ...params],
       });
     }
     statements.push({sql: `${DEL}${T_OUTBOX}${clauses}`, params});
@@ -432,7 +453,43 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
       }
       after = Number(rows.at(-1)!.rowid);
     }
-    await this.d.transaction([T_ENTITIES, T_CURSOR, T_ADOPTION, T_RECEIPTS, T_QUARANTINE].map(t => ({sql: DEL + t + WS, params: [this.s]})));
+    await this.d.transaction([T_ENTITIES, T_CURSOR, T_ADOPTION, T_RECEIPTS, T_QUARANTINE, T_DEFERRED].map(t => ({sql: DEL + t + WS, params: [this.s]})));
+  }
+  async deferEntity(phase: 'capture' | 'project', libraryId: string, kind: EntityType, id: string, versionKey: string, reason: string, nowMs: number = Date.now()) {
+    await this.initialize();
+    await this.d.transaction([{
+      sql: `${INS}${T_DEFERRED} (scope,phase,library_id,kind,id,version_key,reason,updated_at) VALUES (?,?,?,?,?,?,?,?)`,
+      params: [this.s, phase, libraryId, kind, id, versionKey, reason, Math.trunc(nowMs)],
+    }]);
+  }
+  async isEntityDeferred(phase: 'capture' | 'project', libraryId: string, kind: EntityType, id: string, versionKey: string) {
+    await this.initialize();
+    return !!(await this.d.query(
+      `${SEL}1 FROM ${T_DEFERRED}${WS} AND phase=? AND library_id=? AND kind=? AND id=? AND version_key=? LIMIT 1`,
+      [this.s, phase, libraryId, kind, id, versionKey],
+    )).length;
+  }
+  async clearDeferredEntity(phase: 'capture' | 'project', kind: EntityType, id: string) {
+    await this.initialize();
+    await this.d.transaction([{
+      sql: `${DEL}${T_DEFERRED}${WS} AND phase=? AND kind=? AND id=?`,
+      params: [this.s, phase, kind, id],
+    }]);
+  }
+  async deferredEntities(phase?: 'capture' | 'project') {
+    await this.initialize();
+    const rows = phase
+      ? await this.d.query(`${SEL}phase,library_id,kind,id,version_key,reason,updated_at FROM ${T_DEFERRED}${WS} AND phase=? ORDER BY updated_at ASC, kind ASC, id ASC`, [this.s, phase])
+      : await this.d.query(`${SEL}phase,library_id,kind,id,version_key,reason,updated_at FROM ${T_DEFERRED}${WS} ORDER BY updated_at ASC, kind ASC, id ASC`, [this.s]);
+    return rows.map(row => ({
+      phase: String(row.phase) as 'capture' | 'project',
+      libraryId: String(row.library_id),
+      entityType: String(row.kind) as EntityType,
+      entityId: String(row.id),
+      versionKey: String(row.version_key),
+      reason: String(row.reason),
+      updatedAt: Number(row.updated_at),
+    }));
   }
   async quarantine(records: PullQuarantineRecord[]) {
     if (!records.length) return;

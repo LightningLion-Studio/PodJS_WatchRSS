@@ -10,11 +10,19 @@ import {requestWatchTitleLines} from '../reader/platform-title.ts';
 import {presetContentFont} from '../reader/content-layout.ts';
 import {resolvedReaderStyle,type ReaderPreset} from '../reader/preset.ts';
 import type {ReaderFontResolver} from '../reader/font-assets.ts';
+export const MAX_READER_TITLE_CHARS=240;
+export function clampReaderTitle(title:string,maxChars=MAX_READER_TITLE_CHARS):string{
+ if(title.length<=maxChars)return title;
+ let end=Math.max(1,maxChars-1);
+ const code=title.charCodeAt(end-1);
+ if(code>=0xd800&&code<=0xdbff&&end>1)end--;
+ return title.slice(0,end).trimEnd()+'…';
+}
 export type ReaderTitleLayoutState = {settled:boolean;native:boolean};
 export function useReaderTitle(title:Accessor<string>,width:Accessor<number>,preset:Accessor<ReaderPreset>,fonts:Accessor<ReaderFontResolver>,profile:"compose"|"preview"="compose",onLayoutState?:(state:ReaderTitleLayoutState)=>void){
  const [lines,setLines]=createSignal<string[]>([]);
  createEffect(()=>{
-  const text=title(),w=width(),p=preset(),resolve=fonts(),font=presetContentFont(p,'title'),spec=resolvedReaderStyle(p,'title');
+  const text=clampReaderTitle(title()),w=width(),p=preset(),resolve=fonts(),font=presetContentFont(p,'title'),spec=resolvedReaderStyle(p,'title');
   let current=true,native=false;
   const notify=(state:ReaderTitleLayoutState)=>{if(current)untrack(()=>onLayoutState?.(state));};
   onCleanup(()=>{current=false;});

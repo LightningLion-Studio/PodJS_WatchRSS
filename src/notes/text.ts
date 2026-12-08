@@ -90,6 +90,31 @@ export function* noteHtmlListNumberSteps(value:string):Generator<void,Map<number
  while(lists.length)yield* finish(lists.pop());
  return numbers;
 }
+function replaceBracketParen(value:string,image:boolean):string{
+ const needle=image?'![':'[';
+ const first=value.indexOf(needle);
+ if(first===-1)return value;
+ const openLen=needle.length;
+ let out='',cursor=0,pos=first;
+ while(pos!==-1){
+  const closeBracket=value.indexOf(']',pos+openLen);
+  if(closeBracket===-1)break;
+  if((image||closeBracket>pos+openLen)&&value.charCodeAt(closeBracket+1)===40){
+   const closeParen=value.indexOf(')',closeBracket+2);
+   if(closeParen===-1)break;
+   const inner=value.slice(pos+openLen,closeBracket);
+   out+=value.slice(cursor,pos)+(image?`[图片：${inner}]`:inner);
+   cursor=closeParen+1;
+   pos=value.indexOf(needle,cursor);
+   continue;
+  }
+  pos=value.indexOf(needle,closeBracket+1);
+ }
+ return cursor===0?value:out+value.slice(cursor);
+}
+export function stripMarkdownLinks(value:string):string{
+ return replaceBracketParen(replaceBracketParen(value,true),false);
+}
 // Title and preview projections retain ordered markers in the source.
 function projectNoteText(value:string,preserveListNumbers:boolean,continuation=false):string{
  const html=value
@@ -99,9 +124,7 @@ function projectNoteText(value:string,preserveListNumbers:boolean,continuation=f
   .replace(/<li(?:[ \t\n\v\f\r][^>]*)?>/gi,'- ')
   .replace(/<\/(?:p|div|h[1-6]|li|ul|ol|blockquote|table|tr)>/gi,'\n')
   .replace(/<\/?(?:p|div|span|b|strong|i|em|u|s|strike|del|ol|ul|li|br|h[1-6]|blockquote|code|a|img|mark|table|thead|tbody|tr|th|td)(?:[ \t\n\v\f\r][^>]*)?>/gi,'');
- const markdown=nativeEntities(html)
-  .replace(/!\[([^\]]*)\]\([^)]*\)/g,'[图片：$1]')
-  .replace(/\[([^\]]+)\]\([^)]*\)/g,'$1')
+ const markdown=stripMarkdownLinks(nativeEntities(html))
   .replace(/^#{1,6}[ \t\n\v\f\r]+/gm,'')
   .replace(/^>[ \t\n\v\f\r]?/gm,'')
   .replace(preserveListNumbers?/^[ \t\n\v\f\r]*[-*+] /gm:/^[ \t\n\v\f\r]*(?:[-*+] |\d+\. )/gm,'')

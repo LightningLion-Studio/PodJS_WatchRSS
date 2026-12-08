@@ -339,6 +339,8 @@ export async function resolveConflict(ctx: Context, local: Intent, remote: Confl
 type WriteApi = Pick<SyncV3Http, 'ops' | 'checkBlobs' | 'putBlob'> & Partial<Pick<SyncV3Http, 'uploadBlobs' | 'setBlobTransport'>>;
 export interface Outbox {
   pending(nowMs?: number): Promise<Intent[]>;
+  pendingQuotaExempt?(nowMs?: number): Promise<Intent[]>;
+  deferQuotaRejected?(intents: readonly Intent[], nowMs?: number): Promise<void>;
   /** Build and atomically persist an immutable Op for the intent, for idempotent network retries. */
   prepare(intent: Intent, seal: () => Promise<Op>): Promise<Op>;
   /** Replace the same intent version only. A concurrent edit must stay queued. */
@@ -361,16 +363,36 @@ export async function flushOps(ctx: Context, http: WriteApi, outbox: Outbox, sta
   if (status.blobTransport) http.setBlobTransport?.(status.blobTransport);
   let wrote = false;
   let quotaExceeded = false;
-  let pending = (await outbox.pending(now())).sort((a, b) => Number(owners.has(b.entityType)) - Number(owners.has(a.entityType))).slice(0, 8);
+  const sortOwners = (list: Intent[]) => [...list].sort((a, b) => Number(owners.has(b.entityType)) - Number(owners.has(a.entityType)));
+  const intentKey = (intent: Intent) => `${intent.entityType}:${intent.entityId}`;
+  const allPending = sortOwners(await outbox.pending(now()));
+  let pending = allPending.slice(0, 8);
+  const attemptedExempt = new Set<string>();
+  let extraExemptChecked = false;
+  const deferQuota = async (intents: readonly Intent[]) => {
+    const nonExempt = intents.filter(intent => !isQuotaExempt(intent));
+    if (nonExempt.length) await outbox.deferQuotaRejected?.(nonExempt, now());
+  };
   const quarantine = async (intent: Intent, error: unknown) => {
     await outbox.quarantineIntent?.(intent, errorReason(error), now());
   };
   try {
-    for (let attempt = 0; pending.length && attempt <= 3; attempt++) {
+    for (let attempt = 0; pending.length && attempt <= 4; attempt++) {
       const candidates = quotaExceeded ? pending.filter(isQuotaExempt) : pending;
-      if (!candidates.length) return wrote;
+      if (!candidates.length) {
+        if (quotaExceeded && !extraExemptChecked) {
+          extraExemptChecked = true;
+          const extraSource = outbox.pendingQuotaExempt
+            ? await outbox.pendingQuotaExempt(now())
+            : allPending.slice(8).filter(isQuotaExempt);
+          const extra = sortOwners(extraSource.filter(intent => isQuotaExempt(intent) && !attemptedExempt.has(intentKey(intent)))).slice(0, 8);
+          if (extra.length) { pending = extra; continue; }
+        }
+        return wrote;
+      }
       const prepared: {intent: Intent; op: Op}[] = [];
       for (const intent of candidates) {
+        if (isQuotaExempt(intent)) attemptedExempt.add(intentKey(intent));
         try {
           const op = await outbox.prepare(intent, async () => {
             if (!isDecimal(intent.expectedVersion)) throw Error('invalid_request');
@@ -394,12 +416,23 @@ export async function flushOps(ctx: Context, http: WriteApi, outbox: Outbox, sta
           }
           if (kind === 'quota_exceeded') {
             quotaExceeded = true;
+            await deferQuota([intent]);
             if (!isQuotaExempt(intent)) continue;
           }
           throw error;
         }
       }
-      if (!prepared.length) return wrote;
+      if (!prepared.length) {
+        if (quotaExceeded && !extraExemptChecked) {
+          extraExemptChecked = true;
+          const extraSource = outbox.pendingQuotaExempt
+            ? await outbox.pendingQuotaExempt(now())
+            : allPending.slice(8).filter(isQuotaExempt);
+          const extra = sortOwners(extraSource.filter(intent => isQuotaExempt(intent) && !attemptedExempt.has(intentKey(intent)))).slice(0, 8);
+          if (extra.length) { pending = extra; continue; }
+        }
+        return wrote;
+      }
       const pairs: {intent: Intent; result: Applied | Conflict}[] = [];
       const submitItems = async (items: {intent: Intent; op: Op}[]) => {
         if (!items.length) return;
@@ -448,6 +481,7 @@ export async function flushOps(ctx: Context, http: WriteApi, outbox: Outbox, sta
             const kind = classifyPublishError(error);
             if (kind === 'quota_exceeded') {
               quotaExceeded = true;
+              await deferQuota(active.map(entry => entry.intent));
               const exemptOnly = active.filter(entry => isQuotaExempt(entry.intent));
               if (exemptOnly.length && exemptOnly.length < active.length) {
                 await submitItems(exemptOnly);
@@ -493,6 +527,7 @@ export async function flushOps(ctx: Context, http: WriteApi, outbox: Outbox, sta
           const kind = classifyPublishError(error);
           if (kind === 'quota_exceeded') {
             quotaExceeded = true;
+            await deferQuota(active.map(entry => entry.intent));
             const exemptOnly = active.filter(entry => isQuotaExempt(entry.intent));
             if (exemptOnly.length && exemptOnly.length < active.length) {
               await submitItems(exemptOnly);
@@ -554,6 +589,13 @@ export async function flushOps(ctx: Context, http: WriteApi, outbox: Outbox, sta
         else throw Error('invalid_sync_results');
       }
       pending = retry;
+      if (!pending.length && quotaExceeded && !extraExemptChecked) {
+        extraExemptChecked = true;
+        const extraSource = outbox.pendingQuotaExempt
+          ? await outbox.pendingQuotaExempt(now())
+          : allPending.slice(8).filter(isQuotaExempt);
+        pending = sortOwners(extraSource.filter(intent => isQuotaExempt(intent) && !attemptedExempt.has(intentKey(intent)))).slice(0, 8);
+      }
     }
     if (pending.length) throw new SyncV3Error(409, 'version_conflict');
     return wrote;

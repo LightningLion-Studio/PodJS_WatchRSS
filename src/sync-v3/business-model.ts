@@ -51,8 +51,11 @@ export function bookProgress(bookId: string, chapterCount: number, deletions: nu
     deletedOrdinals: deletions, ordinalStamps};
 }
 
+export type DeferredCaptureRecord = {entityType: EntityType; entityId: string; versionKey: string; reason: string};
+
 export async function* businessIntents(ctx: Context, device: string,
-  rows: AsyncIterable<V2MetadataRow>, migration: boolean, hlcFor?: (at: number) => string): AsyncGenerator<Intent> {
+  rows: AsyncIterable<V2MetadataRow>, migration: boolean, hlcFor?: (at: number) => string,
+  onDeferred?: (record: DeferredCaptureRecord) => void | Promise<void>): AsyncGenerator<Intent> {
   const books = new Map<string, {count: number; deleted: number[]; deletionClock: number}>();
   const sourceIds = new Map<string, string>();
   const channels = new Map<string, Intent>();
@@ -205,15 +208,26 @@ export async function* businessIntents(ctx: Context, device: string,
       if (!read.v && times[id] > 0 && times[id] <= cursor.readCursorTimeMs) cursor.unreadExceptionItemIds.push(id);
       if (migration && !cursor.extraReadItemIds.includes(id) && !cursor.unreadExceptionItemIds.includes(id)) delete cursor.itemStamps[id];
     }
-    if (cursor.extraReadItemIds.length > 256 || cursor.unreadExceptionItemIds.length > 256) throw Error('client_cursor_exception_limit');
+    if (cursor.extraReadItemIds.length > 256 || cursor.unreadExceptionItemIds.length > 256) {
+      if (migration && !onDeferred) throw Error('client_cursor_exception_limit');
+      await onDeferred?.({entityType: 'channel_cursor', entityId: channelId, versionKey: hlc(at), reason: 'client_cursor_exception_limit'});
+      continue;
+    }
     cursor.extraReadItemIds.sort();
     cursor.unreadExceptionItemIds.sort();
     yield make('channel_cursor', channelId, {...cursor, privateHistoryHeadCid:null}, at);
   }
   for (const [id, book] of books) {
     const rows = reading.get(id) ?? [];
-    const progress = bookProgress(id, book.count, book.deleted, book.deletionClock, rows, hlc);
     const at = rows.reduce((clock, row) => Math.max(clock, row.readingPositionChangedAt, row.favoriteChangedAt ?? 0), book.deletionClock);
+    let progress: BookProgress;
+    try {
+      progress = bookProgress(id, book.count, book.deleted, book.deletionClock, rows, hlc);
+    } catch (error) {
+      if (migration && !onDeferred) throw error;
+      await onDeferred?.({entityType: 'book_progress', entityId: id, versionKey: hlc(at), reason: error instanceof Error ? error.message : String(error)});
+      continue;
+    }
     yield make('book_progress', id, {...progress}, at);
   }
 }

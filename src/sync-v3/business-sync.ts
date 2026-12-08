@@ -12,10 +12,11 @@ import {businessRevision, installBusinessRevision, sameBusinessRevision, type Bu
 import {watchMaterializer} from '../sync-v2/materializer';
 import {noteUpsert, upsert} from '../sync-v2/note-rows';
 import {SqlBusinessSource} from '../sync-v2/source';
+import {appLogger} from '../logs/app-logger';
 import {businessIntents, compactTombstone, overlayUnknown, maxHlc, parseHlcMs, type V2MetadataRow} from './business-model';
 import {canonical, naturalId, randomOp, utf8, type Context, type EntityType} from './crypto';
-import type {ConflictOptions, Intent, Payload} from './engine';
-import type {Status, SyncV3Http} from './http';
+import {classifyPublishError, type ConflictOptions, type Intent, type Payload} from './engine';
+import {SyncV3Error, type Status, type SyncV3Http} from './http';
 import {isBookProgressOrdinalRead, mergeBookProgress, mergeChannelCursor, type BookProgress, type ChannelCursor} from './merge';
 import {readNoteBlob, readNoteBody, stageNoteBlob, stageNoteBody} from './note-body';
 import {openManifest, type BlobKind} from './wrc3';
@@ -49,6 +50,38 @@ const bookmarkProjectionKey = (p: Payload, starred: boolean, clock: number) =>
 const bookmarkPayload = (local: Payload, prior?: Payload): Payload => prior ? {...local,
   highlights:prior.highlights ?? [],deletedHighlightIds:prior.deletedHighlightIds ?? [],
   bodyManifestCid:prior.bodyManifestCid ?? null} : local;
+
+const captureDeferrableErrors = new Set([
+  'cloud_note_assets_unavailable',
+  'cloud_note_asset_missing',
+  'client_note_body_too_large',
+  'client_cursor_exception_limit',
+  'client_progress_exception_limit',
+  'client_state_limit',
+]);
+const projectionDeferrableErrors = new Set([
+  'client_note_body_unavailable',
+  'client_chunk_corrupt',
+  'client_key_unavailable',
+  'client_aead_invalid',
+  'client_non_canonical',
+  'invalid_blob_reference',
+]);
+const isCaptureDeferrableError = (error: unknown) => {
+  if (error instanceof Error && (error.message === 'choice_stale' || error.message === 'library_changed')) return false;
+  if (error instanceof Error && captureDeferrableErrors.has(error.message)) return true;
+  return classifyPublishError(error) === 'poison';
+};
+const isProjectionDeferrableError = (error: unknown) => {
+  if (error instanceof Error && (error.message === 'choice_stale' || error.message === 'library_changed')) return false;
+  if (error instanceof Error && projectionDeferrableErrors.has(error.message)) return true;
+  if (error instanceof SyncV3Error) {
+    return error.status === 404 || error.status === 422 || error.code === 'blob_missing' || error.code === 'integrity_mismatch';
+  }
+  return false;
+};
+const captureVersionKey = (intent: Intent) =>
+  `${intent.hlc}:${str(intent.payload.contentSha256 ?? intent.payload.updatedAt ?? intent.payload.deletedAt ?? '')}`;
 
 export class WatchV3Business {
   private t = new Map<string, Record<string,number>>();
@@ -190,7 +223,10 @@ export class WatchV3Business {
       for (const row of pending.values()) { localDirty.add(row.id); yield row; }
     }
     let bookmarkProjections: Map<string, Row | null> | undefined;
-    for await (const intent of businessIntents(this.cx,this.dv,local(),false)) {
+    for await (const intent of businessIntents(this.cx,this.dv,local(),false,undefined,async record => {
+      await this.st.deferEntity('capture',this.l,record.entityType,record.entityId,record.versionKey,record.reason);
+      appLogger.w('sync-v3-business',`capture deferred kind=${record.entityType} id=${record.entityId} reason=${record.reason}`);
+    })) {
       const p = intent.payload;
       // The native phone-imports container marks every article independent
       // and can derive a different article ID from the original bookmark.
@@ -208,7 +244,17 @@ export class WatchV3Business {
           continue;
         }
       }
-      await this.ci(intent,basis,localDirty,adopting);
+      const versionKey = captureVersionKey(intent);
+      if (await this.st.isEntityDeferred('capture',this.l,intent.entityType,intent.entityId,versionKey)) continue;
+      try {
+        await this.ci(intent,basis,localDirty,adopting);
+        await this.st.clearDeferredEntity('capture',intent.entityType,intent.entityId);
+      } catch (error) {
+        if (!isCaptureDeferrableError(error)) throw error;
+        const reason = error instanceof Error ? error.message : String(error);
+        await this.st.deferEntity('capture',this.l,intent.entityType,intent.entityId,versionKey,reason);
+        appLogger.w('sync-v3-business',`capture deferred kind=${intent.entityType} id=${intent.entityId} reason=${reason}`);
+      }
     }
     await this.st.markAdopted(this.l,basis);
     return basis;
@@ -249,7 +295,13 @@ export class WatchV3Business {
           const existing = known.find(asset=>asset.assetId===key);
           if (existing) { attachments.push(existing); continue; }
           if (!this.md.cloudNoteAsset) throw Error('cloud_note_assets_unavailable');
-          const bytes = await this.md.cloudNoteAsset(key);
+          let bytes: Uint8Array;
+          try {
+            bytes = await this.md.cloudNoteAsset(key);
+          } catch (error) {
+            if (error instanceof SyncV3Error) throw error;
+            throw Error('cloud_note_asset_missing');
+          }
           const result = await stageNoteBlob(this.cx,this.ap,this.l,this.ss.activeKeyVersion,'attachment',bytes);
           if (!result.manifestCid) throw Error('cloud_note_asset_missing');
           attachmentRefs.push(...result.cids);
@@ -328,16 +380,25 @@ export class WatchV3Business {
 
   async project(basis: BusinessRevision) {
     for (const kind of kinds) for await (const row of this.st.businessRows(kind)) {
-      const {entityId:id} = row.envelope;
+      const {entityId:id,lastSeq:seq} = row.envelope;
       if (await this.st.hasIntent(kind,id)) continue;
       const reapply = kind === 'channel_cursor' || kind === 'bookmark';
       if (!reapply && await this.st.businessApplied(this.l,row)) continue;
-      for await (const statements of this.sm(row)) {
-        if (!statements.length) continue;
-        await this.st.commitBusiness(this.l,basis,row,statements,false);
-        basis = (await this.st.adoption())!;
+      if (await this.st.isEntityDeferred('project',this.l,kind,id,seq)) continue;
+      try {
+        for await (const statements of this.sm(row)) {
+          if (!statements.length) continue;
+          await this.st.commitBusiness(this.l,basis,row,statements,false);
+          basis = (await this.st.adoption())!;
+        }
+        if (!reapply) await this.st.commitBusiness(this.l,basis,row,[],true);
+        await this.st.clearDeferredEntity('project',kind,id);
+      } catch (error) {
+        if (!isProjectionDeferrableError(error)) throw error;
+        const reason = error instanceof Error ? error.message : String(error);
+        await this.st.deferEntity('project',this.l,kind,id,seq,reason);
+        appLogger.w('sync-v3-business',`project deferred kind=${kind} id=${id} seq=${seq} reason=${reason}`);
       }
-      if (!reapply) await this.st.commitBusiness(this.l,basis,row,[],true);
     }
   }
 

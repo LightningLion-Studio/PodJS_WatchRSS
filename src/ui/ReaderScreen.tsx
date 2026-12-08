@@ -11,7 +11,7 @@ import { OriginalWebConfirm } from "./OriginalWebConfirm.tsx";
 import { createGesture } from "@pocketjs/framework/gesture";
 import {managedCache} from "../cache/host.ts";
 import {prefetchInlineImages} from "../cache/prefetch.ts";
-import {useReaderTitle} from "./reader-title.ts";
+import {clampReaderTitle,useReaderTitle} from "./reader-title.ts";
 import {headerAlignment,headerTitleMaxWidth,listVerticalPadding} from "./responsive-layout.ts";
 import {useReaderFonts} from "./reader-fonts.ts";
 import {SystemTextLine} from "@podjs/framework/text";
@@ -191,7 +191,8 @@ function ReaderScreenImpl(props:{
    const task=prefetchInlineImages(managedCache,article().contentBlocks??[],article().link,props.mediaCacheMode??'前 4 项');
    onCleanup(()=>task.cancel());
   });
-  const title=useReaderTitle(()=>props.article.title,()=>chromeWidth()-28,()=>props.preset,fonts);
+  const displayTitle=()=>clampReaderTitle(props.article.title);
+  const title=useReaderTitle(displayTitle,()=>chromeWidth()-28,()=>props.preset,fonts);
   const titleBlock=createMemo<ContentBlock>(()=>({type:"text",text:title().join("\n"),style:"title"}));
   const [nativeTitle,setNativeTitle]=createSignal<NativeBlockLayouts>(new Map());
   const layOutTitle=createContentLayouter((text,slot)=>getOps().measureText(text,slot),undefined,getFontMetrics);
@@ -208,7 +209,7 @@ function ReaderScreenImpl(props:{
   const titleRows=()=>titleLayout().rows.filter(row=>row.kind==="text");
   const speechArticle=()=>({...article(),useOriginalContent:source.enabled()});
   const activeHighlight=()=>props.highlight?.articleId===props.article.id&&(imported()||props.highlight.useOriginalContent===source.enabled())?props.highlight:undefined;
-  const titleRects=createMemo(()=>titleHighlightRects(props.article.title,titleRows().map(row=>row.text),activeHighlight(),chromeWidth()-28,titleFont(),(text,slot)=>getOps().measureText(text,slot),titleRows(),titleRows().map(row=>titleCarets().get(row))));
+  const titleRects=createMemo(()=>titleHighlightRects(displayTitle(),titleRows().map(row=>row.text),activeHighlight(),chromeWidth()-28,titleFont(),(text,slot)=>getOps().measureText(text,slot),titleRows(),titleRows().map(row=>titleCarets().get(row))));
   const highlightColor=()=>readerColor(props.preset.accentColorArgb).slice(0,7)+(chrome().dark?"57":"38");
   const actionsHeight = 38;
   const summarySize = () => props.llmEnabled ? 32 : 0;

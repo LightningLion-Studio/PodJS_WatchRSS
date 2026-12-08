@@ -15,7 +15,8 @@ import {normalizeReadingProgress} from '../reader/progress';
 import type {ReadingProgress} from '../reader/types';
 import type {Article, ArticleDownloadProgress, Channel} from '../ui/service';
 import {entriesPerPage, type CatalogEntry} from './catalog';
-import {cidPattern, concat, naturalId, text, utf8} from './crypto';
+import {cidPattern, concat, idPattern, naturalId, text, utf8} from './crypto';
+import {appLogger} from '../logs/app-logger';
 import {BookPrefetch, type PrefetchBook} from './prefetch';
 import {DemandReader, type BookLocation} from './demand';
 import {SyncV3Error} from './http';
@@ -25,7 +26,7 @@ import {overlayUnknown, watchHlc} from './business-model';
 import type {SyncV3ReaderHttp} from './reader-http';
 import type {WatchV3Runtime} from './watch-runtime';
 
-import {bookIdPrefix as idPrefix, bookUrlPrefix as urlPrefix, syncV3ChapterId as chapterId} from './book-id';
+import {bookIdPrefix as idPrefix, bookUrlPrefix as urlPrefix, syncV3BookSource, syncV3ChapterId as chapterId} from './book-id';
 
 type Book = {id: string; title: string; chapterCount: number; sourceHash?: string; body?: BookLocation;
   legacy?: {carrierId: string; packageBytes: number}; progress?: BookProgress; progressRevision: string};
@@ -602,27 +603,173 @@ export function createSyncV3ReaderKeyResolver(options: {
   };
 }
 
+const watchrssBookUrlPattern = /^watchrss:\/\/book\/([^/?#]+)/i;
+const chapterOrdinalUrlPattern = /\/chapter\/(\d+)(?:[/?#]|$)/i;
+
+function normalizePendingBookTitle(value: string): string {
+  return value
+    .trim()
+    .replace(/\.(?:txt|epub)$/i, '')
+    .replace(/^[《〈「『【\[(\s]+|[》〉」』】\])\s]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+function extractBookIdFromUrl(url: string): string | undefined {
+  const sync3 = syncV3BookSource(url);
+  if (sync3) {
+    const candidate = sync3.split('/')[0] ?? '';
+    if (idPattern.test(candidate)) return candidate;
+  }
+  const match = watchrssBookUrlPattern.exec(url.trim());
+  if (match && idPattern.test(match[1])) return match[1];
+  return undefined;
+}
+
+function extractChapterOrdinalFromUrl(url: string): number | undefined {
+  const match = chapterOrdinalUrlPattern.exec(url);
+  if (!match) return undefined;
+  const ordinal = Number(match[1]);
+  return Number.isSafeInteger(ordinal) && ordinal >= 1 ? ordinal : undefined;
+}
+
 /** Allow legacy v2 body_pending chapters to fall back to Sync v3 on-demand reads when v3 is active. */
 export async function readSyncV3PendingBookChapter(
   db: {query(sql: string, params?: readonly unknown[]): Promise<Record<string, unknown>[]>},
   itemId: number,
-  openBooks: () => Promise<Pick<WatchV3Books, 'chapter'> | undefined> = openWatchV3Books,
+  openBooks: () => Promise<(Pick<WatchV3Books, 'chapter'> & Partial<Pick<WatchV3Books, 'shelf'>>) | undefined> = openWatchV3Books,
   progress?: (event: ArticleDownloadProgress) => void,
 ): Promise<{rawContent: string; content?: string; contentBlocks?: Article['contentBlocks']} | null> {
   const books = await openBooks();
-  if (!books) return null;
-  const rows = await db.query(
-    'SELECT book_id, chapter_index FROM sync_book_aliases WHERE item_id=? ORDER BY book_id, chapter_index LIMIT 1',
+  if (!books) {
+    appLogger.w('sync-v3-book-reader', `readSyncV3PendingBookChapter item=${itemId} reason=sync3_books_inactive`);
+    return null;
+  }
+  const tried = new Set<string>();
+  let lastReason = 'alias_missing';
+  const tryCandidate = async (bookId: string, ordinal: number) => {
+    if (!idPattern.test(bookId) || !Number.isSafeInteger(ordinal) || ordinal < 1) return null;
+    const key = `${bookId}:${ordinal}`;
+    if (tried.has(key)) return null;
+    tried.add(key);
+    try {
+      const chapter = await books.chapter(idPrefix + key, progress);
+      if (chapter) {
+        return {rawContent: chapter.rawContent ?? '', content: chapter.content, contentBlocks: chapter.contentBlocks};
+      }
+      if (lastReason === 'alias_missing') lastReason = 'chapter_not_in_sync3';
+      return null;
+    } catch (error) {
+      if (error instanceof Error && error.message === 'book_body_unavailable') {
+        lastReason = 'book_body_unavailable';
+        return null;
+      }
+      appLogger.w('sync-v3-book-reader', `readSyncV3PendingBookChapter item=${itemId} candidate=${key} error=${error instanceof Error ? error.message : String(error)}`);
+      throw error;
+    }
+  };
+
+  // 1. Direct alias lookup by numeric item_id
+  const directRows = await db.query(
+    'SELECT book_id, chapter_index FROM sync_book_aliases WHERE item_id=? ORDER BY book_id, chapter_index',
     [itemId],
   );
-  const alias = rows[0];
-  if (!alias?.book_id || !Number.isInteger(Number(alias.chapter_index))) return null;
-  try {
-    const chapter = await books.chapter(idPrefix + String(alias.book_id) + ':' + Number(alias.chapter_index), progress);
-    if (!chapter) return null;
-    return {rawContent: chapter.rawContent ?? '', content: chapter.content, contentBlocks: chapter.contentBlocks};
-  } catch (error) {
-    if (error instanceof Error && error.message === 'book_body_unavailable') return null;
-    throw error;
+  for (const alias of directRows) {
+    const restored = await tryCandidate(String(alias.book_id ?? ''), Number(alias.chapter_index));
+    if (restored) return restored;
   }
+
+  // 2. Fallback via article + channel metadata (handles missing/stale item_id in sync_book_aliases or re-imported books)
+  const metaRows = await db.query(
+    `SELECT a.channel_id, a.link, a.dedup_key, c.url AS channel_url, c.title AS channel_title,
+            (SELECT r.article_id FROM article_register_state r WHERE r.item_id=a.id LIMIT 1) AS register_article_id
+     FROM articles a
+     JOIN channels c ON c.id=a.channel_id
+     WHERE a.id=?
+     LIMIT 1`,
+    [itemId],
+  ).catch(() => [] as Record<string, unknown>[]);
+  const meta = metaRows[0];
+  if (!meta) {
+    appLogger.w('sync-v3-book-reader', `readSyncV3PendingBookChapter item=${itemId} reason=${lastReason} tried=${tried.size}`);
+    return null;
+  }
+
+  const link = String(meta.link ?? '');
+  const dedupKey = String(meta.dedup_key ?? '');
+  const registerArticleId = String(meta.register_article_id ?? '');
+  const channelUrl = String(meta.channel_url ?? '');
+  const channelTitle = String(meta.channel_title ?? '');
+
+  // 2a. Alias lookup by article url / article_id (dedup_key or register_article_id)
+  if (link || dedupKey || registerArticleId) {
+    const aliasRows = await db.query(
+      `SELECT book_id, chapter_index FROM sync_book_aliases
+       WHERE (? != '' AND url=?) OR (? != '' AND article_id=?) OR (? != '' AND article_id=?)
+       ORDER BY book_id, chapter_index`,
+      [link, link, dedupKey, dedupKey, registerArticleId, registerArticleId],
+    ).catch(() => [] as Record<string, unknown>[]);
+    for (const alias of aliasRows) {
+      const restored = await tryCandidate(String(alias.book_id ?? ''), Number(alias.chapter_index));
+      if (restored) return restored;
+    }
+  }
+
+  // Determine chapter ordinal from direct alias, link URL, or channel article position
+  let ordinal = directRows.length && Number.isSafeInteger(Number(directRows[0]?.chapter_index)) && Number(directRows[0]?.chapter_index) >= 1
+    ? Number(directRows[0]!.chapter_index)
+    : extractChapterOrdinalFromUrl(link);
+  if (ordinal === undefined && meta.channel_id != null) {
+    const posRows = await db.query(
+      'SELECT COUNT(*) AS ordinal FROM articles WHERE channel_id=? AND id<=?',
+      [meta.channel_id, itemId],
+    ).catch(() => [] as Record<string, unknown>[]);
+    const pos = Number(posRows[0]?.ordinal);
+    if (Number.isSafeInteger(pos) && pos >= 1) ordinal = pos;
+  }
+
+  if (ordinal !== undefined) {
+    // 2b. Book ID embedded in channel_url or link (watchrss://book/<id> or sync3-<id>)
+    for (const url of [channelUrl, link]) {
+      const urlBookId = extractBookIdFromUrl(url);
+      if (urlBookId) {
+        const restored = await tryCandidate(urlBookId, ordinal);
+        if (restored) return restored;
+      }
+    }
+
+    // 2c. Sibling chapter alias sharing the same channel_url
+    if (channelUrl && channelUrl !== 'https://watchrss.local/import-content') {
+      const siblingRows = await db.query(
+        'SELECT DISTINCT book_id FROM sync_book_aliases WHERE channel_url=? ORDER BY book_id',
+        [channelUrl],
+      ).catch(() => [] as Record<string, unknown>[]);
+      for (const sibling of siblingRows) {
+        const restored = await tryCandidate(String(sibling.book_id ?? ''), ordinal);
+        if (restored) return restored;
+      }
+    }
+
+    // 2d. Sync v3 shelf fallback by exact or normalized book title
+    if (typeof books.shelf === 'function' && channelTitle.trim()) {
+      const shelf = await books.shelf().catch(() => [] as Channel[]);
+      const trimmedTitle = channelTitle.trim();
+      const normalizedTitle = normalizePendingBookTitle(channelTitle);
+      const exactMatches = shelf.filter(entry => entry.title.trim() === trimmedTitle);
+      const normalizedMatches = normalizedTitle
+        ? shelf.filter(entry => !exactMatches.includes(entry) && normalizePendingBookTitle(entry.title) === normalizedTitle)
+        : [];
+      for (const entry of [...exactMatches, ...normalizedMatches]) {
+        if (!entry.id.startsWith(idPrefix)) continue;
+        const restored = await tryCandidate(entry.id.slice(idPrefix.length), ordinal);
+        if (restored) return restored;
+      }
+    }
+  }
+
+  appLogger.w(
+    'sync-v3-book-reader',
+    `readSyncV3PendingBookChapter item=${itemId} reason=${lastReason} ordinal=${ordinal ?? 'unknown'} tried=${[...tried].join(',') || 'none'} channelUrl=${channelUrl}`,
+  );
+  return null;
 }
