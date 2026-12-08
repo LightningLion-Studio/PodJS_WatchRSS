@@ -186,7 +186,10 @@ export class WatchProjectionStore {
  /** Reopening disabled must durably stop a previously enabled projection. */
  async initialize(){if(!this.gate.isEnabled){await stopExistingProjection(this.db);return {ddl:0,unchanged:0};}
   await this.checkIdentity();await this.db.transaction(PROJECTION_SCHEMA.filter(sql=>!sql.startsWith('CREATE TRIGGER')).map(sql=>({sql})));const infrastructureDdl=await stableSqlTriggers(this.db,PROJECTION_SCHEMA.filter(sql=>sql.startsWith('CREATE TRIGGER')));
-  if(!(await this.db.query('PRAGMA table_info(syncv2_write_gates)')).some(row=>row.name==='control_revision'))await this.db.transaction([{sql:"ALTER TABLE syncv2_write_gates ADD COLUMN control_revision TEXT NOT NULL DEFAULT '0'"}]);
+  if(!(await this.db.query('PRAGMA table_info(syncv2_write_gates)')).some(row=>row.name==='control_revision')){
+   try{await this.db.transaction([{sql:"ALTER TABLE syncv2_write_gates ADD COLUMN control_revision TEXT NOT NULL DEFAULT '0'"}]);}
+   catch(error){if(!/duplicate column/i.test(String(error))||!(await this.db.query('PRAGMA table_info(syncv2_write_gates)')).some(row=>row.name==='control_revision'))throw error;}
+  }
   const result=await stableSqlTriggers(this.db,["CREATE TRIGGER IF NOT EXISTS syncv2_identity_immutable BEFORE INSERT ON syncv2_identity_map WHEN EXISTS(SELECT 1 FROM syncv2_identity_map WHERE local_library=NEW.local_library AND repo=NEW.repo AND kind=NEW.kind AND logical_id=NEW.logical_id AND (entity_key!=NEW.entity_key OR mapping_version!=NEW.mapping_version)) BEGIN SELECT RAISE(ABORT,'identity_conflict');END"]);
   const markerDdl=await this.refreshBusinessRevision();
   if(!(await this.db.query('SELECT 1 FROM syncv2_state WHERE scope=?',[this.scopeKey])).length){
@@ -522,20 +525,28 @@ export class WatchProjectionStore {
  async publicationKeys(after:string,limit:number,kinds:readonly Kind[],includeUnmapped:boolean,revisionRange?:readonly [string,string]){
   this.gate.require();
   if(revisionRange&&compareD64(...revisionRange)>=0)return [];
-  // Drive pagination from the ordered candidate primary key. Both probes
-  // stop at the first match and keep the outer query free of deduplication.
-  const mapping = 'SELECT 1 FROM syncv2_identity_map i WHERE i.local_library=? AND i.repo=? AND i.entity_key=c.entity_key';
+  const keyRef = revisionRange ? 'log.entity_key' : 'c.entity_key';
+  const mapping = `SELECT 1 FROM syncv2_identity_map i WHERE i.local_library=? AND i.repo=? AND i.entity_key=${keyRef}`;
   const mapped = `EXISTS (${mapping} AND i.kind IN (${kinds.map(()=>'?').join(',')}))`;
   const kindFilter = includeUnmapped ? `(${mapped} OR NOT EXISTS (${mapping}))` : mapped;
-  // Pad D64 revisions for unsigned lexical ordering.
-  const changed = revisionRange ? `AND EXISTS (SELECT 1 FROM syncv2_change_log log
-    WHERE log.scope=c.scope AND log.entity_key=c.entity_key
-    AND ${PUBLICATION_REVISION}>? AND ${PUBLICATION_REVISION}<=?)` : '';
+  const kindParams = [this.libraryId,this.scope.repoId,...kinds,...(includeUnmapped?[this.libraryId,this.scope.repoId]:[])];
+  if(revisionRange){
+   // Drive bounded revision windows from syncv2_changes_by_revision so sparse
+   // ranges avoid scanning all candidates, then deduplicate and filter.
+   const [lower,upper]=revisionRange.map(r=>r.padStart(20,'0'));
+   const rows=await this.db.query(`SELECT DISTINCT log.entity_key FROM syncv2_change_log log INDEXED BY syncv2_changes_by_revision
+     WHERE log.scope=? AND ${PUBLICATION_REVISION}>? AND ${PUBLICATION_REVISION}<=? AND log.entity_key>?
+     AND EXISTS (SELECT 1 FROM syncv2_candidates c WHERE c.scope=log.scope AND c.entity_key=log.entity_key)
+     AND ${kindFilter}
+     ORDER BY log.entity_key LIMIT ?`,
+    [this.scopeKey,lower!,upper!,after,...kindParams,limit]);
+   return rows.map(r=>String(r.entity_key));
+  }
+  // Drive unbounded pagination from the ordered candidate primary key.
   const rows=await this.db.query(`SELECT c.entity_key FROM syncv2_candidates c
-    WHERE c.scope=? AND c.entity_key>? ${changed} AND ${kindFilter}
+    WHERE c.scope=? AND c.entity_key>? AND ${kindFilter}
     ORDER BY c.entity_key LIMIT ?`,
-   [this.scopeKey,after,...(revisionRange?.map(r=>r.padStart(20,'0')) ?? []),
-    this.libraryId,this.scope.repoId,...kinds,...(includeUnmapped?[this.libraryId,this.scope.repoId]:[]),limit]);
+   [this.scopeKey,after,...kindParams,limit]);
   return rows.map(r=>String(r.entity_key));
  }
  async candidateBatch(entityKeys:readonly string[], {remember = true, replyBytes}: {remember?:boolean;replyBytes?:number} = {}){

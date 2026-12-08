@@ -118,60 +118,80 @@ interface SchemaDatabase {
 }
 
 export async function initializeSchema(db: SchemaDatabase,options:{seedBuiltinChannels?:boolean;now?:()=>number}={}) {
-  const current=pragmaVersion((await db.query('PRAGMA user_version'))[0]);
-  if(current>SCHEMA_VERSION)throw new Error(`Database schema ${current} is newer than supported ${SCHEMA_VERSION}`);
-  const lifecycleSchema=(await db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='sync_books'")).length?BOOK_LIFECYCLE_SCHEMA:[];
-  if(current===SCHEMA_VERSION){
-    // A single transaction also makes interrupted auxiliary installation safe
-    // to retry. Reject future schemas above before any CREATE or version write.
-    await stableSqlTriggers(db,lifecycleSchema.filter(sql=>sql.startsWith('CREATE TRIGGER ')),[...lifecycleSchema.filter(sql=>!sql.startsWith('DROP TRIGGER ')&&!sql.startsWith('CREATE TRIGGER ')),...AUXILIARY_SCHEMA].map(sql=>({sql})));
-    return;
-  }
-  const existingCacheColumns=current>=1?new Set((await db.query('PRAGMA table_info(article_sync_encoding_cache)')).map(r=>String(r.name))):new Set<string>();
-  const now=(options.now??Date.now)(),statements:SchemaStatement[]=[];
-  if(current<1){
-    statements.push(...SCHEMA.map(sql=>({sql})));
-    if(options.seedBuiltinChannels)for(const [index,builtin] of BUILTIN_CHANNELS.entries()){
-      const timestamp=now-index;
-      statements.push({sql:`INSERT OR IGNORE INTO channels(url,title,description,created_at,sort_order,is_pinned) VALUES(?,?,?,?,?,0)`,params:[builtin.url,builtin.title,builtin.description,timestamp,timestamp]});
-      statements.push({sql:`INSERT OR IGNORE INTO source_preferences(channel_id,use_original_content) SELECT id,1 FROM channels WHERE url=?`,params:[builtin.url]});
+  const run=async(attempt:number):Promise<void>=>{
+    const current=pragmaVersion((await db.query('PRAGMA user_version'))[0]);
+    if(current>SCHEMA_VERSION)throw new Error(`Database schema ${current} is newer than supported ${SCHEMA_VERSION}`);
+    const lifecycleSchema=(await db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='sync_books'")).length?BOOK_LIFECYCLE_SCHEMA:[];
+    if(current===SCHEMA_VERSION){
+      // A single transaction also makes interrupted auxiliary installation safe
+      // to retry. Reject future schemas above before any CREATE or version write.
+      await stableSqlTriggers(db,lifecycleSchema.filter(sql=>sql.startsWith('CREATE TRIGGER ')),[...lifecycleSchema.filter(sql=>!sql.startsWith('DROP TRIGGER ')&&!sql.startsWith('CREATE TRIGGER ')),...AUXILIARY_SCHEMA].map(sql=>({sql})));
+      return;
     }
-    statements.push({sql:'PRAGMA user_version=1'});
-    // A durable v1 bootstrap is independently restartable. Keep each host SQL
-    // message bounded as later migrations grow, retaining atomic version steps.
-    await db.transaction(statements);statements.length=0;
-  }
-  // Existing v1..v8 installations also need new helper tables before a data
-  // migration can reference them (notably the RSS mapping in dedup migration).
-  statements.push(...lifecycleSchema.map(sql=>({sql})),...AUXILIARY_SCHEMA.map(sql=>({sql})));
-  // Older BLE migrations install revision triggers from the current column map.
-  // Create the new business tables before those triggers reference them.
-  if(current<8)statements.push(...ARTICLE_KEEP_SCHEMA.map(sql=>({sql})));
-  if(current<2){
-    statements.push(...dedupKeyMigration(now));
-    statements.push({sql:`PRAGMA user_version=${SCHEMA_VERSION}`});
-  }
-  if(current<3)statements.push(...syncChunkRevisions.map(sql=>({sql})),{sql:`PRAGMA user_version=${SCHEMA_VERSION}`});
-  if(current<4){
-    if(current>=2)statements.push(...dedupKeyMigration(now,true));
-    if(current>=1)for(const definition of ['content_hash TEXT','source_device_id TEXT','updated_at INTEGER','imported_at INTEGER','metadata_state TEXT','site_name TEXT','rss_source_title TEXT'])if(!existingCacheColumns.has(definition.split(' ')[0]!))statements.push({sql:'ALTER TABLE article_sync_encoding_cache ADD COLUMN '+definition});
-    statements.push(...bleV2Schema.map(sql=>({sql})),{sql:`PRAGMA user_version=${SCHEMA_VERSION}`});
-  }
-  if(current<5){
-    const columns=new Set((await db.query('PRAGMA table_info(sync_peer_features)')).map(r=>String(r.name)));
-    if(!columns.has('book_sync'))statements.push({sql:'ALTER TABLE sync_peer_features ADD COLUMN book_sync INTEGER NOT NULL DEFAULT 0'});
-    if(current>=1)statements.push(...BOOK_SCHEMA.map(sql=>({sql})));
-    statements.push({sql:'PRAGMA user_version=5'});
-  }
-  if(current<6){
-    if(current>=5)statements.push(...BOOK_READING_SCHEMA.map(sql=>({sql})));
-    statements.push({sql:'PRAGMA user_version=6'});
-  }
-  if(current<7){
-    statements.push({sql:LOCAL_RSS_SCHEMA},{sql:`CREATE TABLE IF NOT EXISTS native_reading_sources (item_id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE, source_device_id TEXT NOT NULL,changed_at INTEGER NOT NULL)`},...OFFLINE_QUEUE_SCHEMA.map(sql=>({sql})),{sql:'PRAGMA user_version=7'});
-  }
-  if(current<8){statements.push(...SCHEMA.filter(sql=>sql.startsWith('CREATE TRIGGER IF NOT EXISTS sync_revision_sync_article_keep')).map(sql=>({sql})),{sql:'PRAGMA user_version=8'});}
-  if(current<9)statements.push(...ARTICLE_REGISTER_SCHEMA.map(sql=>({sql})),{sql:'PRAGMA user_version=9'});
-  await db.transaction(statements);
-  await new ArticleKeepStore(db).initialize();
+    const existingCacheColumns=current>=1?new Set((await db.query('PRAGMA table_info(article_sync_encoding_cache)')).map(r=>String(r.name))):new Set<string>();
+    const now=(options.now??Date.now)(),statements:SchemaStatement[]=[],addedColumns:[string,string][]=[];
+    if(current<1){
+      statements.push(...SCHEMA.map(sql=>({sql})));
+      if(options.seedBuiltinChannels)for(const [index,builtin] of BUILTIN_CHANNELS.entries()){
+        const timestamp=now-index;
+        statements.push({sql:`INSERT OR IGNORE INTO channels(url,title,description,created_at,sort_order,is_pinned) VALUES(?,?,?,?,?,0)`,params:[builtin.url,builtin.title,builtin.description,timestamp,timestamp]});
+        statements.push({sql:`INSERT OR IGNORE INTO source_preferences(channel_id,use_original_content) SELECT id,1 FROM channels WHERE url=?`,params:[builtin.url]});
+      }
+      statements.push({sql:'PRAGMA user_version=1'});
+      // A durable v1 bootstrap is independently restartable. Keep each host SQL
+      // message bounded as later migrations grow, retaining atomic version steps.
+      await db.transaction(statements);statements.length=0;
+    }
+    // Existing v1..v8 installations also need new helper tables before a data
+    // migration can reference them (notably the RSS mapping in dedup migration).
+    statements.push(...lifecycleSchema.map(sql=>({sql})),...AUXILIARY_SCHEMA.map(sql=>({sql})));
+    // Older BLE migrations install revision triggers from the current column map.
+    // Create the new business tables before those triggers reference them.
+    if(current<8)statements.push(...ARTICLE_KEEP_SCHEMA.map(sql=>({sql})));
+    if(current<2){
+      statements.push(...dedupKeyMigration(now));
+      statements.push({sql:`PRAGMA user_version=${SCHEMA_VERSION}`});
+    }
+    if(current<3)statements.push(...syncChunkRevisions.map(sql=>({sql})),{sql:`PRAGMA user_version=${SCHEMA_VERSION}`});
+    if(current<4){
+      if(current>=2)statements.push(...dedupKeyMigration(now,true));
+      if(current>=1)for(const definition of ['content_hash TEXT','source_device_id TEXT','updated_at INTEGER','imported_at INTEGER','metadata_state TEXT','site_name TEXT','rss_source_title TEXT']){
+        const col=definition.split(' ')[0]!;
+        if(!existingCacheColumns.has(col)){statements.push({sql:'ALTER TABLE article_sync_encoding_cache ADD COLUMN '+definition});addedColumns.push(['article_sync_encoding_cache',col]);}
+      }
+      statements.push(...bleV2Schema.map(sql=>({sql})),{sql:`PRAGMA user_version=${SCHEMA_VERSION}`});
+    }
+    if(current<5){
+      const columns=new Set((await db.query('PRAGMA table_info(sync_peer_features)')).map(r=>String(r.name)));
+      if(!columns.has('book_sync')){statements.push({sql:'ALTER TABLE sync_peer_features ADD COLUMN book_sync INTEGER NOT NULL DEFAULT 0'});addedColumns.push(['sync_peer_features','book_sync']);}
+      if(current>=1)statements.push(...BOOK_SCHEMA.map(sql=>({sql})));
+      statements.push({sql:'PRAGMA user_version=5'});
+    }
+    if(current<6){
+      if(current>=5)statements.push(...BOOK_READING_SCHEMA.map(sql=>({sql})));
+      statements.push({sql:'PRAGMA user_version=6'});
+    }
+    if(current<7){
+      statements.push({sql:LOCAL_RSS_SCHEMA},{sql:`CREATE TABLE IF NOT EXISTS native_reading_sources (item_id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE, source_device_id TEXT NOT NULL,changed_at INTEGER NOT NULL)`},...OFFLINE_QUEUE_SCHEMA.map(sql=>({sql})),{sql:'PRAGMA user_version=7'});
+    }
+    if(current<8){statements.push(...SCHEMA.filter(sql=>sql.startsWith('CREATE TRIGGER IF NOT EXISTS sync_revision_sync_article_keep')).map(sql=>({sql})),{sql:'PRAGMA user_version=8'});}
+    if(current<9)statements.push(...ARTICLE_REGISTER_SCHEMA.map(sql=>({sql})),{sql:'PRAGMA user_version=9'});
+    try{
+      await db.transaction(statements);
+    }catch(error){
+      if(addedColumns.length&&attempt<3&&/duplicate column/i.test(String(error))){
+        const checked=new Map<string,Set<string>>();
+        let anyPresent=false;
+        for(const [table,col] of addedColumns){
+          let cols=checked.get(table);
+          if(!cols){cols=new Set((await db.query(`PRAGMA table_info(${table})`)).map(r=>String(r.name)));checked.set(table,cols);}
+          if(cols.has(col))anyPresent=true;
+        }
+        if(anyPresent){await run(attempt+1);return;}
+      }
+      throw error;
+    }
+    await new ArticleKeepStore(db).initialize();
+  };
+  await run(0);
 }
