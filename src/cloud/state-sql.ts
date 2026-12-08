@@ -1,4 +1,5 @@
 import {idleHit} from '../diagnostics/idle-counters';
+import {memoizeSchemaInit,missingDdlStatements} from '../core/schema-memo';
 import {readCloudSecure} from './secure-read';
 import type {CloudStringStore} from './keys';
 import type {CloudHostRequest} from './host-ports';
@@ -29,17 +30,25 @@ export async function clearCloudSqlState(host:CloudHostRequest,prefixes:string[]
  ])});
  // Keep migration markers: a later login must not import a stale legacy copy.
 }
-async function schema(host:CloudHostRequest){await host('sql.transaction',{statements:[
- {sql:'CREATE TABLE IF NOT EXISTS cloud_state_values (key TEXT PRIMARY KEY,revision TEXT NOT NULL,parts INTEGER NOT NULL)',params:[]},
- {sql:'CREATE TABLE IF NOT EXISTS cloud_state_chunks (key TEXT NOT NULL,part INTEGER NOT NULL,value TEXT NOT NULL,PRIMARY KEY(key,part))',params:[]},
- {sql:'CREATE TABLE IF NOT EXISTS cloud_state_migrations (key TEXT PRIMARY KEY,cleaned INTEGER NOT NULL)',params:[]},
- {sql:'CREATE TABLE IF NOT EXISTS cloud_state_migration_chunks (batch TEXT NOT NULL,key TEXT NOT NULL,part INTEGER NOT NULL,value TEXT NOT NULL,PRIMARY KEY(batch,key,part))',params:[]},
-]});}
+const CLOUD_STATE_SCHEMA=[
+ 'CREATE TABLE IF NOT EXISTS cloud_state_values (key TEXT PRIMARY KEY,revision TEXT NOT NULL,parts INTEGER NOT NULL)',
+ 'CREATE TABLE IF NOT EXISTS cloud_state_chunks (key TEXT NOT NULL,part INTEGER NOT NULL,value TEXT NOT NULL,PRIMARY KEY(key,part))',
+ 'CREATE TABLE IF NOT EXISTS cloud_state_migrations (key TEXT PRIMARY KEY,cleaned INTEGER NOT NULL)',
+ 'CREATE TABLE IF NOT EXISTS cloud_state_migration_chunks (batch TEXT NOT NULL,key TEXT NOT NULL,part INTEGER NOT NULL,value TEXT NOT NULL,PRIMARY KEY(batch,key,part))',
+] as const;
+const cloudStateSchemaReady=new WeakMap<object,Promise<void>>();
+function schema(host:CloudHostRequest){
+ return memoizeSchemaInit(cloudStateSchemaReady,host,async()=>{
+  const missing=await missingDdlStatements({
+   query:(sql,params=[])=>host<Record<string,unknown>[]>('sql.query',{sql,params}),
+  },CLOUD_STATE_SCHEMA);
+  if(missing.length)await host('sql.transaction',{statements:missing.map(sql=>({sql,params:[]}))});
+ });
+}
 /** Closed routing list: authorization grants, cookies, tokens and cloud keys
  * always use the secure port. Only non-secret sync bookkeeping reaches SQL. */
 export function createCloudStateStore(host:CloudHostRequest,secure:CloudStringStore):CloudStringStore {
- let ready:Promise<void>|undefined;
- const ensure=()=>ready??=(schema(host).catch(error=>{ready=undefined;throw error;}));
+ const ensure=()=>schema(host);
  const migrated=new Map<string,Promise<void>>(),cache=new Map<string,Snapshot>();let cachedChars=0;
  const forget=()=>{cache.clear();cachedChars=0;};
  const remember=(key:string,snapshot:Snapshot)=>{const chars=snapshot.parts.reduce((n,v)=>n+v.length,0);if(chars>2*1024*1024)return;if(cachedChars+chars>4*1024*1024)forget();const previous=cache.get(key);if(previous)cachedChars-=previous.parts.reduce((n,v)=>n+v.length,0);cache.set(key,snapshot);cachedChars+=chars;};

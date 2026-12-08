@@ -2,6 +2,9 @@ import {Database} from 'bun:sqlite';
 import {expect, test} from 'bun:test';
 import {cloudRunHost} from '../../src/cloud/execution';
 import type {CloudHostRequest} from '../../src/cloud/host-ports';
+import {createCloudStateStore} from '../../src/cloud/state-sql';
+import {repairEncodedRssBodies} from '../../src/core/encoded-body-repair';
+import {initializeSchema} from '../../src/core/schema';
 import {initializeMemoSchema} from '../../src/notes/schema';
 import {projectionSql} from '../../src/sync-v2/host';
 import {WatchBlockCache} from '../../src/sync-v3/block-cache';
@@ -190,6 +193,80 @@ test('initializeMemoSchema memoizes DDL per db instance', async () => {
     const coldStart = makeTrackedDb(sql);
     await initializeMemoSchema(coldStart.db);
     expect(coldStart.ddlStatements()).toEqual([]);
+  } finally {
+    sql.close();
+  }
+});
+
+test('repairEncodedRssBodies executes ZERO DDL on repeated chapter/article opens and cold restarts', async () => {
+  const sql = new Database(':memory:');
+  try {
+    const tracked = makeTrackedDb(sql);
+    const fullDb = {
+      ...tracked.db,
+      execute: async (statement: string, params: readonly unknown[] = []) => {
+        await tracked.db.transaction([{sql: statement, params}]);
+      },
+    };
+    await initializeSchema(fullDb, {seedBuiltinChannels: false});
+    tracked.resetLog();
+
+    expect(await repairEncodedRssBodies(fullDb, {id: 1})).toBe(0);
+    expect(tracked.ddlStatements().length).toBe(1);
+
+    tracked.resetLog();
+    expect(await repairEncodedRssBodies(fullDb, {id: 1})).toBe(0);
+    expect(await repairEncodedRssBodies(fullDb, {id: 2})).toBe(0);
+    expect(tracked.ddlStatements()).toEqual([]);
+
+    // Cold restart on an existing DB executes ZERO DDL (table already exists in sqlite_master).
+    const coldTracked = makeTrackedDb(sql);
+    const coldDb = {
+      ...coldTracked.db,
+      execute: async (statement: string, params: readonly unknown[] = []) => {
+        await coldTracked.db.transaction([{sql: statement, params}]);
+      },
+    };
+    expect(await repairEncodedRssBodies(coldDb, {id: 1})).toBe(0);
+    expect(coldTracked.ddlStatements()).toEqual([]);
+  } finally {
+    sql.close();
+  }
+});
+
+test('createCloudStateStore memoizes DDL across wrappers and skips DDL when tables already exist', async () => {
+  const sql = new Database(':memory:');
+  try {
+    const ddl: string[] = [];
+    const baseHost: CloudHostRequest = async <T>(method: string, args: Record<string, unknown>) => {
+      if (method === 'sql.query') {
+        return sql.query(String(args.sql)).all(...((args.params as any[]) ?? [])) as T;
+      }
+      if (method === 'sql.execute') {
+        const s = String(args.sql);
+        if (ddlPattern.test(s)) ddl.push(s);
+        sql.query(s).run(...((args.params as any[]) ?? []));
+        return undefined as T;
+      }
+      if (method === 'sql.transaction') {
+        const statements = (args.statements as {sql: string; params?: unknown[]}[]) ?? [];
+        for (const item of statements) {
+          if (ddlPattern.test(item.sql)) ddl.push(item.sql);
+          sql.query(item.sql).run(...((item.params as any[]) ?? []));
+        }
+        return statements.map(() => 1) as T;
+      }
+      throw Error(`unexpected host method: ${method}`);
+    };
+    const noopSecure = {get: async () => undefined, set: async () => {}};
+    const store1 = createCloudStateStore(cloudRunHost(baseHost, () => {}), noopSecure);
+    expect(await store1.get('watchrss.cloud.state.["u","d"]')).toBeUndefined();
+    expect(ddl.length).toBeGreaterThanOrEqual(4);
+
+    ddl.length = 0;
+    const store2 = createCloudStateStore(cloudRunHost(baseHost, () => {}), noopSecure);
+    expect(await store2.get('watchrss.cloud.state.["u","d"]')).toBeUndefined();
+    expect(ddl).toEqual([]);
   } finally {
     sql.close();
   }

@@ -4,6 +4,7 @@ import type {FileCheckpoint} from '@podjs/framework/work-window';
 import type {PublicationDeadline} from '../cloud/publication-deadline';
 import {utf8Encode} from '../cloud/types';
 import type {LibraryClearControl} from '../core/library-clear';
+import {memoizeSchemaInit,missingDdlStatements} from '../core/schema-memo';
 import type {SqlDatabase,SqlParams} from '../core/types';
 import {idleHit} from '../diagnostics/idle-counters';
 import type {BookFiles} from '../books/files';
@@ -39,6 +40,14 @@ export interface SqlLibraryRepositoryPorts {
  diagnostic?:(fields:Record<string,string|number>)=>void;
  now?:()=>number;
 }
+const CLOUD_BODY_STATE_SCHEMA=[
+ `CREATE TABLE IF NOT EXISTS cloud_reading_commit(id INTEGER PRIMARY KEY,revision INTEGER NOT NULL)`,
+ `CREATE TABLE IF NOT EXISTS cloud_rss_article_ids(item_id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,article_id TEXT NOT NULL)`,
+ `CREATE TABLE IF NOT EXISTS cloud_article_state(article_id TEXT PRIMARY KEY,content_hash TEXT NOT NULL,body_hash TEXT NOT NULL,body_ready INTEGER NOT NULL DEFAULT 0,reading_clock INTEGER NOT NULL DEFAULT 0,reading_source TEXT NOT NULL DEFAULT '')`,
+ `CREATE TABLE IF NOT EXISTS cloud_source_state(url TEXT PRIMARY KEY,projection TEXT NOT NULL,changed_at INTEGER NOT NULL,device TEXT NOT NULL)`,
+] as const;
+const cloudBodyStateReady=new WeakMap<object,Promise<void>>();
+
 /** The local metadata and installed-body repository used by Sync v2.
  * The full repository adds the legacy snapshot and local transfer protocols. */
 export class SqlLibraryBodyRepository {
@@ -67,8 +76,7 @@ export class SqlLibraryBodyRepository {
  protected async migrate(){idleHit(30);const id=await this.identity();await migrateLocalDeletionJournal(this.db,id,this.ports.text,this.ports.codec);return id;}
  deviceId(){return this.identity();}
  /** Cloud uses the same serialization lane and transactional entity merge as phone sync. */
- private cloudReady?:Promise<void>;
- protected cloudState(db:SqlDatabase=this.db):Promise<void>{const run=async()=>{await db.execute(`CREATE TABLE IF NOT EXISTS cloud_reading_commit(id INTEGER PRIMARY KEY,revision INTEGER NOT NULL)`);await db.execute(`CREATE TABLE IF NOT EXISTS cloud_rss_article_ids(item_id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,article_id TEXT NOT NULL)`);await db.execute(`CREATE TABLE IF NOT EXISTS cloud_article_state(article_id TEXT PRIMARY KEY,content_hash TEXT NOT NULL,body_hash TEXT NOT NULL,body_ready INTEGER NOT NULL DEFAULT 0,reading_clock INTEGER NOT NULL DEFAULT 0,reading_source TEXT NOT NULL DEFAULT '')`);await db.execute(`CREATE TABLE IF NOT EXISTS cloud_source_state(url TEXT PRIMARY KEY,projection TEXT NOT NULL,changed_at INTEGER NOT NULL,device TEXT NOT NULL)`);};if(db!==this.db)return run();return this.cloudReady??=run().catch(error=>{this.cloudReady=undefined;throw error;});}
+ protected cloudState(db:SqlDatabase=this.db):Promise<void>{return memoizeSchemaInit(cloudBodyStateReady,db,async()=>{const missing=await missingDdlStatements(db,CLOUD_BODY_STATE_SCHEMA);for(const sql of missing)await db.execute(sql);});}
 
  async mergeCloudNotes(notes:readonly MemoNote[],check:()=>void=()=>{}){
   const repository=await (this.cloudMemo??=(async()=>{const value=new MemoRepository(this.db,await this.deviceId(),undefined,this.now);await value.initialize();return value;})().catch(error=>{this.cloudMemo=undefined;throw error;}));let changed=0;

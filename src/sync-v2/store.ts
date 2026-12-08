@@ -46,6 +46,7 @@ export interface SourceReader {
 }
 const CLOUD_ROWS_SCHEMA=`CREATE TABLE IF NOT EXISTS syncv2_cloud_rows(scope TEXT NOT NULL,root TEXT NOT NULL,entity_key TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(scope,root,entity_key))`;
 const PUBLICATION_REVISION = "substr('00000000000000000000'||revision,-20)";
+const SPARSE_PUBLICATION_LOG_LIMIT = 256;
 export const PUBLICATION_ENTITY_INDEX = `CREATE INDEX IF NOT EXISTS syncv2_changes_by_entity
  ON syncv2_change_log(scope,entity_key,${PUBLICATION_REVISION})`;
 
@@ -529,28 +530,47 @@ export class WatchProjectionStore {
  async publicationKeys(after:string,limit:number,kinds:readonly Kind[],includeUnmapped:boolean,revisionRange?:readonly [string,string]){
   this.gate.require();
   if(revisionRange&&compareD64(...revisionRange)>=0)return [];
-  const keyRef = revisionRange ? 'log.entity_key' : 'c.entity_key';
-  const mapping = `SELECT 1 FROM syncv2_identity_map i WHERE i.local_library=? AND i.repo=? AND i.entity_key=${keyRef}`;
-  const mapped = `EXISTS (${mapping} AND i.kind IN (${kinds.map(()=>'?').join(',')}))`;
-  const kindFilter = includeUnmapped ? `(${mapped} OR NOT EXISTS (${mapping}))` : mapped;
-  const kindParams = [this.libraryId,this.scope.repoId,...kinds,...(includeUnmapped?[this.libraryId,this.scope.repoId]:[])];
   if(revisionRange){
-   // Drive bounded revision windows from syncv2_changes_by_revision so sparse
-   // ranges avoid scanning all candidates, then deduplicate and filter.
    const [lower,upper]=revisionRange.map(r=>r.padStart(20,'0'));
-   const rows=await this.db.query(`SELECT DISTINCT log.entity_key FROM syncv2_change_log log INDEXED BY syncv2_changes_by_revision
-     WHERE log.scope=? AND ${PUBLICATION_REVISION}>? AND ${PUBLICATION_REVISION}<=? AND log.entity_key>?
-     AND EXISTS (SELECT 1 FROM syncv2_candidates c WHERE c.scope=log.scope AND c.entity_key=log.entity_key)
-     AND ${kindFilter}
-     ORDER BY log.entity_key LIMIT ?`,
-    [this.scopeKey,lower!,upper!,after,...kindParams,limit]);
-   return rows.map(r=>String(r.entity_key));
+   // Drive sparse revision windows from syncv2_changes_by_revision so a few
+   // recent edits avoid scanning all candidates. For dense windows (e.g. Watch
+   // v2 -> v3 adoption with thousands of unacknowledged rows), scanning the
+   // revision range per page with DISTINCT + ORDER BY entity_key is O(N^2/limit)
+   // and builds a TEMP B-TREE on every page; fall back to the ordered candidate
+   // primary key + syncv2_changes_by_entity EXISTS probe.
+   const dense=(await this.db.query(
+    `SELECT 1 FROM syncv2_change_log INDEXED BY syncv2_changes_by_revision
+     WHERE scope=? AND ${PUBLICATION_REVISION}>? AND ${PUBLICATION_REVISION}<=?
+     LIMIT 1 OFFSET ?`,
+    [this.scopeKey,lower!,upper!,SPARSE_PUBLICATION_LOG_LIMIT],
+   )).length>0;
+   if(!dense){
+    const mapping='SELECT 1 FROM syncv2_identity_map i WHERE i.local_library=? AND i.repo=? AND i.entity_key=log.entity_key';
+    const mapped=`EXISTS (${mapping} AND i.kind IN (${kinds.map(()=>'?').join(',')}))`;
+    const kindFilter=includeUnmapped?`(${mapped} OR NOT EXISTS (${mapping}))`:mapped;
+    const kindParams=[this.libraryId,this.scope.repoId,...kinds,...(includeUnmapped?[this.libraryId,this.scope.repoId]:[])];
+    const rows=await this.db.query(`SELECT DISTINCT log.entity_key FROM syncv2_change_log log INDEXED BY syncv2_changes_by_revision
+      WHERE log.scope=? AND ${PUBLICATION_REVISION}>? AND ${PUBLICATION_REVISION}<=? AND log.entity_key>?
+      AND EXISTS (SELECT 1 FROM syncv2_candidates c WHERE c.scope=log.scope AND c.entity_key=log.entity_key)
+      AND ${kindFilter}
+      ORDER BY log.entity_key LIMIT ?`,
+     [this.scopeKey,lower!,upper!,after,...kindParams,limit]);
+    return rows.map(r=>String(r.entity_key));
+   }
   }
-  // Drive unbounded pagination from the ordered candidate primary key.
+  // Drive unbounded or dense-window pagination from the ordered candidate
+  // primary key. Both probes stop at the first match with no TEMP B-TREE.
+  const mapping='SELECT 1 FROM syncv2_identity_map i WHERE i.local_library=? AND i.repo=? AND i.entity_key=c.entity_key';
+  const mapped=`EXISTS (${mapping} AND i.kind IN (${kinds.map(()=>'?').join(',')}))`;
+  const kindFilter=includeUnmapped?`(${mapped} OR NOT EXISTS (${mapping}))`:mapped;
+  const kindParams=[this.libraryId,this.scope.repoId,...kinds,...(includeUnmapped?[this.libraryId,this.scope.repoId]:[])];
+  const changed=revisionRange?`AND EXISTS (SELECT 1 FROM syncv2_change_log log
+    WHERE log.scope=c.scope AND log.entity_key=c.entity_key
+    AND ${PUBLICATION_REVISION}>? AND ${PUBLICATION_REVISION}<=?)`:'';
   const rows=await this.db.query(`SELECT c.entity_key FROM syncv2_candidates c
-    WHERE c.scope=? AND c.entity_key>? AND ${kindFilter}
+    WHERE c.scope=? AND c.entity_key>? ${changed} AND ${kindFilter}
     ORDER BY c.entity_key LIMIT ?`,
-   [this.scopeKey,after,...kindParams,limit]);
+   [this.scopeKey,after,...(revisionRange?.map(r=>r.padStart(20,'0'))??[]),...kindParams,limit]);
   return rows.map(r=>String(r.entity_key));
  }
  async candidateBatch(entityKeys:readonly string[], {remember = true, replyBytes}: {remember?:boolean;replyBytes?:number} = {}){

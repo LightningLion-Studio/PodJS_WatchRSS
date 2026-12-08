@@ -73,6 +73,43 @@ test('publicationKeys uses revision index for sparse ranges with deduplication a
  }finally{db.close();}
 });
 
+test('publicationKeys switches to candidate PK + syncv2_changes_by_entity with no TEMP B-TREE for dense revision ranges',async()=>{
+ const db=new SqlFixture();
+ try{
+  const store=db.store();
+  await store.initialize();
+  const scopeKey=canonical(scope);
+  // Seed 320 candidates all modified in (0, 320] to exceed the sparse threshold (256).
+  const stmts=[];
+  const expectedNotes:string[]=[];
+  for(let i=0;i<320;i++){
+   const key=`d${String(i).padStart(4,'0')}`;
+   const kind=i%2===0?'note':'book';
+   if(kind==='note')expectedNotes.push(key);
+   stmts.push({sql:'INSERT INTO syncv2_candidates VALUES (?,?,?,0,0,0,?)',params:[scopeKey,key,'{}','1']});
+   stmts.push({sql:'INSERT INTO syncv2_identity_map VALUES (?,?,?,?,?,2)',params:[libraryId,scope.repoId,kind,key,key]});
+   stmts.push({sql:'INSERT INTO syncv2_change_log VALUES (?,?,?,?)',params:[scopeKey,String(i+1),key,'{}']});
+  }
+  await db.transaction(stmts);
+  const collected:string[]=[];
+  let after='',denseSql='';
+  for(;;){
+   const page=await store.publicationKeys(after,24,['note'],false,['0','320']);
+   if(!denseSql)denseSql=db.sql.at(-1)!;
+   if(!page.length)break;
+   collected.push(...page);
+   after=page.at(-1)!;
+  }
+  expect(collected).toEqual(expectedNotes);
+  const plan=await db.query('EXPLAIN QUERY PLAN '+denseSql,[scopeKey,'','0'.padStart(20,'0'),'320'.padStart(20,'0'),libraryId,scope.repoId,'note',24]);
+  const details=plan.map(r=>String(r.detail));
+  expect(details.some(d=>d.includes('syncv2_candidates'))).toBe(true);
+  expect(details.some(d=>d.includes('syncv2_changes_by_entity'))).toBe(true);
+  expect(details.some(d=>d.includes('syncv2_identity_by_entity'))).toBe(true);
+  expect(details.join('\n')).not.toContain('TEMP B-TREE');
+ }finally{db.close();}
+});
+
 test('WatchProjectionStore.initialize recovers from concurrent duplicate column on syncv2_write_gates',async()=>{
  const db=new SqlFixture();
  try{

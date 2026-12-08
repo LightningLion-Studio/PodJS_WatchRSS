@@ -4,13 +4,20 @@ import {unwrapEscapedHtml} from '@podjs/framework/html';
 import {yieldWorkTurn} from '@podjs/framework/text-layout';
 import {isImportedContentUrl} from './imported-content';
 import {articlePreview} from './preview';
+import {memoizeSchemaInit,missingDdlStatements} from './schema-memo';
 import type {SqlDatabase} from './types';
+
+const REPAIR_BACKUP_SCHEMA=['CREATE TABLE IF NOT EXISTS article_html_repair_backup(article_id INTEGER PRIMARY KEY,body TEXT NOT NULL,was_chunked INTEGER NOT NULL)'] as const;
+const repairBackupSchemaReady=new WeakMap<object,Promise<void>>();
 
 /** Repair the RSS XML-envelope bug only. Preserve the exact original and all
  * identity/read/saved clocks. Imported books and received hash-addressed bodies
  * are excluded; their reader still has the non-mutating defensive decoder. */
 export async function repairEncodedRssBodies(db:SqlDatabase,options:{id?:number;yieldTurn?:()=>Promise<unknown>}={}):Promise<number>{
- await db.execute('CREATE TABLE IF NOT EXISTS article_html_repair_backup(article_id INTEGER PRIMARY KEY,body TEXT NOT NULL,was_chunked INTEGER NOT NULL)');
+ await memoizeSchemaInit(repairBackupSchemaReady,db,async()=>{
+  const missing=await missingDdlStatements(db,REPAIR_BACKUP_SCHEMA);
+  for(const sql of missing)await db.execute(sql);
+ });
  let cursor=0,repaired=0;
  for(;;){idleHit(40);
   const rows=await db.query(`SELECT a.id,a.content,a.description,a.link,a.image_url,c.url FROM articles a JOIN channels c ON c.id=a.channel_id
