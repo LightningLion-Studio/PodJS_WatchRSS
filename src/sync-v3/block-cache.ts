@@ -4,6 +4,7 @@ import {projectionSql} from '../sync-v2/host';
 import {hex, sha256Hex} from '@podjs/framework/crypto';
 import {delay} from '@podjs/framework/services';
 import type {CloudBlobStore} from '../cloud/cache';
+import {memoizeSchemaInit, missingDdlStatements} from '../core/schema-memo';
 import type {SqlDatabase} from '../core/types';
 import type {BlockCache, CacheWriteGuard} from './bluetooth';
 import {watchBlockCachePath, watchBlockCacheRoot} from './cache-cleanup';
@@ -16,9 +17,14 @@ type Files = Pick<CloudBlobStore, 'read' | 'writeAtomic'> & {
 };
 const touchFlushBatchSize = 16;
 const touchFlushIntervalMs = 30_000;
+const blockCacheSchema = [
+  `CREATE TABLE IF NOT EXISTS sync3_watch_chunks (
+      path TEXT PRIMARY KEY, root TEXT NOT NULL, bytes INTEGER NOT NULL, used INTEGER NOT NULL)`,
+  'CREATE INDEX IF NOT EXISTS sync3_watch_chunks_lru ON sync3_watch_chunks(root,used)',
+] as const;
+const blockCacheSchemaReady = new WeakMap<object, Promise<void>>();
 let serialized: Promise<unknown> | undefined;
 export class WatchBlockCache implements BlockCache {
-  private ready?: Promise<void>;
   private readonly root: string;
   private readonly pendingUsed = new Map<string, number>();
   private lastFlushAt = 0;
@@ -37,11 +43,9 @@ export class WatchBlockCache implements BlockCache {
     this.root = watchBlockCacheRoot + '/' + sha256Hex(utf8(accountScope));
   }
   private initialize() {
-    return this.ready ??= this.db.transaction([{sql: `CREATE TABLE IF NOT EXISTS sync3_watch_chunks (
-      path TEXT PRIMARY KEY, root TEXT NOT NULL, bytes INTEGER NOT NULL, used INTEGER NOT NULL)`},
-    {sql: 'CREATE INDEX IF NOT EXISTS sync3_watch_chunks_lru ON sync3_watch_chunks(root,used)'}]).catch(error => {
-      this.ready = undefined;
-      throw error;
+    return memoizeSchemaInit(blockCacheSchemaReady, this.db, async () => {
+      const missing = await missingDdlStatements(this.db, blockCacheSchema);
+      if (missing.length) await this.db.transaction(missing.map(sql => ({sql})));
     });
   }
   private path(blob: string, index: number) {

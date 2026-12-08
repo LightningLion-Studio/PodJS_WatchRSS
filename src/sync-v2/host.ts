@@ -1,6 +1,7 @@
 import {materializeSqlPrograms} from '@podjs/framework/sql-program';
 import {encodeBase64,decodeBase64} from '@podjs/framework/bytes';
 import type {CloudHostRequest} from '../cloud/host-ports';
+import {inheritSqlIdentity} from '../core/schema-memo';
 import {canonical,jsonBytes,parseCanonicalJson,digest} from './protocol';
 import {CHUNKED_AEAD_BLOCK_BYTES,hostAesGcmPort,sealChunked,openChunked,isChunkedEnvelope} from '@podjs/framework/chunked-aead';
 import type {LocalCipher} from './store';
@@ -30,7 +31,7 @@ export function localProjectionCipher(host:CloudHostRequest,accountScope:string,
   async open(aad,sealed){if(isChunkedEnvelope(sealed))return parseCanonicalJson(await openChunked(reader,jsonBytes(aad),sealed,LOCAL_SEAL_LIMIT));const value=JSON.parse(sealed),out=await host<{dataBase64:string}>('crypto.aesGcmDecrypt',{keyBase64:await key(false),aadBase64:encodeBase64(jsonBytes(aad)),nonceBase64:value.nonceBase64,ciphertextBase64:value.ciphertextBase64});return parseCanonicalJson(decodeBase64(out.dataBase64));},
  };
 }
-export function projectionSql(host:CloudHostRequest){return {
+export function projectionSql(host:CloudHostRequest){return inheritSqlIdentity({
  query:(sql:string,params:readonly unknown[]=[])=>host<Record<string,unknown>[]>('sql.query',{sql,params}),
  transaction:async(statements:{sql:string;params?:readonly unknown[]}[])=>{await host('sql.transaction',{statements:await materializeSqlPrograms(statements),mode:'immediate',...((statements as any[]).some(s=>s.program?.validateOnly)?{validateOnly:true}:{})});},
- };}
+ },host);}

@@ -5,6 +5,7 @@ import {cloudAccountIdentity} from '../cloud/identity';
 import type {CloudGuard} from '../cloud/guard';
 import type {HttpTransport} from '../cloud/types';
 import {localProjectionCipher, projectionSql} from '../sync-v2/host';
+import {inheritSqlIdentity} from '../core/schema-memo';
 import {watchAppVersion} from '../core/app-version';
 import {versionCode} from '../../pod.config.json';
 import {pendingV2Rows, type V2AdoptionScan} from './v2-pending';
@@ -34,7 +35,7 @@ export function createWatchSyncV3<Api extends SyncV3Http = SyncV3Http>(options: 
     return current;
   };
   let roundSession: Promise<Account> | undefined;
-  const currentHost: CloudHostRequest = async <T>(method: string, args: Record<string, unknown>) => {
+  const currentHost: CloudHostRequest = inheritSqlIdentity(async <T>(method: string, args: Record<string, unknown>) => {
     // File/crypto bridge calls use the surrounding execution fence. SQL and
     // secure storage also check the account before publishing private state.
     if (method.startsWith('sql.') || method.startsWith('secure.')) {
@@ -44,7 +45,7 @@ export function createWatchSyncV3<Api extends SyncV3Http = SyncV3Http>(options: 
     }
     if (method === 'secure.get') return await readCloudSecure(host, String(args.key)) as T;
     return host<T>(method, args);
-  };
+  }, host);
   const ports = createCloudHostPrimitives(host, guard);
   const ctx = context(watchCrypto(host, ports.crypto.sha256), account.userId.toLowerCase(), options.key);
   const api = new (client ?? SyncV3Http)(transport, account.backendBaseUrl, async () => ({

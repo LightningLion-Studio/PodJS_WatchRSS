@@ -1,12 +1,13 @@
 import type {CloudHostRequest} from './host-ports';
+import {inheritSqlIdentity} from '../core/schema-memo';
 export const CLOUD_SYNC_SUSPENDED='cloud_sync_suspended';
 export const CLOUD_HOST_CAPABILITY_UNAVAILABLE='cloud_host_capability_unavailable';
 /** Fence every chunk request, while allowing resource cleanup after a pause. */
 export function cloudRunHost(host:CloudHostRequest,current:()=>void):CloudHostRequest {
- return (async<R>(method:string,args:Record<string,unknown>)=>{
+ return inheritSqlIdentity((async<R>(method:string,args:Record<string,unknown>)=>{
   if(method!=='file.delete'&&method!=='file.closeText'&&method!=='crypto.closeSealedGzip'&&method!=='secure.release'&&method!=='cloud.release')current();
   return host<R>(method,args);
- });
+ }),host);
 }
 /** An Android foreground run cannot become an unbounded background guest.
  * A pause permanently fences the old run, even after a quick resume. OS workers

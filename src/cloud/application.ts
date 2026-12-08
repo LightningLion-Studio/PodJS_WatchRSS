@@ -1,4 +1,5 @@
 import {coalescedRead} from "../core/coalesced-read";
+import {inheritSqlIdentity} from "../core/schema-memo";
 import {invalidateOfflineStatus} from '../reader/offline-download';
 import {projectionSql} from '../sync-v2/host';
 import {isLibraryOwnerMismatch} from '../account/store';
@@ -165,10 +166,10 @@ function start(){
     const off=lifetime?.onCancel(cancel);
     return operation.result.finally(()=>{off?.();downloads.delete(cancel);});
    };
-   const request:CloudHostRequest=<T>(method:string,args:Record<string,unknown>)=>{
+   const request:CloudHostRequest=inheritSqlIdentity(<T>(method:string,args:Record<string,unknown>)=>{
     if(method!=='file.delete'&&method!=='file.closeText')requireCurrent();
     return method==='http.download'?download<T>(args):host<T>(method,args);
-   };
+   },host);
    const [{createCloudHostPorts},{createWatchBlockCache,watchCacheInvalidation}]=await Promise.all([
     import('./host-ports'),import('../sync-v3/block-cache'),
    ]);
@@ -252,14 +253,14 @@ function start(){
    if(session)return {context:session.runtime.context,deviceId:session.deviceId,cache:session.cache};
   }));
   syncV2=watchSyncV2Product({enabled:SYNC_V2_PRODUCT.syncV2,drainOnStop:true,announced:async()=>!!syncV2Ready?.syncV2,install:installApplicationSyncV2Ui,open:async lifetime=>{
-   const v2Host=cloudRunHost((async<T>(method:string,args:Record<string,unknown>)=>{
+   const v2Host=inheritSqlIdentity(cloudRunHost((async<T>(method:string,args:Record<string,unknown>)=>{
     const cleanup=['file.delete','file.closeText','secure.release','cloud.release','crypto.closeSealedGzip'].includes(method);
     if(!cleanup)guard.require();
     // Native cancellation for read/crypto/HTTP waits. SQL and secure mutations
     // settle under their original lease before another account can open.
     const operation=hostOperation<T>(method,args),off=method.startsWith('sql.')||method.startsWith('secure.')||cleanup?()=>{}:lifetime.onCancel(()=>operation.cancel());
     try{return await operation.result;}finally{off();}
-   }),()=>v2Guard.require());
+   }),()=>v2Guard.require()),host);
    const ready=syncV2Ready,account=await summaryAccountStore.read();
    if(!ready||!account||account.userId!==ready.userId)throw Error('cloud_v2_start_unavailable');
    const {accountBoundCasHost}=await import('../sync-v2/product'),accountHost=accountBoundCasHost(v2Host,account,()=>summaryAccountStore.read());

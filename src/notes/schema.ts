@@ -1,4 +1,5 @@
 import type {SqlDatabase,SqlParams} from '../core/types';
+import {memoizeSchemaInit,missingDdlStatements} from '../core/schema-memo';
 import {normalizeStoredNoteConflicts} from './conflict-migration';
 
 const MEMO_SCHEMA: { sql: string; params?: SqlParams }[] = [
@@ -9,8 +10,12 @@ const MEMO_SCHEMA: { sql: string; params?: SqlParams }[] = [
   { sql: `CREATE TABLE IF NOT EXISTS memo_folders (folder_id TEXT PRIMARY KEY, name TEXT NOT NULL, sort_order INTEGER NOT NULL, updated_at INTEGER NOT NULL, modified_by TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER NOT NULL DEFAULT 0)` },
   { sql: `CREATE INDEX IF NOT EXISTS memo_folders_deleted_sort ON memo_folders(deleted,sort_order)` },
 ];
+const memoSchemaReady = new WeakMap<object, Promise<void>>();
 
 export async function initializeMemoSchema(db: Pick<SqlDatabase,'query'|'transaction'>): Promise<void> {
-  await db.transaction(MEMO_SCHEMA);
+  await memoizeSchemaInit(memoSchemaReady, db, async () => {
+    const missing = await missingDdlStatements(db, MEMO_SCHEMA.map(s => s.sql));
+    if (missing.length) await db.transaction(missing.map(sql => ({ sql })));
+  });
   await normalizeStoredNoteConflicts(db);
 }

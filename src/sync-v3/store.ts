@@ -1,6 +1,7 @@
 import {SqlProgram, SQL_PROGRAM_SCHEMA} from '@podjs/framework/sql-program';
 import {encodeUtf8} from '@podjs/framework/bytes';
 import {watchAppVersion} from '../core/app-version';
+import {memoizeSchemaInit, missingDdlStatements} from '../core/schema-memo';
 import type {SqlDatabase} from '../core/types';
 import type {BusinessRevision} from '../sync-v2/business-revision';
 import type {LocalCipher} from '../sync-v2/store';
@@ -136,14 +137,16 @@ async function ensureColumns(db: Database) {
   ]);
 }
 
+const syncV3StoreSchemaReady = new WeakMap<object, Promise<void>>();
+
 export class WatchSyncV3Store implements SyncStore, Outbox {
-  private r?: Promise<void>;
   constructor(private readonly d: Database, private readonly s: string, private readonly c: LocalCipher,
     readonly localBlob: Outbox['localBlob'], private readonly appVersion: string = watchAppVersion) {}
   initialize() {
-    return this.r ??= this.d.transaction(schema.map(sql => ({sql}))).then(() => ensureColumns(this.d)).catch(error => {
-      this.r = undefined;
-      throw error;
+    return memoizeSchemaInit(syncV3StoreSchemaReady, this.d, async () => {
+      const missing = await missingDdlStatements(this.d, schema);
+      if (missing.length) await this.d.transaction(missing.map(sql => ({sql})));
+      await ensureColumns(this.d);
     });
   }
   async cursor() {

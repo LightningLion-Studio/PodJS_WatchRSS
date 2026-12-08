@@ -1,4 +1,5 @@
 import type {SqlCancellationCheck,SqlDatabase} from '../core/types';
+import {missingDdlStatements} from '../core/schema-memo';
 import {SqlAuthenticatedCache,SQL_AUTHENTICATED_CACHE_SCHEMA} from '@podjs/framework/sql-authenticated-cache';
 import {ResourceQuota,type ResourceReservation} from '@podjs/framework/resource-journal';
 import {ContentSha256} from '@podjs/framework/content-sha256';
@@ -185,7 +186,10 @@ export class WatchProjectionStore {
  private aad(purpose:string,id=''){return canonical({domain:'wrss.sync.v2/local-projection',version:2,scope:this.scope,libraryId:this.libraryId,purpose,id});}
  /** Reopening disabled must durably stop a previously enabled projection. */
  async initialize(){if(!this.gate.isEnabled){await stopExistingProjection(this.db);return {ddl:0,unchanged:0};}
-  await this.checkIdentity();await this.db.transaction(PROJECTION_SCHEMA.filter(sql=>!sql.startsWith('CREATE TRIGGER')).map(sql=>({sql})));const infrastructureDdl=await stableSqlTriggers(this.db,PROJECTION_SCHEMA.filter(sql=>sql.startsWith('CREATE TRIGGER')));
+  await this.checkIdentity();
+  const missing=await missingDdlStatements(this.db,PROJECTION_SCHEMA.filter(sql=>!sql.startsWith('CREATE TRIGGER')));
+  if(missing.length)await this.db.transaction(missing.map(sql=>({sql})));
+  const infrastructureDdl=await stableSqlTriggers(this.db,PROJECTION_SCHEMA.filter(sql=>sql.startsWith('CREATE TRIGGER')));
   if(!(await this.db.query('PRAGMA table_info(syncv2_write_gates)')).some(row=>row.name==='control_revision')){
    try{await this.db.transaction([{sql:"ALTER TABLE syncv2_write_gates ADD COLUMN control_revision TEXT NOT NULL DEFAULT '0'"}]);}
    catch(error){if(!/duplicate column/i.test(String(error))||!(await this.db.query('PRAGMA table_info(syncv2_write_gates)')).some(row=>row.name==='control_revision'))throw error;}
@@ -211,7 +215,7 @@ export class WatchProjectionStore {
   return {sql:'INSERT INTO syncv2_write_gates(scope,history_restore,choice_apply,control_revision) VALUES(?,?,?,?) ON CONFLICT(scope) DO UPDATE SET history_restore=excluded.history_restore,choice_apply=excluded.choice_apply,control_revision=excluded.control_revision',params:[this.scopeKey,state.cloud?.p5Gates?.history_restore===false?0:1,state.cloud?.p5Gates?.choice_apply===false?0:1,state.choiceControlRevision??'0']};
  }
  private async initializeWriteGates(){
-  const controls=await this.persistedState();await this.db.transaction([{sql:'CREATE TABLE IF NOT EXISTS podjs_sql_cas_guard(id INTEGER NOT NULL CHECK(id=1))'},{sql:'INSERT INTO podjs_sql_cas_guard SELECT CASE WHEN EXISTS(SELECT 1 FROM syncv2_state WHERE scope=? AND state_version=?) THEN 1 ELSE 0 END',params:[this.scopeKey,controls.stateVersion]},{sql:'DELETE FROM podjs_sql_cas_guard'},this.writeGatesStatement(controls)]);
+  const controls=await this.persistedState();await this.db.transaction([{sql:'INSERT INTO podjs_sql_cas_guard SELECT CASE WHEN EXISTS(SELECT 1 FROM syncv2_state WHERE scope=? AND state_version=?) THEN 1 ELSE 0 END',params:[this.scopeKey,controls.stateVersion]},{sql:'DELETE FROM podjs_sql_cas_guard'},this.writeGatesStatement(controls)]);
  }
  /** Only setWriteGates may replace control fields. Every other prepared update
   * uses its current authenticated CAS snapshot, including recovery input.next. */

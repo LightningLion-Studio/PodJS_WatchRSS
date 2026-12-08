@@ -3,6 +3,7 @@
  * receives; it never creates a repo or generates a replacement K_id. */
 import {sha256Hex} from '@podjs/framework/crypto';
 import type {CloudHostRequest} from '../cloud/host-ports';
+import {inheritSqlIdentity} from '../core/schema-memo';
 import {withAccountLease} from '../account/lease';
 import type {HttpTransport} from '../cloud/types';
 import {bytes,canonical,exact,oid,validateScope,type Scope} from './protocol';
@@ -93,8 +94,8 @@ export const placeholderBodyResolver=async(_entry:unknown,_existing:unknown)=>nu
  * from recreating K_id after clearAccountCloud has removed its prefix. */
 export function accountBoundCasHost(host:CloudHostRequest,expected:{userId:string;backendBaseUrl:string},read:()=>Promise<{userId:string;backendBaseUrl:string}|null>):CloudHostRequest{
  const identity=(a:{userId:string;backendBaseUrl:string})=>canonical([a.userId,a.backendBaseUrl.replace(/\/+$/,'')]),wanted=identity(expected);
- return async<T>(method:string,args:Record<string,unknown>)=>{
+ return inheritSqlIdentity(async<T>(method:string,args:Record<string,unknown>)=>{
   if(method!=='secure.compareAndSet')return host<T>(method,args);
   return withAccountLease(host,async()=>{const current=await read();if(!current||identity(current)!==wanted)throw Error('cloud_account_busy');return host<T>(method,args);});
- };
+ },host);
 }
