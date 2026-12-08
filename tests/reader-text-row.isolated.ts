@@ -44,3 +44,24 @@ test('paged rows forward their cache without requiring an absolute top',()=>{
  createRoot(dispose=>{const cache={close(){},stats(){return {retained:0,retainedBytes:0,entries:0};}};
  try{expect(raster(ReaderTextRow({row,style:'body',fontSize:16,width:205,cache})).props.cache).toBe(cache);}finally{dispose();}});
 });
+
+test('same-options reflow keeps options, onCarets and renderFallback stable across top and gap updates',()=>{
+ const [value,setValue]=createSignal(row),[top,setTop]=createSignal(0),events:{owner:any;positions:any}[]=[];
+ let dispose!:()=>void,line:any;
+ createRoot(stop=>{
+  dispose=stop;
+  const tree=ReaderTextRow({get row(){return value();},get top(){return top();},style:'body',fontSize:16,width:205,onCarets:(positions,owner)=>events.push({positions,owner})});
+  line=raster(tree);
+ });
+ try{
+  const firstOptions=line.props.options,firstCarets=line.props.onCarets,firstFallback=line.props.renderFallback;
+  firstCarets([0,12]);
+  const reflowed={...row,top:140,gap:6};
+  setValue(reflowed);setTop(6);
+  expect(line.props.options).toBe(firstOptions);
+  expect(line.props.onCarets).toBe(firstCarets);
+  expect(line.props.renderFallback).toBe(firstFallback);
+  expect(line.props.top).toBe(6);
+  expect(events.at(-1)).toEqual({positions:[0,12],owner:reflowed});
+ }finally{dispose();}
+});

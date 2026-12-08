@@ -214,7 +214,7 @@ function ReaderScreenImpl(props:{
   const summarySize = () => props.llmEnabled ? 32 : 0;
   const actionGap = 4;
   const chromeContentWidth = () => chromeWidth() - 28;
-  const actionWidth = () => {
+  const actionWidth = createMemo(() => {
     const limit = chromeContentWidth();
     if (getDisplayMetrics().shape !== "round" || pageMode()) return limit;
     const top = 28 + titleLayout().height - (handle()?.scroller.offset() ?? 0);
@@ -222,7 +222,7 @@ function ReaderScreenImpl(props:{
     const distance = Math.max(Math.abs(top - mid), Math.abs(top + actionsHeight - mid));
     const radius = Math.min(props.width, props.height) / 2 - 4;
     return Math.floor(Math.min(limit, 2 * Math.sqrt(Math.max(0, radius * radius - distance * distance))));
-  };
+  });
   const pillWidth = () => (actionWidth() - summarySize() - (props.llmEnabled ? 2 * actionGap : actionGap)) / 2;
   const originalLabel = () => source.enabled() ? "阅读RSS" : "阅读原文";
   const pill = (label: () => string, right: boolean, press: () => void) => {

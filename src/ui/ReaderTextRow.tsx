@@ -1,4 +1,4 @@
-import {createMemo} from "solid-js";
+import {createMemo,createRenderEffect,untrack} from "solid-js";
 import { Text, View } from "@pocketjs/framework/components";
 import { getOps } from "@pocketjs/framework/host";
 import {createTextEnvironment,type TextEnvironment} from "@podjs/framework/text-environment";
@@ -13,6 +13,18 @@ type TextRow = ReaderRow & { kind: "text" };
 
 export type ReaderTextEnvironment=Pick<TextEnvironment,"pixelScale"|"rasterSupported"|"fontMetrics">&{revision?:number};
 export const createReaderTextEnvironment=createTextEnvironment;
+
+function sameTextOptions(a: ReturnType<typeof readerTextLineOptions> | undefined, b: ReturnType<typeof readerTextLineOptions> | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.text === b.text && a.widthPx === b.widthPx && a.heightPx === b.heightPx &&
+    a.baselinePx === b.baselinePx && a.fontSizePx === b.fontSizePx && a.fontWeight === b.fontWeight &&
+    a.italic === b.italic && a.underline === b.underline && a.strikethrough === b.strikethrough &&
+    a.letterSpacingEm === b.letterSpacingEm && a.colorArgb === b.colorArgb && a.align === b.align &&
+    a.textMotion === b.textMotion && a.fontRevision === b.fontRevision && a.fontPath === b.fontPath &&
+    a.fontAsset === b.fontAsset && a.fontFaceIndex === b.fontFaceIndex &&
+    a.variationSettings === b.variationSettings && a.paragraph === b.paragraph;
+}
 
 /** The shared reader text primitive used by article, full-preview and selector rows. */
 export function ReaderTextRow(props: {
@@ -51,18 +63,47 @@ export function ReaderTextRow(props: {
     textAlign: props.textAlign ?? props.row.textAlign ?? 0,
   }}>{props.row.text}</Text>;
   const raster = createMemo(() => requiresReaderSystemText(props.row.text, props.preset, props.style) && environment().rasterSupported);
-  const options = createMemo(() => raster() ? readerTextLineOptions(row(), props.style, props.fontSize, props.width, pixelScale(), props.preset, environment().fontMetrics(props.row.fontSlot), props.fonts, props.profile,props.rasterHeightExtraPx??0,environment().revision) : undefined);
+  const options = createMemo(() => raster() ? readerTextLineOptions(row(), props.style, props.fontSize, props.width, pixelScale(), props.preset, environment().fontMetrics(props.row.fontSlot), props.fonts, props.profile,props.rasterHeightExtraPx??0,environment().revision) : undefined, undefined, { equals: sameTextOptions });
   const textWidth = () => Math.min(props.width, getOps().measureText(props.row.text, props.row.fontSlot) * props.row.scale);
   const left = () => (props.textAlign ?? props.row.textAlign) === 1 ? (props.width - textWidth()) / 2 : 0;
   const baseline = () => props.row.nativeBaseline ?? props.row.lineHeight * .8;
+  const hasTop = createMemo(() => props.top !== undefined);
+  const renderFallback = (visible: () => boolean) => fallback(visible);
+  let caretOwner: TextRow | undefined;
+  let lastCarets: readonly number[] | undefined;
+  const handleCarets = createMemo(() => {
+    options();
+    const callback = props.onCarets;
+    if (!callback) return undefined;
+    const owner = untrack(() => props.row);
+    return (positions: readonly number[] | undefined) => {
+      if (positions === undefined) {
+        if (caretOwner === owner) { caretOwner = undefined; lastCarets = undefined; }
+        callback(undefined, owner);
+        return;
+      }
+      caretOwner = owner;
+      lastCarets = positions;
+      callback(positions, owner);
+    };
+  });
+  createRenderEffect(() => {
+    const current = props.row, callback = props.onCarets;
+    if (callback && lastCarets && caretOwner && caretOwner !== current) {
+      const previous = caretOwner;
+      caretOwner = current;
+      callback(undefined, previous);
+      callback(lastCarets, current);
+    }
+  });
   return <>
     {raster()
       ? <SystemTextLine
           pixelScale={pixelScale()}
           cache={props.cache}
-          {...(props.top===undefined?{}:{get top(){return props.top;},renderFallback:(visible:()=>boolean)=>fallback(visible)})}
+          {...(hasTop()?{get top(){return props.top;},renderFallback}:{})}
           options={options()!}
-          onCarets={((owner:TextRow)=>positions=>props.onCarets?.(positions,owner))(props.row)}
+          onCarets={handleCarets()}
           fallback={fallback()}
         />
       : props.top===undefined?fallback():<View class="absolute left-[0] right-[0]" style={{insetT:props.top,height:props.row.lineHeight}}>{fallback()}</View>}

@@ -14,7 +14,7 @@ import type {ReadingProgress} from '../reader/types';
 import {isSyncV3Book} from '../sync-v3/book-id';
 import {onMemoryTrim,memoryPressureLevel} from '@podjs/framework/memory';
 import {WindowedReaderDocument,needsReaderWindows} from '../reader/windowed-document';
-import {readerMediaRatio} from '../reader/media-geometry.ts';
+import {readerMediaHeight,readerMediaRatio} from '../reader/media-geometry.ts';
 import {AutoPageClock} from "../reader/auto-page.ts";
 import {ReaderBookPage} from "./ReaderBookPage.tsx";
 import {createBookPaginator,bookPageForAnchor,type BookPage,type PageAnchor} from "../reader/pagination.ts";
@@ -1061,9 +1061,9 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
   const windowViewport=createMemo(()=>{
     const document=imported??windowed();
     if(!document||props.pageMode||!props.active||!restored())return;
-    const revision=importedRevision(), offset=scroller.offset()-headerHeight();
+    const revision=importedRevision(), offset=Math.floor((scroller.offset()-headerHeight())/40)*40;
     return {document,revision,offset,height:props.height};
-  });
+  },undefined,{equals:(before,after)=>before===after||!!before&&!!after&&before.document===after.document&&before.revision===after.revision&&before.offset===after.offset&&before.height===after.height});
   let inspectedViewport:ReturnType<typeof windowViewport>,inspectedHighlight:SpeechHighlight|undefined;
   const updateVisibleWindow=(now:number)=>{
     const viewport=windowViewport();
@@ -1166,8 +1166,28 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
     const offset=scroller.offset();
     return {minY:offset+geom.minScreenY,maxY:offset+geom.maxScreenY};
   });
+  const hasMedia=createMemo(()=>!imported&&props.blocks.some(block=>block.type!=="text"));
+  const updateMediaRatio=(block:Exclude<ContentBlock,{type:"text"}>,blockIndex:number,width:number,height:number)=>{
+    untrack(()=>{
+      const ratio=width/height;
+      if(!Number.isFinite(ratio)||ratio<=0)return;
+      const current=ratios()[blockIndex];
+      if(readerMediaRatio(block,current)===ratio)return;
+      const contentWidth=props.width-28;
+      if(Math.abs(readerMediaHeight(block,contentWidth,current,props.height)-readerMediaHeight(block,contentWidth,ratio,props.height))<0.5)return;
+      setRatios({...ratios(),[blockIndex]:ratio});
+    });
+  };
+  const readerRowEquals=(a:ReaderRow,b:ReaderRow):boolean=>{
+    if(a===b)return true;
+    if(a.kind!==b.kind||a.blockIndex!==b.blockIndex||a.top!==b.top||a.height!==b.height||a.gap!==b.gap||a.character!==b.character||a.sourceStart!==b.sourceStart)return false;
+    if(a.kind==="text"&&b.kind==="text"){
+      return a.text===b.text&&a.fontSlot===b.fontSlot&&a.scale===b.scale&&a.color===b.color&&a.lineHeight===b.lineHeight&&a.tracking===b.tracking&&a.textAlign===b.textAlign&&a.textOffsetY===b.textOffsetY&&a.nativeBaseline===b.nativeBaseline&&a.nativeParagraph===b.nativeParagraph;
+    }
+    return a.kind!=="text"&&b.kind!=="text"&&a.block===b.block;
+  };
   function makeEntry(initial:ReaderRow):PositionedScrollEntry {
-    return {top:initial.top,key:readerRowKey(initial),data:initial,height:initial.height,retain:initial.kind==="text",onPress:initial.kind==="text"?tap:undefined,
+    return {top:initial.top,key:readerRowKey(initial),data:initial,height:initial.height,retain:false,onPress:initial.kind==="text"?tap:undefined,
       render:(current?:()=>ScrollEntry)=>{
         const raw=()=>current?.().data as ReaderRow??initial;
         if(initial.kind==="text"){
@@ -1187,7 +1207,7 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
             style={{opacity:visible()?1:0}}>{highlight()}{text}</View>;
         }
         return (()=>{const row=createWindowValue(()=>raw() as Exclude<ReaderRow,{kind:"text"}>);return <View onPress={()=>{if(props.active){handle.pause();props.onMedia(row.block);}}} focusable class="absolute left-[0] right-[0] bg-[#161616]" style={{insetT:row.gap,height:row.height-row.gap}}>
-      {row.kind==="image"?<RemoteImage inline url={resolveUrl(row.block.url,props.baseUrl)??""} filePath={props.offlineMedia?.[row.block.url]} width={props.width-28} height={row.height-row.gap} fit="contain" onSize={(width,height)=>untrack(()=>{const ratio=width/height;if(Number.isFinite(ratio)&&ratio>0&&readerMediaRatio(row.block,ratios()[row.blockIndex])!==ratio)setRatios({...ratios(),[row.blockIndex]:ratio});})}/>:<>{row.block.type==="video"&&row.block.poster?<RemoteImage url={resolveUrl(row.block.poster,props.baseUrl)??""} filePath={props.offlineMedia?.[row.block.poster]} width={props.width-28} height={row.height-row.gap} fit="contain" onSize={(width,height)=>untrack(()=>{const ratio=width/height;if(Number.isFinite(ratio)&&ratio>0&&readerMediaRatio(row.block,ratios()[row.blockIndex])!==ratio)setRatios({...ratios(),[row.blockIndex]:ratio});})}/>:null}<Image src="../assets/icons/play-circle.svg" class="absolute w-[24] h-[24]" style={{insetL:(props.width-28-24)/2,insetT:(row.height-row.gap-24)/2}}/></>}
+      {row.kind==="image"?<RemoteImage inline url={resolveUrl(row.block.url,props.baseUrl)??""} filePath={props.offlineMedia?.[row.block.url]} width={props.width-28} height={row.height-row.gap} fit="contain" onSize={(width,height)=>updateMediaRatio(row.block,row.blockIndex,width,height)}/>:<>{row.block.type==="video"&&row.block.poster?<RemoteImage url={resolveUrl(row.block.poster,props.baseUrl)??""} filePath={props.offlineMedia?.[row.block.poster]} width={props.width-28} height={row.height-row.gap} fit="contain" onSize={(width,height)=>updateMediaRatio(row.block,row.blockIndex,width,height)}/>:null}<Image src="../assets/icons/play-circle.svg" class="absolute w-[24] h-[24]" style={{insetL:(props.width-28-24)/2,insetT:(row.height-row.gap-24)/2}}/></>}
     </View>;})();}};}
   const indexedEntries=createMemo(()=>{
     const snapshot=prepared();
@@ -1197,7 +1217,7 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
   return <View debugName="ReaderViewport" accessibilityHint={totalBookPages()===undefined?undefined:`共 ${totalBookPages()} 页`} class="absolute left-[0] right-[0]" style={{insetT:props.top??40,height:props.height,bgColor:props.preset?readerColor(props.preset.background.colorArgb):"#000000"}}>
     {props.preset&&<ReaderBackground background={props.preset.background} snapshot={backgrounds()} width={props.width} height={props.height} active={props.active}/>}
     <Show when={props.pageMode} fallback={<>
-    <ScrollEntries onOffsetChange={()=>saveAfterMovement(Date.now())} retainRows={8} minRows={Math.ceil((props.height+160)/Math.max(1,props.fontSize*(props.preset?.body.lineHeightEm??1.35)))+4} recycleKey={entry=>(entry.data as ReaderRow|undefined)?.kind==="text"?"reader-text":undefined} entryEquals={(a,b)=>!!a.data&&!!b.data&&a.key===b.key&&a.top===b.top&&a.height===b.height&&a.data===b.data&&a.onPress===b.onPress} onManualScroll={manualScroll} onScrollStateChange={moving=>{setScrolling(moving);props.onMoving?.(moving);if(moving&&!followingSpeech)manualScroll();if(!moving)saveAfterMovement(Date.now());}} controller={scroller} height={props.height} padding={14} verticalPadding={0} gap={0} inputActive={()=>props.active&&restored()} onLongPress={props.onSpeechControls?contact=>{if(tapTimer){tapTimer();tapTimer=undefined;}handle.pause();const anchor=pressedSpeechAnchor(layout(),blocks(),contact.startX-(props.touchOrigin?.left??0),contact.startY-(props.touchOrigin?.top??0)-(props.top??40),scroller.offset(),headerHeight(),props.width,(text,slot)=>getOps().measureText(text,slot),14,systemCaretsMap);if(anchor?.contentBlockIndex!==undefined)appLogger.d("ReadAloudTouch",`${imported?"imported chunk":"content block"}=${anchor.contentBlockIndex} position=Offset(${contact.startX}, ${contact.startY-(props.top??40)}) offset=${anchor.contentCharOffset??null} text=<redacted>`);props.onSpeechControls?.(imported&&anchor?.contentBlockIndex!==undefined?{importedChunkIndex:anchor.contentBlockIndex,importedCharOffset:anchor.contentCharOffset??0}:anchor);}:undefined} entries={props.header??[]} footerEntries={footerReady()?props.footer??[]:[]} indexedEntries={indexedEntries()}/>
+    <ScrollEntries onOffsetChange={()=>saveAfterMovement(Date.now())} retainRows={0} minRows={hasMedia()?0:Math.ceil((props.height+160)/Math.max(1,props.fontSize*(props.preset?.body.lineHeightEm??1.35)))} recycleKey={entry=>(entry.data as ReaderRow|undefined)?.kind==="text"?"reader-text":undefined} entryEquals={(a,b)=>!!a.data&&!!b.data&&a.key===b.key&&a.top===b.top&&a.height===b.height&&a.onPress===b.onPress&&readerRowEquals(a.data as ReaderRow,b.data as ReaderRow)} onManualScroll={manualScroll} onScrollStateChange={moving=>{setScrolling(moving);props.onMoving?.(moving);if(moving&&!followingSpeech)manualScroll();if(!moving)saveAfterMovement(Date.now());}} controller={scroller} height={props.height} padding={14} verticalPadding={0} gap={0} inputActive={()=>props.active&&restored()} onLongPress={props.onSpeechControls?contact=>{if(tapTimer){tapTimer();tapTimer=undefined;}handle.pause();const anchor=pressedSpeechAnchor(layout(),blocks(),contact.startX-(props.touchOrigin?.left??0),contact.startY-(props.touchOrigin?.top??0)-(props.top??40),scroller.offset(),headerHeight(),props.width,(text,slot)=>getOps().measureText(text,slot),14,systemCaretsMap);if(anchor?.contentBlockIndex!==undefined)appLogger.d("ReadAloudTouch",`${imported?"imported chunk":"content block"}=${anchor.contentBlockIndex} position=Offset(${contact.startX}, ${contact.startY-(props.top??40)}) offset=${anchor.contentCharOffset??null} text=<redacted>`);props.onSpeechControls?.(imported&&anchor?.contentBlockIndex!==undefined?{importedChunkIndex:anchor.contentBlockIndex,importedCharOffset:anchor.contentCharOffset??0}:anchor);}:undefined} entries={props.header??[]} footerEntries={footerReady()?props.footer??[]:[]} indexedEntries={indexedEntries()}/>
     </>}><Show when={restored()&&!failedPageLayout()?bookPage():undefined} fallback={progressivePage?<View class="absolute inset-0 items-center justify-center">
       <Show when={failedPageLayout()}><View onPress={()=>progressiveBook()?.retry()} focusable accessibilityRole="button" class="h-[48] items-center justify-center">
         <Text class="text-sm text-[#f5f5f5]">排版失败，点此重试</Text>
