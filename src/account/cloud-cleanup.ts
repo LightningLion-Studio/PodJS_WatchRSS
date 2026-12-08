@@ -1,3 +1,5 @@
+import {clearWatchBlockCache,watchBlockCacheRoot} from '../sync-v3/cache-cleanup';
+import {cloudAccountIdentity} from '../cloud/identity';
 import {clearCloudSqlState} from '../cloud/state-sql';
 import {refreshWatchAccount} from './token';
 import {createCloudTransport} from '../cloud/transport';
@@ -16,6 +18,14 @@ export async function clearAccountCloud(host:CloudHostRequest,account:Pick<Watch
  await host('secure.update',{values:{},removePrefixes:[`watchrss.cloud.epoch.${scope}`,`watchrss.cloud.content-generation.${scope}`,`watchrss.cloud.keys.${scoped}.`,`watchrss.cloud.keys.${legacy}`,`watchrss.cloud.state.${scope.slice(0,-1)},`,`watchrss.cloud.state.${JSON.stringify([account.userId]).slice(0,-1)},`]});
  const clear=async(path:string)=>{const {entries}=await host<{entries:{path:string;directory:boolean}[]}>('file.list',{path});for(const e of entries){if(!e.path.startsWith(path+'/'))throw Error('invalid_cleanup_path');if(e.directory)await clear(e.path);else await host('file.delete',{path:e.path});}};
  await clear(`watch-cloud-cache/${scoped.slice(0,32)}`);await clear(`watch-cloud-cache/${legacy.slice(0,32)}`);
+ const sync3Root=`${watchBlockCacheRoot}/${await hash(cloudAccountIdentity(account))}`;
+ await clearWatchBlockCache({
+  query:(sql,params=[])=>host<Record<string,unknown>[]>('sql.query',{sql,params}),
+  transaction:async statements=>{await host('sql.transaction',{statements});},
+ },async path=>{
+  const result=await host<{deleted:boolean}>('file.delete',{path});
+  if(!result.deleted&&(await host<{exists:boolean}>('file.stat',{path})).exists)throw Error('cache_file_remains');
+ },sync3Root);
 }
 
 /** Refresh without saving under the logout lock, then revoke self with a fresh bearer.

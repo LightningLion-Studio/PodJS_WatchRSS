@@ -600,7 +600,7 @@ export class SqlLibraryCloudRepository extends SqlLibraryBodyRepository implemen
   const journal=(await db.query('SELECT private_data,content_json FROM library_clear_journal WHERE id=1'))[0];if(!journal)return;
   control?.progress('files');
   const content=JSON.parse(String(journal.content_json)) as RemovedLibraryContent&{bookPaths:{path:string}[]};
-  if(this.ports.clearContentFiles)await this.ports.clearContentFiles(!!Number(journal.private_data),control);
+  if(this.ports.clearContentFiles)await this.ports.clearContentFiles(!!Number(journal.private_data),control,db);
   else{control?.check();await this.ports.cleanupRemovedContent({itemIds:content.itemIds,channels:content.channels});for(const r of content.bookPaths){control?.check();await this.ports.bookFiles?.remove(String(r.path));}}
   control?.check();await this.ports.finishLibraryClear?.(!!Number(journal.private_data),()=>control?.check());
   control?.progress('verification');

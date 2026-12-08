@@ -6,6 +6,7 @@ import {delay} from '@podjs/framework/services';
 import type {CloudBlobStore} from '../cloud/cache';
 import type {SqlDatabase} from '../core/types';
 import type {BlockCache, CacheWriteGuard} from './bluetooth';
+import {watchBlockCachePath, watchBlockCacheRoot} from './cache-cleanup';
 import {cidPattern, hexId, utf8} from './crypto';
 import {manifestIndex, readHeader} from './wrc3';
 
@@ -13,8 +14,6 @@ type Files = Pick<CloudBlobStore, 'read' | 'writeAtomic'> & {
   remove(path: string): Promise<void>; size?(path: string): Promise<number | undefined>;
   sizes?(directory: string): Promise<ReadonlyMap<string, number>>;
 };
-const maxCacheBytes = 96 * 1024 * 1024;
-const cacheRoot = 'watch-cloud-cache/sync3';
 const touchFlushBatchSize = 16;
 const touchFlushIntervalMs = 30_000;
 let serialized: Promise<unknown> | undefined;
@@ -31,9 +30,11 @@ export class WatchBlockCache implements BlockCache {
     this.verified.clear();
   }
   constructor(private readonly db: Pick<SqlDatabase, 'query' | 'transaction'>, private readonly files: Files,
-    accountScope: string, private readonly budget = maxCacheBytes, private readonly now = Date.now, private readonly removed?: () => void) {
-    if (!Number.isSafeInteger(budget) || budget < 0 || budget > maxCacheBytes) throw Error('invalid_cache_budget');
-    this.root = cacheRoot + '/' + sha256Hex(utf8(accountScope));
+    accountScope: string, private readonly budget = Number.POSITIVE_INFINITY, private readonly now = Date.now, private readonly removed?: () => void) {
+    if (budget !== Number.POSITIVE_INFINITY && (!Number.isSafeInteger(budget) || budget < 0)) {
+      throw Error('invalid_cache_budget');
+    }
+    this.root = watchBlockCacheRoot + '/' + sha256Hex(utf8(accountScope));
   }
   private initialize() {
     return this.ready ??= this.db.transaction([{sql: `CREATE TABLE IF NOT EXISTS sync3_watch_chunks (
@@ -132,7 +133,7 @@ export class WatchBlockCache implements BlockCache {
       }
       await this.db.transaction(deletions);
       this.removed?.();
-      // Remove damaged files so they do not accumulate outside the cache budget.
+      // Remove damaged files so they do not accumulate without index entries.
       for (const path of truncated) await this.files.remove(path);
     }
     return present;
@@ -203,27 +204,31 @@ export class WatchBlockCache implements BlockCache {
     if (wire.length > this.budget) throw Error('cache_storage_full');
     await this.lock(async () => {
       await this.initialize();
-      const [total] = await this.db.query('SELECT COALESCE(SUM(bytes),0) AS bytes FROM sync3_watch_chunks WHERE path<>?',
-        [path]);
-      background?.();
-      let used = Number(total.bytes);
-      if (background && !background.canEvict && used + wire.length > this.budget) throw Error('cache_storage_full');
-      if (used + wire.length > this.budget) {
-        await this.flushUsedLocked(this.now());
-      }
-      while (used + wire.length > this.budget) {
-        let oldest: Record<string, unknown> | undefined;
-        for (let offset = 0; !oldest; offset += 32) {
-          const rows = await this.db.query('SELECT path,bytes FROM sync3_watch_chunks WHERE path<>? ORDER BY used,path LIMIT 32 OFFSET ?',
-            [path, offset]);
-          oldest = rows.find(row => !background?.canEvict || background.canEvict(String(row.path)));
-          if (rows.length < 32) break;
-        }
+      if (Number.isFinite(this.budget)) {
+        const [total] = await this.db.query('SELECT COALESCE(SUM(bytes),0) AS bytes FROM sync3_watch_chunks WHERE path<>?',
+          [path]);
         background?.();
-        if (!oldest) throw Error('cache_storage_full');
-        if (!/^watch-cloud-cache\/sync3\/[0-9a-f]{64}\/(?:[0-9a-f]{32}-[0-9]+|manifest-[0-9a-f]{64})\.bin$/.test(String(oldest.path))) throw Error('invalid_cache_index');
-        await this.removePath(String(oldest.path));
-        used -= Number(oldest.bytes);
+        let used = Number(total.bytes);
+        if (background && !background.canEvict && used + wire.length > this.budget) throw Error('cache_storage_full');
+        if (used + wire.length > this.budget) {
+          await this.flushUsedLocked(this.now());
+        }
+        while (used + wire.length > this.budget) {
+          let oldest: Record<string, unknown> | undefined;
+          for (let offset = 0; !oldest; offset += 32) {
+            const rows = await this.db.query('SELECT path,bytes FROM sync3_watch_chunks WHERE path<>? ORDER BY used,path LIMIT 32 OFFSET ?',
+              [path, offset]);
+            oldest = rows.find(row => !background?.canEvict || background.canEvict(String(row.path)));
+            if (rows.length < 32) break;
+          }
+          background?.();
+          if (!oldest) throw Error('cache_storage_full');
+          if (!watchBlockCachePath.test(String(oldest.path))) throw Error('invalid_cache_index');
+          await this.removePath(String(oldest.path));
+          used -= Number(oldest.bytes);
+        }
+      } else {
+        background?.();
       }
       this.pendingUsed.delete(path);
       this.verified.delete(path);

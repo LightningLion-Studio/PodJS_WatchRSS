@@ -1,6 +1,7 @@
 import {stateSqlFixture} from '../cloud/state-sql-fixture';
 import {test,expect} from 'bun:test';
 import {createHash} from 'node:crypto';
+import {cloudAccountIdentity} from '../../src/cloud/identity';
 import {WatchAccountStore} from '../../src/account/store';
 import {WatchTokenManager} from '../../src/account/token';
 import {revokeAccountCloud,clearAccountCloud} from '../../src/account/cloud-cleanup';
@@ -20,18 +21,38 @@ async function fixture(mode:'ok'|'401'|'503'|'malformed'|'network'|'revoke-fails
   expect(r.url).toEndWith('/cloud/devices/watch/revoke');events.push('revoke');expect(r.headers['x-watchrss-library-epoch']).toBe(epoch);return response({},mode==='revoke-fails'?503:200);
  }};
  const stateSql=stateSqlFixture();
+ const root='watch-cloud-cache/sync3/'+createHash('sha256').update(cloudAccountIdentity(account)).digest('hex');
+ const otherRoot='watch-cloud-cache/sync3/'+'a'.repeat(64);
+ const chunk='/'+'b'.repeat(32)+'-0.bin';
+ const files=new Set([root+chunk,root+'/manifest-'+'c'.repeat(64)+'.bin',otherRoot+chunk]);
+ stateSql.db.exec('CREATE TABLE sync3_watch_chunks(path TEXT PRIMARY KEY,root TEXT,bytes INTEGER,used INTEGER)');
+ for(const path of files)stateSql.db.run('INSERT INTO sync3_watch_chunks VALUES (?,?,1,0)',[path,path.slice(0,path.lastIndexOf('/'))]);
  const host=async<T>(method:string,args:any):Promise<T>=>{
   if(method==='sql.transaction'||method==='sql.execute')return stateSql.host<T>(method,args);
-  if(method==='sql.query')return[{device_id:'watch'}] as T;
+  if(method==='sql.query')return args.sql.includes('sync_local_identity')?[{device_id:'watch'}] as T:stateSql.host<T>(method,args);
   if(method==='crypto.hash')return{digestBase64:createHash('sha256').update(Buffer.from(args.dataBase64,'base64')).digest('base64')} as T;
   if(method==='secure.update'){events.push('cloud-clear');for(const k of values.keys())if(args.removePrefixes.some((p:string)=>k.startsWith(p)))values.delete(k);return{} as T;}
-  if(method==='file.list')return{entries:[]} as T;throw Error('unexpected '+method);
+  if(method==='file.list')return{entries:[...files].filter(path=>path.startsWith(args.path+'/')).map(path=>({path,directory:false}))} as T;
+  if(method==='file.delete'){return {deleted:files.delete(args.path)} as T;}throw Error('unexpected '+method);
  };
  const store=new WatchAccountStore({get:k=>values.get(k)??null,set:(k,v)=>{if(k==='state_json')accountWrites++;values.set(k,v);},remove:k=>{events.push('session-clear');values.delete(k);},revokeCloudScope:state=>revokeAccountCloud(host,state,http),clearCloudScope:state=>clearAccountCloud(host,state)});await store.save(account);
- return{store,http,events,values,legacy,get accountWrites(){return accountWrites;}};
+ return{store,http,events,values,legacy,files,root,otherRoot,chunk,cacheDb:stateSql.db,get accountWrites(){return accountWrites;}};
 }
 test('recheck low 9a: logout refreshes once before self-revoke under the store lock without saving rotating credentials',async()=>{
  const f=await fixture('ok');await f.store.clear();expect(f.events).toEqual(['refresh','bootstrap','revoke','session-clear','cloud-clear']);expect(await f.store.read()).toBeNull();expect(f.accountWrites).toBe(1);expect(f.values.has(f.legacy)).toBe(false);expect(f.values.get('another-account-key')).toBe('keep');expect(f.values.has('watchrss.library.owner')).toBe(true);
+});
+test('logout clears Sync v3 blocks and manifests only for its account',async()=>{
+ const f=await fixture('ok');
+ try{
+  for(let index=1;index<=64;index++){
+   const path=f.root+'/'+'b'.repeat(32)+'-'+index+'.bin';
+   f.files.add(path);
+   f.cacheDb.run('INSERT INTO sync3_watch_chunks VALUES (?,?,1,0)',[path,f.root]);
+  }
+  await f.store.clear();
+  expect([...f.files]).toEqual([f.otherRoot+f.chunk]);
+  expect(f.cacheDb.query('SELECT root FROM sync3_watch_chunks').all()).toEqual([{root:f.otherRoot}]);
+ }finally{f.cacheDb.close();}
 });
 test('recheck low 9a: refresh 401/503/malformed/network failure and revoke failure all finish local cleanup',async()=>{
  for(const mode of ['401','503','malformed','network','revoke-fails'] as const){const f=await fixture(mode);await f.store.clear();expect(f.events).toEqual(mode==='revoke-fails'?['refresh','bootstrap','revoke','session-clear','cloud-clear']:['refresh','session-clear','cloud-clear']);expect(await f.store.read()).toBeNull();expect(f.accountWrites).toBe(1);expect(f.values.has(f.legacy)).toBe(false);expect(f.values.get('another-account-key')).toBe('keep');}

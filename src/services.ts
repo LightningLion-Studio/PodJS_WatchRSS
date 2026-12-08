@@ -686,7 +686,7 @@ function libraryRepository(){return librarySyncRepository??=new SqlLibrarySessio
   reencodeStoredBodies:reencodeStoredArticleBodies,codec:hostArticleBodyCodec,text:hostSyncText,uri:{parseUri:hostSyncText.parseUri,parseAndroid:value=>uri.parse(value,"android")},
   files:{storeText:(key,text)=>importedTextWriter.storeText(key,text),hydrate:hydrateStoredContent},
   migrateReading:id=>sqlReadingProgress.migrate(id),prepareReadingMigration:ids=>sqlReadingProgress.migrationStatements(ids),migrateReadingMany:ids=>sqlReadingProgress.migrateMany(ids),cleanupRemovedContent,
-  clearContentFiles:(privateData,control)=>clearPrivateContentFiles(fileChunks,{roots:privateData?undefined:LIBRARY_CONTENT_ROOTS,check:()=>control?.check(),onDeleted:count=>control?.progress('files',count)}),
+  clearContentFiles:(privateData,control,sync3Database)=>clearPrivateContentFiles(fileChunks,{sync3Database,roots:privateData?undefined:LIBRARY_CONTENT_ROOTS,check:()=>control?.check(),onDeleted:count=>control?.progress('files',count)}),
   finishLibraryClear:finishLibraryClear,
  },async(info,state,visit,check)=>{
   const work=bookFileWork(fileChunks,hostOperation,()=>check?.());

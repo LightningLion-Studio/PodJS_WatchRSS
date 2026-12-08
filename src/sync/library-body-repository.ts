@@ -28,7 +28,7 @@ export interface SqlLibraryRepositoryPorts {
  noteAssetWriter?:(key:string,bytes:Uint8Array,expectedTargetSha256?:string|null,deadline?:PublicationDeadline)=>Promise<number>;
  noteAssetCollector?:(references:()=>Promise<ReadonlySet<string>>,check:()=>void)=>Promise<number>;
  reencodeStoredBodies?:(ids:readonly number[])=>Promise<readonly ReencodedBody[]>;
- clearContentFiles?:(privateData:boolean,control?:LibraryClearControl)=>Promise<void>;
+ clearContentFiles?:(privateData:boolean,control:LibraryClearControl|undefined,database:SqlDatabase)=>Promise<void>;
  finishLibraryClear?:(privateData:boolean,check:()=>void)=>Promise<void>;
  bookFiles?:BookFiles;codec:SyncBodyCodec;text:SyncTextPort;uri:SourceUriPort;files:ArticleReceiveFiles;
  migrateReading(id:number):Promise<void>;

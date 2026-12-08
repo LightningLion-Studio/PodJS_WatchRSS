@@ -437,6 +437,32 @@ test.each(['unchanged', 'deleted', 'new-manifest', 'new-library'] as const)(
   },
 );
 
+test('the default cache retains offline books and RSS after more than 96 MiB of background writes', async () => {
+  const f = await fixture();
+  try {
+    const book = f.books[0];
+    const rss = await f.blob('RSS', 'rss_body', [new Uint8Array([66])]);
+    await f.reader.downloadBook(book, new SyncV2Lifetime(), () => {});
+    await f.reader.downloadArticle(rss, new SyncV2Lifetime(), () => {});
+
+    const chunks = 1_536;
+    const page = new Uint8Array(chunkSize);
+    const identity = await blobIdentity(ctx, 1, 'book_body', await crypto.sha256(page));
+    const check = () => {};
+    for (let index = 0; index < chunks; index++) {
+      const wire = await sealRecord(ctx, 1, identity, index, chunks * chunkSize, page);
+      await f.cache.put(hex(identity.id), index, wire, check);
+    }
+
+    const bytes = [...f.files.values()].reduce((total, file) => total + file.length, 0);
+    expect(bytes).toBeGreaterThan(96 * 1024 * 1024);
+    expect(await f.cache.hasAll(hex(identity.id), [0, chunks - 1])).toBe(true);
+    f.hooks.fetch = async () => { throw Error('network down'); };
+    expect(await f.reader.bookOffline(book)).toBe(true);
+    expect(await f.reader.articleOffline(rss)).toBe(true);
+  } finally { f.close(); }
+});
+
 test('explicit offline download at cache capacity can reclaim unrelated bulk chunks', async () => {
   const f = await fixture(205_000);
   try {
