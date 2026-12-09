@@ -3,7 +3,7 @@ import {OfflineQueue} from "./sync-v3/offline-queue.ts";
 import {importedReaderHandle} from "./reader/imported-speech.ts";
 import {recordFailureDiagnostic} from './cloud/record-diagnostic';
 import {mergeBookShelf} from './sync-v3/book-shelf';
-import {openWatchV3Books,readSyncV3PendingBookChapter} from "./sync-v3/book-reader.ts";
+import {openWatchV3Books,readSyncV3PendingBookChapter,resolveSyncV3BookChapterId} from "./sync-v3/book-reader.ts";
 import {bookIdPrefix,isSyncV3Book,syncV3BookSource} from "./sync-v3/book-id.ts";
 import {notifyNotesChanged as publishNotesChanged} from './notes/changes';
 import {NoteAssetFileIndex} from './notes/asset-files';
@@ -241,8 +241,9 @@ async function hydrateStoredContent(text:string):Promise<string>{
 const pendingBody = "EXISTS(SELECT 1 FROM article_register_state r WHERE r.item_id=a.id AND r.body_pending=1)";
 const localBody = "(length(a.content)>0 OR EXISTS(SELECT 1 FROM article_body_chunks b WHERE b.article_id=a.id AND b.chunk_index=0))";
 const originalBody = "EXISTS(SELECT 1 FROM article_original_meta m JOIN article_original_chunks o ON o.article_id=m.article_id AND o.chunk_index=0 WHERE m.article_id=a.id)";
+const importedMarkerBody = "(a.content LIKE 'watchrss-watch-content:%' OR EXISTS(SELECT 1 FROM article_body_chunks b WHERE b.article_id=a.id AND b.chunk_index=0 AND b.body LIKE 'watchrss-watch-content:%'))";
 const offlineCandidate = `CASE WHEN ${pendingBody} OR
-  (a.link LIKE 'https://watchrss.local/import-%' AND a.content LIKE 'watchrss-watch-content:%') OR
+  (a.link LIKE 'https://watchrss.local/import-%' AND ${importedMarkerBody}) OR
   (NOT COALESCE(${localBody},0) AND a.link LIKE 'http%') OR
   (COALESCE((SELECT use_original_content FROM source_preferences WHERE channel_id=a.channel_id),0)=1
     AND a.link LIKE 'http%' AND NOT ${originalBody})
@@ -274,30 +275,70 @@ async function persistRssOfflineBody(id: string, link: string) {
 
 const localOfflineQueue = new OfflineQueue();
 async function bookChapterForItem(id: string) {
-  const [row] = await db.query('SELECT book_id,chapter_index FROM sync_book_aliases WHERE item_id=? ORDER BY book_id,chapter_index LIMIT 1',[Number(id)]);
-  return row ? bookIdPrefix + String(row.book_id) + ':' + Number(row.chapter_index) : undefined;
+  return resolveSyncV3BookChapterId(db, Number(id), openWatchV3Books);
+}
+
+async function localBookChannelReadableOffline(id: string) {
+  if (!id.startsWith(bookIdPrefix) || id.includes(':', bookIdPrefix.length)) return false;
+  const bookId = id.slice(bookIdPrefix.length);
+  await init();
+  const channelRows = await db.query(
+    `SELECT DISTINCT a.channel_id AS id FROM sync_book_aliases ba JOIN articles a ON a.id=ba.item_id WHERE ba.book_id=?
+     UNION
+     SELECT DISTINCT c.id FROM sync_book_aliases ba JOIN channels c ON c.url=ba.channel_url WHERE ba.book_id=? AND ba.channel_url!='https://watchrss.local/import-content'`,
+    [bookId, bookId],
+  ).catch(() => [] as Record<string, unknown>[]);
+  const channelIds = channelRows.map(r => Number(r.id)).filter(n => Number.isSafeInteger(n) && n > 0);
+  if (!channelIds.length) return false;
+  for (const channelId of channelIds) {
+    const [summary] = await db.query(
+      `SELECT COUNT(*) total,
+              SUM(CASE WHEN ${pendingBody} THEN 1 ELSE 0 END) pending,
+              SUM(CASE WHEN NOT COALESCE(${localBody},0) THEN 1 ELSE 0 END) missing,
+              SUM(CASE WHEN ${importedMarkerBody} THEN 1 ELSE 0 END) markers
+       FROM articles a WHERE a.channel_id=?`,
+      [channelId],
+    ).catch(() => [] as Record<string, unknown>[]);
+    if (!summary || Number(summary.total) < 1 || Number(summary.pending) > 0 || Number(summary.missing) > 0) continue;
+    if (Number(summary.markers) === 0) return true;
+    const markerRows = await db.query(
+      `SELECT a.id FROM articles a WHERE a.channel_id=? AND ${importedMarkerBody}`,
+      [channelId],
+    ).catch(() => [] as Record<string, unknown>[]);
+    let allValid = markerRows.length > 0;
+    for (const row of markerRows) {
+      const marker = await importedReaderHandle(db, importedTextStore, String(row.id)).catch(() => ({hasMarker: true, handle: undefined}));
+      if (!marker.handle?.byteLength) { allValid = false; break; }
+    }
+    if (allValid) return true;
+  }
+  return false;
 }
 
 bindOfflineDownloads({
   async status({kind,id}) {
     if (kind === 'book' || isSyncV3Book(id)) {
-      const complete = await (await openWatchV3Books())?.bookOffline(id);
-      return complete === undefined ? 'unavailable' : complete ? 'offline' : 'cloud';
+      const books = await openWatchV3Books().catch(() => undefined);
+      const complete = await books?.bookOffline(id).catch(() => false);
+      if (complete === true) return 'offline';
+      if (kind === 'book' && await localBookChannelReadableOffline(id).catch(() => false)) return 'offline';
+      return complete === undefined ? 'unavailable' : 'cloud';
     }
     const row = await localArticleState(id);
     if (!row) return 'unavailable';
     const link = String(row.link ?? '');
+    const books = await openWatchV3Books().catch(() => undefined);
     if (Number(row.pending) || isImportedContentUrl(link)) {
       if (!Number(row.pending)) {
-        const marker = await importedReaderHandle(db,importedTextStore,id);
+        const marker = await importedReaderHandle(db,importedTextStore,id).catch(() => ({hasMarker: true, handle: undefined}));
         if (marker.hasMarker ? !!marker.handle?.byteLength : Number(row.native_body)) return 'offline';
       }
-      const chapter = await bookChapterForItem(id);
-      if (chapter && await (await openWatchV3Books())?.bookOffline(chapter)) return 'offline';
+      const chapter = await bookChapterForItem(id).catch(() => undefined);
+      if (chapter && await books?.bookOffline(chapter).catch(() => false)) return 'offline';
+      if (isImportedContentUrl(link)) return 'cloud';
     } else if (Number(row.original_mode) ? Number(row.original_body) : Number(row.native_body)) return 'offline';
-    const books = await openWatchV3Books();
-    const manifest = await books?.rssManifest(link,String(row.source));
-    if (manifest && await books?.rssOffline(manifest)) return 'offline';
+    const manifest = await books?.rssManifest(link,String(row.source)).catch(() => undefined);
+    if (manifest && await books?.rssOffline(manifest).catch(() => false)) return 'offline';
     return 'cloud';
   },
   async download({kind,id},report) {
@@ -521,7 +562,10 @@ export const services: AppServices = {
       return cloudBody().catch(error=>{logContentDownloadError('getArticle.cloudBody',error);return null;});
     },rows[0].description,async itemId=>{
       const chapter=await readSyncV3PendingBookChapter(db,itemId,undefined,reportDownload(id));
-      if(chapter)return chapter;
+      if(chapter){
+        invalidateOfflineStatus({kind:'article',id});
+        return chapter;
+      }
       const rawContent=await cloudBody();
       return rawContent?{rawContent}:null;
     });

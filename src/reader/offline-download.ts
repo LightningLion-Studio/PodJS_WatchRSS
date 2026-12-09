@@ -26,6 +26,10 @@ export function subscribeOfflineDownloads(listener: (key?: string, update?: 'ver
   return () => { listeners.delete(listener); };
 }
 
+export function cachedOfflineStatus(target: OfflineTarget): OfflineStatus | undefined {
+  return statuses.get(keyOf(target))?.value;
+}
+
 export function invalidateOfflineStatus(target?: OfflineTarget) {
   const key = target && keyOf(target);
   if (key === undefined) statuses.clear();
@@ -122,7 +126,21 @@ export function requestOfflineDownload(target: OfflineTarget) {
   }).then(() => {
     jobs.delete(key);
     statuses.delete(key);
-    for (const listener of listeners) listener(key, 'offline');
+    if (target.kind === 'book') {
+      const clearedArticles: string[] = [];
+      for (const cachedKey of [...statuses.keys()]) {
+        if (cachedKey.startsWith('article:')) {
+          statuses.delete(cachedKey);
+          clearedArticles.push(cachedKey);
+        }
+      }
+      for (const listener of listeners) listener(key, 'offline');
+      for (const articleKey of clearedArticles) {
+        for (const listener of listeners) listener(articleKey, 'verify');
+      }
+    } else {
+      for (const listener of listeners) listener(key, 'offline');
+    }
   }, () => {
     jobs.delete(key);
     notify();

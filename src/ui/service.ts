@@ -11,6 +11,7 @@ export interface Channel {
   useOriginalContent?: boolean;
   lastFetchedAt?: number | null;
   unreadCount?: number;
+  offlineBook?: string;
 }
 
 export interface Article {

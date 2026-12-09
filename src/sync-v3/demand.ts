@@ -371,9 +371,7 @@ export class DemandReader {
     if (!Number.isInteger(ordinal) || ordinal < 1 || ordinal > book.chapterCount) throw Error('invalid_ordinal');
     const page = Math.floor((ordinal - 1) / entriesPerPage);
     const generation = ++this.generation;
-    progress?.({stage: 'connecting', loadedChunks: 0, totalChunks: 0, percent: 0});
     const reading = this.schedule(0, async () => {
-      progress?.({stage: 'catalog', loadedChunks: 0, totalChunks: 0, percent: 0});
       const needManifests: string[] = [];
       if (!this.manifests.has('catalog:' + book.catalogCid)) needManifests.push(book.catalogCid);
       if (!this.manifests.has('book_body:' + book.bodyManifestCid)) needManifests.push(book.bodyManifestCid);
@@ -381,11 +379,19 @@ export class DemandReader {
       for (const id of needManifests) {
         if (!await this.cache.manifests?.has(id).catch(() => false)) missing.push(id);
       }
+      if (missing.length) {
+        progress?.({stage: 'connecting', loadedChunks: 0, totalChunks: 0, percent: 0});
+        progress?.({stage: 'catalog', loadedChunks: 0, totalChunks: 0, percent: 0});
+      }
       await this.prefetchUrls(missing);
       const catalog = await this.manifest(book.catalogCid, 'catalog');
       const body = await this.manifest(book.bodyManifestCid, 'book_body');
+      const uncachedCatalog = await this.uncachedSegments(catalog, [page]);
+      if (uncachedCatalog.size && !missing.length) {
+        progress?.({stage: 'catalog', loadedChunks: 0, totalChunks: 0, percent: 0});
+      }
       if (this.http.prefetchDownloadUrls) {
-        const segs = await this.uncachedSegments(catalog, [page]);
+        const segs = new Set(uncachedCatalog);
         if (body.manifest.segments.length === 1) {
           for (const cid of await this.uncachedSegments(body, [0])) segs.add(cid);
         }
@@ -396,16 +402,19 @@ export class DemandReader {
       if (!entry) throw Error('invalid_catalog');
       const {first, last} = this.entryRange(body, entry);
       const totalChunks = last - first + 1;
+      const bodyIndices: number[] = [];
+      for (let i = first; i <= last; i++) bodyIndices.push(i);
+      const needsBodyDownload = (await this.uncachedSegments(body, bodyIndices)).size > 0;
       let loadedChunks = 0;
       const report = (stage: ArticleDownloadProgress['stage']) =>
         progress?.({stage, loadedChunks, totalChunks, percent: Math.floor(100 * loadedChunks / totalChunks)});
-      report('body');
+      if (needsBodyDownload) report('body');
       await this.chapterBlocks(body, entry, async bytes => {
         await onBlock(bytes);
         loadedChunks++;
-        report('body');
+        if (needsBodyDownload) report('body');
       });
-      report('preparing');
+      if (missing.length || uncachedCatalog.size || needsBodyDownload) report('preparing');
       return {body, directory};
     });
     void reading.then(({body, directory}) => {

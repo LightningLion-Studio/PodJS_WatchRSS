@@ -890,7 +890,7 @@ test('read-only adoption preserves local edits, then writable adoption projects 
     expect((await db.query('SELECT is_read,progress,position FROM sync_book_reading WHERE book_id=?',[bookId]))[0])
       .toEqual({is_read:1,progress:.54,position:7});
     expect(await mergeBookShelf(db,[{id:'2',url:bookUrl,title:'Remote title'}],[{id:'sync3:'+bookId,url:'cloud',title:'Remote title'}]))
-      .toEqual([{id:'2',url:bookUrl,title:'Remote title'}]);
+      .toEqual([{id:'2',url:bookUrl,title:'Remote title',offlineBook:'sync3:'+bookId}]);
     const partialShelf={query:async(sql:string,params?:readonly unknown[])=>(
       await db.query(sql,params)).map(row=>Object.hasOwn(row,'registration_complete')?{...row,registration_complete:0}:row)};
     expect(await mergeBookShelf(partialShelf,[{id:'2',url:bookUrl,title:'Old'}],[{id:'sync3:'+bookId,url:'cloud',title:'Remote title'}]))

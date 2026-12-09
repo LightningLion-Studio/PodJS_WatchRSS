@@ -194,7 +194,7 @@ function start(){
     userId:account.userId,
     check:current,
     heldKey:version=>heldKeys.get(version),
-    readVerifiedKey:(userId,version)=>cloudKeys.accountKey(userId,version),
+    readVerifiedKey:(userId,version)=>cloudKeys.offlineAccountKey(userId,version),
     bootstrapKeys:async()=>{
      const bootstrap=await foundation.client.bootstrap();
      await current();
@@ -235,7 +235,6 @@ function start(){
    };
    const books=new WatchV3Books(v3,request,cache,new WatchCloudCodec(ports.crypto,{require:requireCurrent}),deviceId,current,()=>{scheduler?.trigger('library');},()=>!!prefetchEligible(),backgroundApi);
    requireCurrent();
-   books.setCatalogSyncActive(catalogSyncActive());
    return reader={scope,books,runtime:v3,deviceId,cache,cancelPending(){invalidation.close();for(const cancel of downloads)cancel();}};
   };
   let openingReader: {generation:number; task:ReturnType<typeof createReader>}|undefined;
@@ -330,8 +329,11 @@ function start(){
     !localTransferActivity.active && !playbackWork.active && runtime?.service.status.syncProtocol === 3 &&
     runtime.service.status.phase === 'complete' && runtime.service.status.member?.readable;
   let prefetchActive = false;
+  let wasCatalogSyncActive = false;
   updatePrefetch = () => {
-    reader?.books.setCatalogSyncActive(catalogSyncActive());
+    const syncActive = catalogSyncActive();
+    if (wasCatalogSyncActive && !syncActive) reader?.books.revalidateOfflineDownload();
+    wasCatalogSyncActive = syncActive;
     const eligible = !!prefetchEligible();
     if (eligible === prefetchActive) return;
     prefetchActive = eligible;

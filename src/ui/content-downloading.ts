@@ -19,6 +19,8 @@ export type HostTimer=(milliseconds:number)=>{result:Promise<void>;cancel():void
 
 /** A body that resolves within this window opens directly, without the download page. */
 export const CONTENT_FAST_OPEN_MS=60;
+/** Locally cached bodies get a wider grace window so disk reads + layout do not flash the download page. */
+export const CONTENT_LOCAL_FAST_OPEN_MS=5000;
 /** Restoring bodies are re-read on this schedule (≈1 min) before the page offers a retry. */
 export const CONTENT_RESTORE_POLL_MS=[1500,3000,5000,8000,8000,8000,10000,10000] as const;
 export const CONTENT_SLOW_HINT_MS=8000;

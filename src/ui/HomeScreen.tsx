@@ -125,7 +125,7 @@ export default function HomeScreen(props: HomeScreenProps) {idleHit(3);
   const channelCard=(channel:Channel):ScrollEntry=>{
     const builtin=channel.url==="builtin:bili"||channel.url==="builtin:douyin";
     return card("channel:"+channel.id,{title:channel.title,summary:homeChannelSummary(channel,props.platformLoginState,formatTime),onPress:()=>props.onChannel(channel),
-      summaryLines:2,offlineBook:isSyncV3Book(channel.id)?channel.id:undefined,pinned:!!channel.isPinned,titleSize:16,dot:!builtin&&(channel.unreadCount??0)>0});
+      summaryLines:2,offlineBook:channel.offlineBook??(isSyncV3Book(channel.id)?channel.id:undefined),pinned:!!channel.isPinned,titleSize:16,dot:!builtin&&(channel.unreadCount??0)>0});
   };
   const speechModel=createMemo(()=>homeSpeechCard(props.speechState),undefined,{
     equals:(a,b)=>a?.title===b?.title&&a?.summary===b?.summary&&a?.playing===b?.playing,

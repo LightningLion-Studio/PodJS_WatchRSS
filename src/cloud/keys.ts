@@ -31,6 +31,26 @@ export class WatchCloudKeyManager {
  async keyVersions(userId:string){this.guard.require();return (userId===this.verifiedUser?[...this.verified.keys()]:[]).sort((a,b)=>a-b);}
  async currentKeyVersion(userId:string){this.guard.require();return (await this.keyVersions(userId)).at(-1)??0;}
  async accountKey(userId:string,version?:number){this.guard.require();const v=version??await this.currentKeyVersion(userId),expected=this.verified.get(v);if(userId!==this.verifiedUser||!expected||!this.trust)return undefined;const raw=await this.secure.get(`${await this.prefix(userId)}${this.trust.libraryEpoch}.${v}`);if(!raw)return undefined;const key=base64ToBytes(raw);if(key.length!==32||await commit(this.crypto(),key,userId,this.trust.libraryEpoch,v)!==expected){key.fill(0);await this.clear(userId);throw Error('library_epoch_mismatch');}return key;}
+ /** Read an already-authenticated account key from local secure storage when offline after a cold restart. */
+ async offlineAccountKey(userId:string,version:number){
+  this.guard.require();
+  if(!Number.isSafeInteger(version)||version<1)return undefined;
+  const live=await this.accountKey(userId,version);
+  if(live)return live;
+  if(!this.secure.keys)return undefined;
+  const prefix=await this.prefix(userId),suffix='.'+version;
+  const slots=(await this.secure.keys([prefix])).filter(k=>k.startsWith(prefix)&&k.endsWith(suffix)&&k!==prefix+'quarantine');
+  if(!slots.length)return undefined;
+  slots.sort((a,b)=>Number(b.slice(prefix.length,-suffix.length))-Number(a.slice(prefix.length,-suffix.length)));
+  for(const slot of slots){
+   const raw=await this.secure.get(slot);
+   if(!raw)continue;
+   const key=base64ToBytes(raw);
+   if(key.length===32)return key;
+   key.fill(0);
+  }
+  return undefined;
+ }
  async publicKeySpki(userId:string,deviceId:string){this.guard.require();return this.host.publicKey(this.keyId(userId,deviceId));}
  private async unwrap(userId:string,deviceId:string,e:CloudKeyEnvelope){
   if(e.algorithm!=='P-256+HKDF-SHA256+A256GCM'||!Number.isSafeInteger(e.keyVersion)||e.keyVersion<=0||!e.ephemeralPublicKeySpki||base64ToBytes(e.nonceBase64).length!==12||base64ToBytes(e.wrappedKeyBase64).length!==48)throw Error('无效设备密钥信封');

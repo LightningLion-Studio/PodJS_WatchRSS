@@ -186,7 +186,7 @@ export class WatchBlockCache implements BlockCache {
       const [row] = await this.db.query('SELECT bytes FROM sync3_watch_chunks WHERE path=?', [path]);
       if (!row) return undefined;
       const bytes = await this.files.read(path);
-      if (bytes?.length !== row.bytes) {
+      if (bytes?.length !== Number(row.bytes)) {
         await this.removePath(path);
         return undefined;
       }

@@ -136,7 +136,7 @@ const store=createCloudStateStore(request,secureStore);
  * Callers supply a gate initialized from app.buildInfo; no import-time I/O. */
 function keyring(baseUrl:string,assertCurrent?:()=>Promise<unknown>){
  guard.require();
- const scopedStore:CloudStringStore={compareAndSet:async(key,expected,value)=>{await assertCurrent?.();return store.compareAndSet!(key,expected,value);},get:async key=>{await assertCurrent?.();return store.get(key);},set:async(key,value)=>{await assertCurrent?.();await store.set(key,value);},update:async(values,prefixes)=>{await assertCurrent?.();await store.update!(values,prefixes);}};
+ const scopedStore:CloudStringStore={keys:async prefixes=>{await assertCurrent?.();return secureStore.keys!(prefixes);},compareAndSet:async(key,expected,value)=>{await assertCurrent?.();return store.compareAndSet!(key,expected,value);},get:async key=>{await assertCurrent?.();return store.get(key);},set:async(key,value)=>{await assertCurrent?.();await store.set(key,value);},update:async(values,prefixes)=>{await assertCurrent?.();await store.update!(values,prefixes);}};
  const keys=new WatchCloudKeyManager({sha256:crypto.sha256,hmac:v2Crypto.hmac,publicKey:async keyId=>(await operation<{publicKeySpki:string}>('crypto.ecdhPublicKey',{keyId})).publicKeySpki,unwrap:args=>data('crypto.ecdhUnwrap',args)},scopedStore,guard,baseUrl);
  return {keys,scopedStore};
 }

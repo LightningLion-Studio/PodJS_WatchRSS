@@ -40,6 +40,7 @@ export class WatchV3Books {
   private legacy?: {library: string; carrier: string; hash: string; index: LegacyIndex};
   private legacyTail: Promise<unknown> = Promise.resolve();
   private library?: string;
+  private shelfIndex?: {key: string; entries: Promise<Channel[]>};
   private rssIndex?: {key: string; entries: Promise<Map<string, Map<string, string | null>>>};
   private edits: Promise<unknown> = Promise.resolve();
   private readonly offlineQueue = new OfflineQueue(() => this.pauseOrResumePrefetch());
@@ -105,6 +106,9 @@ export class WatchV3Books {
     if (!active) void this.revalidateOfflineBook?.().catch(() => {});
     this.offlineQueue.setCatalogActive(active);
   }
+  revalidateOfflineDownload() {
+    void this.revalidateOfflineBook?.().catch(() => {});
+  }
   enqueueOffline(work: (lifetime: RequestLifetime) => Promise<void>) { return this.offlineQueue.enqueue(work); }
 
   foreground<T>(work: () => Promise<T>) { return this.offlineQueue.foreground(work); }
@@ -149,6 +153,7 @@ export class WatchV3Books {
   }
 
   private resetWindow() {
+    this.shelfIndex = undefined;
     this.rssIndex = undefined;
     this.demand.closeWindow();
     this.runtime.api.clearDirectCache();
@@ -184,7 +189,7 @@ export class WatchV3Books {
       legacy:legacyBody as Book['legacy'],progress: progress?.bookId === id && !saved?.envelope.deleted ? progress : undefined};
   }
 
-  async shelf(): Promise<Channel[]> {
+  private async loadShelf(): Promise<Channel[]> {
     const result: Channel[] = [];
     let after = '';
     for (;;) {
@@ -199,6 +204,18 @@ export class WatchV3Books {
     }
     await this.check();
     return result;
+  }
+
+  async shelf(): Promise<Channel[]> {
+    const cursor = await this.runtime.store.cursor();
+    if (!cursor) return [];
+    const key = cursor.libraryId + ':' + cursor.after;
+    if (this.shelfIndex?.key !== key) {
+      const entries = this.loadShelf();
+      this.shelfIndex = {key, entries};
+      void entries.catch(() => { if (this.shelfIndex?.entries === entries) this.shelfIndex = undefined; });
+    }
+    return [...await this.shelfIndex.entries];
   }
 
   private async offlineBook(id: string) {
@@ -376,13 +393,17 @@ export class WatchV3Books {
         byteOffset += byteLength;
       }
       if (byteOffset !== packageBytes || entries.length !== book.chapterCount) throw Error('invalid_legacy_book');
-      if (lifetime && !local) {
+      if (!local) {
         const storageId=await this.legacyStorageId(book);
         await check();
-        const info = await this.files.publish({path, sha256:sourceHash, size:packageBytes}, storageId);
-        await this.files.remove(path).catch(() => {});
-        path = info.path;
-        progress?.(1);
+        try {
+          const info = await this.files.publish({path, sha256:sourceHash, size:packageBytes}, storageId);
+          await this.files.remove(path).catch(() => {});
+          path = info.path;
+          progress?.(1);
+        } catch (error) {
+          if (lifetime) throw error;
+        }
       }
       const index = {entries,path};
       this.legacy = {index, library, carrier:carrierId,hash:sourceHash};
@@ -631,6 +652,127 @@ function extractChapterOrdinalFromUrl(url: string): number | undefined {
   if (!match) return undefined;
   const ordinal = Number(match[1]);
   return Number.isSafeInteger(ordinal) && ordinal >= 1 ? ordinal : undefined;
+}
+
+/** Resolve a local article item_id to its Sync v3 `sync3:<bookId>:<ordinal>` target. */
+export async function resolveSyncV3BookChapterId(
+  db: {query(sql: string, params?: readonly unknown[]): Promise<Record<string, unknown>[]>},
+  itemId: number,
+  openBooks: () => Promise<Partial<Pick<WatchV3Books, 'shelf' | 'bookOffline'>> | undefined> = openWatchV3Books,
+): Promise<string | undefined> {
+  let cachedBooks: Partial<Pick<WatchV3Books, 'shelf' | 'bookOffline'>> | undefined;
+  let loadedBooks = false;
+  const getBooks = async () => {
+    if (!loadedBooks) {
+      loadedBooks = true;
+      cachedBooks = await openBooks().catch(() => undefined);
+    }
+    return cachedBooks;
+  };
+  const tried = new Set<string>();
+  const accept = async (bookId: string, ordinal: number) => {
+    if (!idPattern.test(bookId) || !Number.isSafeInteger(ordinal) || ordinal < 1) return undefined;
+    const candidate = `${idPrefix}${bookId}:${ordinal}`;
+    if (tried.has(candidate)) return undefined;
+    tried.add(candidate);
+    const books = await getBooks();
+    if (typeof books?.bookOffline === 'function') {
+      const status = await books.bookOffline(candidate).catch(() => undefined);
+      if (status === undefined) return undefined;
+    }
+    return candidate;
+  };
+
+  const directRows = await db.query(
+    'SELECT book_id, chapter_index FROM sync_book_aliases WHERE item_id=? ORDER BY book_id, chapter_index',
+    [itemId],
+  ).catch(() => [] as Record<string, unknown>[]);
+  for (const row of directRows) {
+    const direct = await accept(String(row.book_id ?? ''), Number(row.chapter_index));
+    if (direct) return direct;
+  }
+
+  const metaRows = await db.query(
+    `SELECT a.channel_id, a.link, a.dedup_key, c.url AS channel_url, c.title AS channel_title,
+            (SELECT r.article_id FROM article_register_state r WHERE r.item_id=a.id LIMIT 1) AS register_article_id
+     FROM articles a
+     JOIN channels c ON c.id=a.channel_id
+     WHERE a.id=?
+     LIMIT 1`,
+    [itemId],
+  ).catch(() => [] as Record<string, unknown>[]);
+  const meta = metaRows[0];
+  if (!meta) return undefined;
+
+  const link = String(meta.link ?? '');
+  const dedupKey = String(meta.dedup_key ?? '');
+  const registerArticleId = String(meta.register_article_id ?? '');
+  const channelUrl = String(meta.channel_url ?? '');
+  const channelTitle = String(meta.channel_title ?? '');
+
+  if (link || dedupKey || registerArticleId) {
+    const aliasRows = await db.query(
+      `SELECT book_id, chapter_index FROM sync_book_aliases
+       WHERE (? != '' AND url=?) OR (? != '' AND article_id=?) OR (? != '' AND article_id=?)
+       ORDER BY book_id, chapter_index`,
+      [link, link, dedupKey, dedupKey, registerArticleId, registerArticleId],
+    ).catch(() => [] as Record<string, unknown>[]);
+    for (const row of aliasRows) {
+      const matched = await accept(String(row.book_id ?? ''), Number(row.chapter_index));
+      if (matched) return matched;
+    }
+  }
+
+  let ordinal = directRows.length && Number.isSafeInteger(Number(directRows[0]?.chapter_index)) && Number(directRows[0]?.chapter_index) >= 1
+    ? Number(directRows[0]!.chapter_index)
+    : extractChapterOrdinalFromUrl(link);
+  if (ordinal === undefined && meta.channel_id != null) {
+    const posRows = await db.query(
+      'SELECT COUNT(*) AS ordinal FROM articles WHERE channel_id=? AND id<=?',
+      [meta.channel_id, itemId],
+    ).catch(() => [] as Record<string, unknown>[]);
+    const pos = Number(posRows[0]?.ordinal);
+    if (Number.isSafeInteger(pos) && pos >= 1) ordinal = pos;
+  }
+  if (ordinal === undefined) return undefined;
+
+  for (const url of [channelUrl, link]) {
+    const urlBookId = extractBookIdFromUrl(url);
+    if (urlBookId) {
+      const matched = await accept(urlBookId, ordinal);
+      if (matched) return matched;
+    }
+  }
+
+  if (channelUrl && channelUrl !== 'https://watchrss.local/import-content') {
+    const siblingRows = await db.query(
+      'SELECT DISTINCT book_id FROM sync_book_aliases WHERE channel_url=? ORDER BY book_id',
+      [channelUrl],
+    ).catch(() => [] as Record<string, unknown>[]);
+    for (const row of siblingRows) {
+      const matched = await accept(String(row.book_id ?? ''), ordinal);
+      if (matched) return matched;
+    }
+  }
+
+  if (channelTitle.trim()) {
+    const books = await getBooks();
+    if (typeof books?.shelf === 'function') {
+      const shelf = await books.shelf().catch(() => [] as Channel[]);
+      const trimmedTitle = channelTitle.trim();
+      const normalizedTitle = normalizePendingBookTitle(channelTitle);
+      const exactMatches = shelf.filter(entry => entry.title.trim() === trimmedTitle);
+      const normalizedMatches = normalizedTitle
+        ? shelf.filter(entry => !exactMatches.includes(entry) && normalizePendingBookTitle(entry.title) === normalizedTitle)
+        : [];
+      for (const entry of [...exactMatches, ...normalizedMatches]) {
+        if (!entry.id.startsWith(idPrefix)) continue;
+        const matched = await accept(entry.id.slice(idPrefix.length), ordinal);
+        if (matched) return matched;
+      }
+    }
+  }
+  return undefined;
 }
 
 /** Allow legacy v2 body_pending chapters to fall back to Sync v3 on-demand reads when v3 is active. */

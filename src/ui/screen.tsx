@@ -21,7 +21,8 @@ import {douyinBench} from '../douyin/bench.ts';
 import {startExternalDebug} from '../debug/external-host.ts';
 import {traceServiceWork} from "@podjs/framework/service-trace";
 import {markFeedArticleRead} from "./reader-open-state.ts";
-import {CONTENT_DOWNLOAD_MISSING,CONTENT_FAST_OPEN_MS,contentDownloadProgressSource,createContentDownloadSession,settleWithin} from "./content-downloading.ts";
+import {CONTENT_DOWNLOAD_MISSING,CONTENT_FAST_OPEN_MS,CONTENT_LOCAL_FAST_OPEN_MS,contentDownloadProgressSource,createContentDownloadSession,settleWithin} from "./content-downloading.ts";
+import {cachedOfflineStatus} from "../reader/offline-download.ts";
 import {readerBodyState} from '../reader/body-state.ts';
 import {useMinuteClock} from './minute-clock.ts';
 import {ActivityLog} from '../logs/activity.ts';
@@ -1102,7 +1103,8 @@ export default function WatchRSS(props: {
       const fetchPromise = previousProgress ? Promise.all([loading,previousProgress]).then(([full])=>full) : loading;
       // A local body opens directly; anything slower or still in the cloud
       // switches to the download page now instead of holding the list.
-      const quick = await settleWithin(fetchPromise,delay(CONTENT_FAST_OPEN_MS));
+      const locallyOffline = !item.offlineCandidate || cachedOfflineStatus({kind: "article", id: item.id}) === "offline";
+      const quick = await settleWithin(fetchPromise,delay(locallyOffline ? CONTENT_LOCAL_FAST_OPEN_MS : CONTENT_FAST_OPEN_MS));
       if(!active())return;
       if(quick.done){
         if("error" in quick)throw quick.error;
