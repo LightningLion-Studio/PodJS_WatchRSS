@@ -1,3 +1,4 @@
+import {watchMaterializer} from '../../src/sync-v2/materializer';
 import {Database} from 'bun:sqlite';
 import {expect, test} from 'bun:test';
 import {unhex} from '@podjs/framework/crypto';
@@ -374,4 +375,68 @@ test('Fable P1-32: Markdown link stripping is linear O(N) on thousands of [ char
   expect(memoTitle(manyOpenBrackets).length).toBeGreaterThan(0);
   const elapsedMs = performance.now() - t0;
   expect(elapsedMs).toBeLessThan(50);
+});
+
+test('capture reads native register interactions once per page and preserves their owners', async () => {
+  const {db, sql} = createDb();
+  let calls = 0;
+  const query = db.query;
+  db.query = (...args) => { calls++; return query(...args); };
+  try {
+    await initializeSchema(db as any);
+    sql.exec(`INSERT INTO sync_local_identity VALUES(1,'watch','watch-order');
+      INSERT INTO channels(id,url,title,created_at) VALUES(1,'watchrss://phone-imports','Imports',10);
+      WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<16)
+      INSERT INTO articles(id,channel_id,title,dedup_key,fetched_at) SELECT i,1,'Article','key-'||i,10 FROM seq;
+      INSERT INTO article_reading_state(article_id,progress,changed_at,position_bytes,position_hash) VALUES(1,.5,12,8,'body');
+      INSERT INTO native_reading_sources VALUES(1,'phone',12);
+      INSERT INTO article_saved_states VALUES(1,'favorite',1,21,-11),(2,'watchLater',1,22,-12);
+      INSERT INTO sync_saved_states VALUES('remote','favorite',1,'url',0,21,15,'phone','phone-order');`);
+    const rows = Array.from({length: 19}, (_, i) => ({
+      item_id: i === 18 ? null : i+1,
+      state_json: JSON.stringify({kind:'article', value:{articleId:'id-'+i, title:'protected',
+        deleted:i === 15, registerSources:{}}}),
+    }));
+    const materialize = watchMaterializer(db, {cloudRestoreMetadata: async () => { throw Error('unexpected'); }});
+    const singles = [];
+    for (const row of rows) singles.push(await materialize('article_register_state', row));
+    const before = calls;
+    const page = await materialize.batch!('article_register_state', [...rows, {__removed:true}]);
+    expect(page).toEqual([...singles, []]);
+    expect(page[0]![0]!.value).toMatchObject({title:'protected', readingProgress:.5, favoriteSaved:false,
+      favoriteSortOrder:15, registerSources:{reading:'phone', favorite:'phone'}});
+    expect(page[1]![0]!.value).toMatchObject({watchLaterSaved:true, watchLaterSortOrder:12, registerSources:{watchLater:'watch'}});
+    expect(calls - before).toBeLessThanOrEqual(3);
+  } finally { sql.close(); }
+});
+
+test('one dirty chapter does not trigger native lookups for every clean chapter in a page', async () => {
+  const {db, sql} = await initBusinessDb();
+  const bookId = "b".repeat(64);
+  try {
+    sql.exec(`INSERT INTO channels(id,url,title,created_at) VALUES(1,'watchrss://phone-imports','Imports',10);
+      INSERT INTO articles(id,channel_id,title,dedup_key,fetched_at,is_read) VALUES(10,1,'Chapter','chapter',1,1);
+      INSERT INTO sync_books(book_id,fingerprint,chapter_count,state_json,registration_complete) VALUES('${bookId}','fp',32,'{}',1);
+      INSERT INTO sync_book_aliases(book_id,chapter_index,article_id,item_id,url,channel_url) VALUES('${bookId}',5,'article',10,'url','channel');
+      INSERT INTO article_reading_state(article_id,progress,changed_at,position_bytes,position_hash) VALUES(10,.5,30,15,'hash');
+      INSERT OR IGNORE INTO sync_book_reading_dirty(item_id) VALUES(10);`);
+    const rows = Array.from({length:16}, (_, i) => ({
+      book_id:bookId, chapter_index:i+1,
+      state_json:JSON.stringify({bookId,chapterIndex:i+1,isRead:false,readingProgress:0,
+        readingPositionBytes:0,readingPositionChangedAt:0,readingPositionContentHash:'',sourceDeviceId:'watch'}),
+    }));
+    const materialize = watchMaterializer(db, {cloudRestoreMetadata:async () => { throw Error('unexpected'); }});
+    const singles = [];
+    for (const row of rows) singles.push(await materialize('sync_book_reading',row));
+    let lookups = 0;
+    const query = db.query;
+    db.query = (sql, params) => {
+      if (sql.includes('sync_book_reading_dirty')) lookups++;
+      return query(sql, params);
+    };
+    const page = await materialize.batch!('sync_book_reading',rows);
+    expect(page).toEqual(singles);
+    expect(page[4]![0]!.value.isRead).toBe(true);
+    expect(lookups).toBeLessThanOrEqual(5);
+  } finally { sql.close(); }
 });

@@ -14,6 +14,11 @@ import type {V2MetadataRow} from './business-model';
 export class V2AdoptionScan {
   private progress?: {binding: string; after: string; done: boolean; rows: V2MetadataRow[]};
 
+  checkpoint() {
+    const p = this.progress;
+    return p?.after ? {binding:p.binding, after:p.after} : undefined;
+  }
+
   clear() { this.progress = undefined; }
 
   async *read(binding: string, next: (after: string) => Promise<{after: string; rows: V2MetadataRow[]} | undefined>) {
@@ -34,6 +39,7 @@ export class V2AdoptionScan {
         progress.done = true;
         return;
       }
+      if (page.after <= progress.after) throw Error('invalid_checkpoint');
       progress.rows.push(...page.rows);
       progress.after = page.after;
     }

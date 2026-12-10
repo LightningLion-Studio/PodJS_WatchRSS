@@ -17,7 +17,7 @@ import {cloudFormatFailure,emitCloudFormat,type CloudFormatFailure} from './form
 import {PRIVATE_OVERLAY_NAME,PRIVATE_OVERLAY_FEATURE,hasPrivateOverlay,decodePrivateOverlay} from './private-overlay';
 import {recordFailureDiagnostic,type RecordFailureStage} from './record-diagnostic';
 import {cloudCompatibility,cloudHasUnknownData,emptyCompatibilityStatus,type CloudCompatibilityStatus} from './compatibility';
-import {CLOUD_SYNC_SUSPENDED,CLOUD_HOST_CAPABILITY_UNAVAILABLE,CloudSyncBudget} from './execution';
+import {CLOUD_SYNC_SUSPENDED,CLOUD_HOST_CAPABILITY_UNAVAILABLE,CloudSyncBudget,CloudSyncDeadlineError} from './execution';
 import {parseContentState,contentRecovery} from './content-lifecycle';
 import type {WatchCloudRecords} from './records';
 import {canonicalSpki} from './v2';
@@ -70,6 +70,7 @@ export interface CloudSyncPorts {
  open(check?:()=>void,expectedScope?:string,progress?:SyncProgress):Promise<CloudSession|undefined>;
  network():Promise<{active:boolean;validated:boolean;wifi:boolean;metered:boolean}>;
  hash(bytes:Uint8Array):Promise<string>;uuid():Promise<string>;
+ adoptionCheckpoint?():{binding:string;after:string}|undefined;
  /** Host lease shared by foreground and background guests; release on close. */
  exclusive<T>(action:()=>Promise<T>):Promise<T>;
  now?:()=>number;onChanged?:()=>void|Promise<void>;report?:(value:{event:'snapshot-created';writeV1:boolean;newChunks:number;reusedChunks:number;uploadBytes:number;constructMillis:number})=>void;
@@ -172,12 +173,29 @@ export class WatchCloudSyncService {
    this.runEpoch=epoch;this.completion=undefined;this.networkFailure=false;this.durableProgress=false;this.continuationExpected=false;this.transportFailed=false;this.failureStage='lease_acquire';
    this.value={...this.value,restoreProgress:undefined,continuationReady:false,yieldedToWriter:false};
    this.migrationStatus=undefined;
-   this.budget=new CloudSyncBudget(this.ports.now);this.recordFailure=undefined;
-   const prepared=await this.ports.exclusive(async()=>{
-    const ready=await this.recover(manual,mode,expectedScope,head);
-    if(!this.ports.primaryV2)confirmed=ready;
-    return ready;
-   });
+   let prepared:boolean;
+   for(;;){
+    if(epoch!==this.statusEpoch)return false;
+    const before=this.ports.adoptionCheckpoint?.();
+    this.budget=new CloudSyncBudget(this.ports.now);this.recordFailure=undefined;
+    try{
+     prepared=await this.ports.exclusive(async()=>{
+      const ready=await this.recover(manual,mode,expectedScope,head);
+      if(!this.ports.primaryV2)confirmed=ready;
+      return ready;
+     });
+     break;
+    }catch(error){
+     // A cold v3 adoption can spend a full work window authenticating the
+     // legacy journal. Release the lease and resume in a fresh window only
+     // when this run advanced its scoped checkpoint. Cached replay, network
+     // failures and stalled local work must not start a retry loop.
+     const after=this.ports.adoptionCheckpoint?.();
+     if(!(error instanceof CloudSyncDeadlineError)||cloudFailureStage(error,this.failureStage)!=='sync_v3'||!after||
+        (before&&(before.binding!==after.binding||after.after<=before.after)))throw error;
+     head=undefined;
+    }
+   }
    if(!this.ports.primaryV2)return prepared;
    if(!prepared||epoch!==this.statusEpoch)return false;
    if(this.value.syncProtocol===3){headObserved=true;return true;}

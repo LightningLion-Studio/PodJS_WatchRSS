@@ -223,3 +223,28 @@ test.each([Error('key_unavailable'),new SyncV3Error(401,'authentication_required
  expect((await f.sync(f.head())).ok).toBe(true);
  expect(f.calls).toEqual(['updates:2','bootstrap','status','updates:1']);
 });
+
+test.each(['advance','stalled','network','rebound'] as const)('v3 adoption window only resumes authenticated local progress (%s)',async scenario=>{
+ const f=await fixture();
+ let now=1000,windows=0,released=0,after='a',binding='library';
+ const status:import('../../src/sync-v3/http').Status={protocolVersion:3,accountId:'user',
+  libraryId:'6d2e7c41-0d3f-4a8b-b6c5-aabbccddeeff',headSeq:'1',retentionFloor:'0',activeKeyVersion:1,writable:true,migrationState:'v3_ready'};
+ f.session.syncV3={
+  route:async()=>({track:'v3',status}),store:{resumeV2:async()=>{}},
+  sync:async()=>{
+   if(windows>1){expect(released).toBe(1);return;}
+   if(scenario!=='stalled')after='b';
+   if(scenario==='network')throw Object.assign(Error('transport timeout'),{code:'ETIMEDOUT'});
+   if(scenario==='rebound')binding='another library';
+   // The first guarded check after the local scan expires the real work budget.
+   now+=300_001;
+  },
+ };
+ const service=new WatchCloudSyncService({primaryV2:true,now:()=>now,adoptionCheckpoint:()=>({binding,after}),
+  open:async()=>f.session,network:async()=>f.network,hash:crypto.sha256,uuid:async()=>'unused',
+  exclusive:async action=>{windows++;try{return await action();}finally{released++;}},
+ },enabled);
+ expect(await service.syncNow(true)).toBe(scenario==='advance');
+ expect(windows).toBe(scenario==='advance'?2:1);
+ expect(released).toBe(windows);
+});

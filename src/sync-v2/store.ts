@@ -590,9 +590,22 @@ export class WatchProjectionStore {
       FROM (${select} AND entity_key>?))
       SELECT entity_key,body,row_sequence,total FROM batch WHERE bytes<=? OR position=1 ORDER BY entity_key`,
       [this.scopeKey,...entityKeys,after,replyBytes]);
-   for(const row of rows){
+   const open=async(row:Record<string,unknown>)=>{
     const entityKey=String(row.entity_key);
-    out.push({entityKey,rowSequence:String(row.row_sequence),candidate:await this.openCandidate(entityKey,row.body,remember)});
+    return {entityKey,rowSequence:String(row.row_sequence),candidate:await this.openCandidate(entityKey,row.body,remember)};
+   };
+   if(remember){
+    for(const row of rows)out.push(await open(row));
+   }else{
+    // Adoption reads independent authenticated rows. Limit concurrent host
+    // calls and drain them before a failed page releases its account lease.
+    for(let i=0;i<rows.length;i+=4){
+     const group=await Promise.allSettled(rows.slice(i,i+4).map(open));
+     for(const result of group){
+      if(result.status==='rejected')throw result.reason;
+      out.push(result.value);
+     }
+    }
    }
    const last=rows.at(-1);
    if(!last||replyBytes===undefined||rows.length===Number(last.total))return out;

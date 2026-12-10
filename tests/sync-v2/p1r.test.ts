@@ -102,7 +102,7 @@ test('v3 adoption batches the installed v2 dirty journal and resumes after a fai
    await db.execute("INSERT INTO memo_notes SELECT ?,folder_id,title,markdown,plain_text,content_hash,base_content_hash,base_markdown,pinned,created_at,updated_at,modified_by,deleted,deleted_at FROM memo_notes WHERE note_id='n'",['n'+i]);
   const origin='https://sync.example',userId='aaaaaaa1-aaaa-4aaa-8aaa-aaaaaaaaaaaa',device='bbbbbbb2-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
   const crypto=productCipherHost();
-  let failSecondPage=false;
+  let failSecondPage=false, decrypting=0, peakDecrypting=0;
   const batchSizes:number[]=[];
   const host=async<T>(method:string,args:Record<string,unknown>):Promise<T>=>{
    if(method==='sql.query'){
@@ -114,6 +114,10 @@ test('v3 adoption batches the installed v2 dirty journal and resumes after a fai
     return await db.query(sql,params) as T;
    }
    if(method==='sql.transaction')return await db.transaction(args.statements as Parameters<typeof db.transaction>[0]) as T;
+   if(method==='crypto.aesGcmDecrypt'){
+    peakDecrypting=Math.max(peakDecrypting,++decrypting);
+    try{return await crypto.host(method,args) as T;}finally{decrypting--;}
+   }
    return crypto.host(method,args);
   };
   const slot=accountKeyPrefix(origin,userId)+'syncv2.watchrss.syncv2.identity.'+digest({accountId:accountIdFromUserId(userId),scope});
@@ -145,6 +149,9 @@ test('v3 adoption batches the installed v2 dirty journal and resumes after a fai
    const rows=await load();
    expect(rows).toHaveLength(25);
    expect(batchSizes).toEqual([24,1,1]);
+   expect(peakDecrypting).toBeGreaterThan(1);
+   expect(peakDecrypting).toBeLessThanOrEqual(4);
+   expect(decrypting).toBe(0);
    expect(await load()).toEqual(rows);
    expect(batchSizes).toEqual([24,1,1]);
    expect(remember).not.toHaveBeenCalled();

@@ -60,40 +60,50 @@ export function watchMaterializer(db:ProjectionSql,metadata:Pick<LocalArticleMan
   }
   return value;
  };
- const articleRegister=async(row:Record<string,unknown>):Promise<SourceRecord[]>=>{
-  const records=await materializeFrozen('article_register_state',row),record=records[0];
-  if(!record||!row.item_id||record.value.deleted)return records;
-  const value=record.value;
-  // The register owns the protected article metadata. Local Reader and save
-  // mutations update the native interaction tables without rewriting it.
-  const item=row.item_id;
-  const native=(await db.query(`SELECT a.is_read,a.is_saved,COALESCE(r.progress,a.reading_progress) AS progress,
+ const articleRegisters=async(rows:Record<string,unknown>[])=>{
+  const records=await Promise.all(rows.map(row=>materializeFrozen('article_register_state',row)));
+  const ids=rows.filter((row,i)=>row.item_id&&!records[i]![0]?.value.deleted).map(row=>row.item_id);
+  if(!ids.length)return records;
+  // The register owns protected metadata. Fetch the native overlays for the
+  // whole source page before reconciling each article in its original order.
+  const marks=ids.map(()=>'?').join(',');
+  const nativeRows=await db.query(`SELECT a.id,a.is_read,a.is_saved,COALESCE(r.progress,a.reading_progress) AS progress,
    COALESCE(r.changed_at,0) AS clock,COALESCE(r.position_bytes,0) AS position,
    COALESCE(r.position_hash,'') AS hash,s.source_device_id AS source
    FROM articles a LEFT JOIN article_reading_state r ON r.article_id=a.id
-   LEFT JOIN native_reading_sources s ON s.item_id=a.id AND s.changed_at=r.changed_at WHERE a.id=?`,[item]))[0];
-  if(!native)return records;
-  let device:string|undefined;
-  const localDevice=async()=>device??=String((await db.query('SELECT device_id FROM sync_local_identity WHERE id=1'))[0]?.device_id??value.sourceDeviceId??'');
-  const clock=Number(native.clock),reading={isRead:!!Number(native.is_read),readingProgress:Math.fround(Number(native.progress)),readingPositionChangedAt:clock,readingPositionBytes:Number(native.position),readingPositionContentHash:String(native.hash)};
-  if(reading.isRead!==(value.isRead??false)||reading.readingProgress!==Math.fround(value.readingProgress??0)||
-     clock!==(value.readingPositionChangedAt??0)||reading.readingPositionBytes!==(value.readingPositionBytes??0)||
-     reading.readingPositionContentHash!==(value.readingPositionContentHash??'')){
-   Object.assign(value,reading);
-   if(value.registerSources)value.registerSources.reading=native.source??await localDevice();
+   LEFT JOIN native_reading_sources s ON s.item_id=a.id AND s.changed_at=r.changed_at WHERE a.id IN (${marks})`,ids);
+  const nativeById=new Map(nativeRows.map(row=>[row.id,row]));
+  const saves=await db.query(`SELECT item_id,save_type,saved,changed_at,sort_order,source_device_id FROM sync_saved_states WHERE item_id IN (${marks})
+   UNION ALL SELECT article_id,save_type,saved,changed_at,-sort_order,NULL FROM article_saved_states WHERE article_id IN (${marks}) ORDER BY changed_at DESC,source_device_id DESC`,[...ids,...ids]);
+  const newest=new Map<string,Record<string,unknown>>();
+  for(const save of saves){
+   const key=save.item_id+':'+save.save_type;
+   if(!newest.has(key))newest.set(key,save);
   }
-  const saved=await db.query(`SELECT save_type,saved,changed_at,sort_order,source_device_id FROM sync_saved_states WHERE item_id=?
-   UNION ALL SELECT save_type,saved,changed_at,-sort_order,NULL FROM article_saved_states WHERE article_id=? ORDER BY changed_at DESC,source_device_id DESC`,[item,item]);
-  for(const type of ['favorite','watchLater']){
-   const state=saved.find(r=>r.save_type===type);
-   const on=state?!!Number(state.saved):type==='favorite'&&!!Number(native.is_saved);
-   const changedAt=Number(state?.changed_at??0),order=Number(state?.sort_order??0);
-   if(on===(value[type+'Saved']??false)&&changedAt===(value[type+'ChangedAt']??0)&&order===(value[type+'SortOrder']??0))continue;
-   value[type+'Saved']=on;value[type+'ChangedAt']=changedAt;value[type+'SortOrder']=order;
-   if(value.registerSources)value.registerSources[type]=state?.source_device_id??await localDevice();
+  let device:Promise<unknown>|undefined;
+  const localDevice=async(value:Record<string,any>)=>String(await (device??=db.query('SELECT device_id FROM sync_local_identity WHERE id=1').then(rows=>rows[0]?.device_id))??value.sourceDeviceId??'');
+  for(const [i,row] of rows.entries()){
+   const value=records[i]![0]?.value,native=nativeById.get(row.item_id);
+   if(!value||!native||value.deleted)continue;
+   const clock=Number(native.clock),reading={isRead:!!Number(native.is_read),readingProgress:Math.fround(Number(native.progress)),readingPositionChangedAt:clock,readingPositionBytes:Number(native.position),readingPositionContentHash:String(native.hash)};
+   if(reading.isRead!==(value.isRead??false)||reading.readingProgress!==Math.fround(value.readingProgress??0)||
+      clock!==(value.readingPositionChangedAt??0)||reading.readingPositionBytes!==(value.readingPositionBytes??0)||
+      reading.readingPositionContentHash!==(value.readingPositionContentHash??'')){
+    Object.assign(value,reading);
+    if(value.registerSources)value.registerSources.reading=native.source??await localDevice(value);
+   }
+   for(const type of ['favorite','watchLater']){
+    const state=newest.get(row.item_id+':'+type);
+    const on=state?!!Number(state.saved):type==='favorite'&&!!Number(native.is_saved);
+    const changedAt=Number(state?.changed_at??0),order=Number(state?.sort_order??0);
+    if(on===(value[type+'Saved']??false)&&changedAt===(value[type+'ChangedAt']??0)&&order===(value[type+'SortOrder']??0))continue;
+    value[type+'Saved']=on;value[type+'ChangedAt']=changedAt;value[type+'SortOrder']=order;
+    if(value.registerSources)value.registerSources[type]=state?.source_device_id??await localDevice(value);
+   }
   }
   return records;
  };
+ const articleRegister=async(row:Record<string,unknown>)=>(await articleRegisters([row]))[0]!;
  const applyBookEvents=async(value:Record<string,any>)=>{
   if(!(await db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_book_events'")).length)return;
   const events=(await db.query('SELECT chapter_index,changed_at FROM sync_book_events WHERE book_id=?',[value.bookId]))
@@ -187,6 +197,7 @@ export function watchMaterializer(db:ProjectionSql,metadata:Pick<LocalArticleMan
  };
  single.batch=async(table,rows)=>{
   if(!rows.length)return [];
+  if(table==='article_register_state')return articleRegisters(rows);
   if(table==='articles'){
    const ids=rows.map(r=>Number(r.id)),marks=ids.map(()=>'?').join(',');
    const tables=new Set((await db.query("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('article_register_state','sync_book_aliases','article_sync_encoding_cache')")).map(r=>String(r.name)));
@@ -216,6 +227,13 @@ export function watchMaterializer(db:ProjectionSql,metadata:Pick<LocalArticleMan
    const hasDirty=(await db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_book_reading_dirty'")).length>0
     &&(await db.query('SELECT 1 FROM sync_book_reading_dirty LIMIT 1')).length>0;
    if(!hasDirty)return Promise.all(rows.map(row=>materializeFrozen(table,row)));
+   const dirty=await db.query(`SELECT DISTINCT m.book_id,m.chapter_index FROM sync_book_aliases m
+    JOIN sync_book_reading_dirty d ON d.item_id=m.item_id
+    WHERE (m.book_id,m.chapter_index) IN (VALUES ${rows.map(()=>'(?,?)').join(',')})`,rows.flatMap(r=>[r.book_id,r.chapter_index]));
+   const chapters=new Set(dirty.map(r=>r.book_id+':'+r.chapter_index));
+   const out=[];
+   for(const row of rows)out.push(chapters.has(row.book_id+':'+row.chapter_index)?await single(table,row):await materializeFrozen(table,row));
+   return out;
   }
   if(table==='sync_article_deletions'&&previousBatchById){
    const previousMap=await previousBatchById('article',rows.map(r=>String(r.article_id)));
