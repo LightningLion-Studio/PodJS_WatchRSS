@@ -63,7 +63,7 @@ export async function runSyncV2Background(context:BackgroundContext):Promise<Bac
   if(!await gate.initialize(()=>raw('app.buildInfo',{})))return 'failure';
   const consent=await context.request('kv.get',{key:ONBOARDING_KEY}) as {exists:boolean;value?:unknown};
   if(startupDestination(new OnboardingStore({get:()=>consent.exists?consent.value:undefined,set:()=>{throw Error('consent_required');}}).load())!=='content')return 'success';
-  const accounts=new WatchAccountStore({get:async key=>(await readCloudSecure(host,key))??null,set:(key,value)=>host('secure.set',{key,value}),remove:key=>host('secure.delete',{key}),exclusive:work=>withAccountLease(host,work)});
+  const accounts=new WatchAccountStore({update:async values=>{await host('secure.update',{values});},get:async key=>(await readCloudSecure(host,key))??null,set:(key,value)=>host('secure.set',{key,value}),remove:key=>host('secure.delete',{key}),exclusive:work=>withAccountLease(host,work)});
   const stored=await accounts.read();if(!stored)return 'success';
   const payload=context.payload as {manual?:boolean;token?:string}|null;
   const saved=await host<{exists:boolean;value?:string}>('secure.get',{key:MANUAL_INTENT_KEY});intent=readManualIntent(saved.value);

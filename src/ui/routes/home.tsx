@@ -221,7 +221,11 @@ export function HomeRoutes(props: HomeRoutesProps) {idleHit(4);
         <CloudSyncScreen width={props.width} height={props.height} active={cloudActive}
           load={props.services.readAccountStatus} subscribe={props.services.subscribeAccountStatus}
           readCloud={readCloudAccountStatus} available={()=>true} sync={manualCloud} actions={cloudActions} clearLocal={clearLocalPrivateLibrary}
-          onPhone={()=>void props.go("phone-connection")} onError={props.setError} ref={()=>{}}/>
+          onPhone={()=>void props.go("phone-connection")} onError={props.setError} ref={list=>{
+            const previous=props.entry.list;
+            props.entry.list=list;
+            onCleanup(()=>{if(props.entry.list===list)props.entry.list=previous;});
+          }}/>
         </NetworkRecoveryContext.Provider>
       </Show>
     </>

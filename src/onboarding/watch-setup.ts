@@ -8,7 +8,8 @@ export interface PairingConfirmation {phone:PairingDecision;watch:PairingDecisio
 export interface PairingReplacementReceipt {released:true;cleared:true}
 export interface SetupPorts {
  messageSequenceMax?:number;
- replacementAvailable?:boolean;
+ ownershipReleaseV1?:boolean;
+ pendingReleaseOwner?():Promise<{userId:string}|null>;
  confirmationChanged?(state:PairingConfirmation,accountConflict:boolean):void;
  replaceAccount?(target:{userId:string;deviceId:string;installId:string;sessionId:string;check():void}):Promise<PairingReplacementReceipt>;
  deviceId:string;installId:string;now():number;active():boolean;confirm(label:string,sas:string):Promise<boolean>;pairing:{sessionId:string;secret:Uint8Array};crypto:Pick<V2Crypto,'hmac'>;
@@ -51,14 +52,16 @@ export class WatchSetupHandler {
    const old=await p.readAccount();
    this.check();
    // Logout keeps the local library owner until cloud sync resolves its contents.
-   this.accountConflict=old!==null&&old.userId!==this.userId;
+   const owner=old??(this.consent?await p.pendingReleaseOwner?.():null);
+   this.check();
+   this.accountConflict=!!owner&&owner.userId!==this.userId;
    if(this.accountConflict&&!this.ux)throw Error('account_switch_rejected: 请先退出原账号');
    const sas=await pairingSas(p.crypto,p.pairing.secret,p.pairing.sessionId,this.userId),publicKeySpki=await p.publicKey(this.userId);this.check();
    // R43: start the unchanged SAS UI, but only configure waits for its answer.
    this.publicKeySpki=publicKeySpki;this.confirmationDeadline=p.now()+90000;
    this.confirmation=Promise.resolve(p.confirm(String(r.phoneMasked||'当前账号').slice(0,24),sas)).then(value=>{this.decisions.watch=value===true?'confirmed':'rejected';this.publish();return value===true;},()=>{this.decisions.watch='rejected';this.publish();return false;});
    this.publish();
-   return{success:true,...this.identity(),...(this.ux?{pairingUxVersion:1,capabilities:{pairingConfirmV1:this.consent,pairingReplaceAccountV1:this.consent&&p.replacementAvailable===true&&!!p.replaceAccount},...(this.consent?{messageSequenceMax:255}:{}),confirmation:{...this.decisions},accountConflict:this.accountConflict}:{})};
+   return{success:true,...this.identity(),...(this.ux?{pairingUxVersion:1,capabilities:{pairingConfirmV1:this.consent,pairingReplaceAccountV1:this.consent&&p.ownershipReleaseV1===true&&!!p.replaceAccount},...(this.consent?{messageSequenceMax:255}:{}),confirmation:{...this.decisions},accountConflict:this.accountConflict}:{})};
   }
   if(r.action==='pairingStatus'){
    if(!this.userId||r.userId!==this.userId||!this.ux||!this.consent)throw Error('pairing_upgrade_required');
@@ -72,8 +75,8 @@ export class WatchSetupHandler {
   if(r.action==='replaceAccount'){
    this.requireConsent();
    if(r.userId!==this.userId||r.confirmClearLocal!==true)throw Error('pairing_clear_consent_required');
-   if(!p.replacementAvailable||!p.replaceAccount)throw Error('pairing_replacement_unavailable');
-   if(this.saved)throw Error('pairing_already_bound');
+   if(p.ownershipReleaseV1!==true||!p.replaceAccount)throw Error('pairing_replacement_unavailable');
+   if(this.saved||this.configuring)throw Error('pairing_already_bound');
    if(this.replacement)return this.replacement;
    if(this.replacing)return this.replacing;
    const target={userId:this.userId,deviceId:p.deviceId,installId:p.installId,sessionId:p.pairing.sessionId,check:()=>this.requireConsent()};
@@ -88,7 +91,7 @@ export class WatchSetupHandler {
    })();this.replacing=run;try{return await run;}finally{if(this.replacing===run)this.replacing=undefined;}
   }
   if(r.action==='configure'){
-   if(this.configuring)throw Error('请先确认配对');
+   if(this.configuring||this.replacing)throw Error('请先确认配对');
    this.configuring=true;
    try{return await this.configure(r);}finally{this.configuring=false;}
   }

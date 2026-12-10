@@ -8,7 +8,7 @@ import {localTransferIntakeFixture} from '../helpers/local-transfer-intake';
 import vectors from '../fixtures/book-fingerprint.json';
 import {bookFixture,seedChapters} from './fixture';
 import {SqlLibrarySessionRepository} from '../../src/sync/library-repository';
-import {LibrarySyncSession,type LibrarySessionOptions} from '../../src/sync/session';
+import {LibrarySyncSession,type LibrarySessionOptions,type SessionActionResult} from '../../src/sync/session';
 import {BookSyncActions} from '../../src/books/actions';
 import type {JsonObject} from '../../src/sync/protocol';
 const ack={action:'ack',success:true,applied:true,phase:'applied'},v=vectors.cases[0]!;
@@ -50,16 +50,16 @@ for(const rollbackAt of ['never','manifest','last chunk'] as const)test('Sync v2
    },guard.intake)},
    notes:{initialize:async()=>{},merge:async()=>0,allIncludingDeleted:async()=>[]},notesChanged:()=>{},deviceId:()=>repo.deviceId(),
   });
-  const output:JsonObject[]=[];
+  const output:JsonObject[]=[],bodyFramesCompleted:SessionActionResult[]=[];
   const results=await new LibrarySyncSession({readFrame:async()=>{
    const frame=input.shift();if(!frame)throw Error('unexpected read');
    if(frame===requestAt)await guard.rollback();
    return frame;
-  },writeFrame:async frame=>{output.push(frame);},close:async()=>{}},repo,{handleAction:handler}).run();
+  },writeFrame:async frame=>{output.push(frame);},close:async()=>{}},repo,{handleAction:handler,onActionCompleted:result=>{if(result.request.phase==='body')bodyFramesCompleted.push(result);}}).run();
   expect(output[0]).toMatchObject({success:true,supportsBookSyncV1:true});
   const lastBook=results.filter(x=>x.request.action==='syncBooks').at(-1)!;
   if(rollbackAt!=='manifest'){
-   const firstChunk=results.find(x=>x.request.phase==='body')!;
+   const firstChunk=bodyFramesCompleted[0]!;
    expect(firstChunk.response).toMatchObject({success:true,received:true,complete:false});
    expect(firstChunk.libraryApplied).toBe(false);
   }
