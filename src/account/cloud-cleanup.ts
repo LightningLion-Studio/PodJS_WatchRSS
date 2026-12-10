@@ -1,3 +1,4 @@
+import {watchAppVersion} from '../core/app-version';
 import {clearWatchBlockCache,watchBlockCacheRoot} from '../sync-v3/cache-cleanup';
 import {cloudAccountIdentity} from '../cloud/identity';
 import {clearCloudSqlState} from '../cloud/state-sql';
@@ -33,8 +34,8 @@ export async function clearAccountCloud(host:CloudHostRequest,account:Pick<Watch
 export async function revokeAccountCloud(host:CloudHostRequest,account:WatchAccountState,http?:HttpTransport,strictOwnership=false,onRefreshed?:(account:WatchAccountState)=>Promise<void>){
  const rows=await host<{device_id:string}[]>('sql.query',{sql:'SELECT device_id FROM sync_local_identity WHERE id=1',params:[]});const deviceId=rows[0]?.device_id;if(!deviceId){if(strictOwnership)throw Error('pairing_identity_missing');return;}
  const guard={require(){}},transport=http??createCloudTransport(host,guard,{callTimeoutMs:5000});
- const fresh=account.watchRefreshToken?await refreshWatchAccount(account,{backendBaseUrl:account.backendBaseUrl,transport}):account;
+ const fresh=account.watchRefreshToken?await refreshWatchAccount(account,{backendBaseUrl:account.backendBaseUrl,transport,appVersion:watchAppVersion}):account;
  if(strictOwnership&&onRefreshed&&fresh!==account)await onRefreshed(fresh);
- const client=new WatchCloudClient(transport,{baseUrl:account.backendBaseUrl,accessToken:fresh.watchDeviceToken},{sha256:async()=>{throw Error('unused');}},guard);
+ const client=new WatchCloudClient(transport,{baseUrl:account.backendBaseUrl,accessToken:fresh.watchDeviceToken,appVersion:watchAppVersion},{sha256:async()=>{throw Error('unused');}},guard);
  const bootstrap=await client.bootstrap();if(!bootstrap.libraryEpoch)throw Error('client_upgrade_required');client.setEpoch(bootstrap.libraryEpoch);if(strictOwnership)await client.revokeOwnOwnership(deviceId);else await client.revokeDevice(deviceId);
 }

@@ -1,5 +1,5 @@
 import type {Status} from '../sync-v3/http';
-import {capability, capabilityHeader} from '../sync-v3/capability';
+import {watchSyncHeaders} from '../sync-v3/capability';
 import {sha256Hex} from '@podjs/framework/crypto';
 import {SyncV2Lifetime} from '../sync-v2/lifetime';
 import {utf8Decode,utf8Encode,type HttpResponse,type HttpTransport,type CloudMemberState} from './types';
@@ -37,7 +37,7 @@ export async function requestAccountHead(transport:HttpTransport,origin:string,t
  // The locked Android host treats a 304 as a redirect. Compare the small
  // unconditional response locally until that host supports conditional GET.
  return transport.request({method:'GET',url:origin+'/functions/v1/sync/v2/account/head',
-  headers:{Authorization:'Bearer '+token,'x-watchrss-cloud-device-id':deviceId,[capabilityHeader]:capability}});
+  headers:{Authorization:'Bearer '+token,'x-watchrss-cloud-device-id':deviceId,...watchSyncHeaders}});
 }
 
 export function requestHeadPollConfig(transport:HttpTransport,origin:string,versionCode:number,installId:string){

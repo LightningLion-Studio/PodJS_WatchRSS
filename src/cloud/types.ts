@@ -68,7 +68,7 @@ export interface CloudClientOptions {
 }
 
 export interface CloudMemberState { plan: string; active: boolean; writable: boolean; readable: boolean; quotaBytes: number; usedBytes: number; reservedBytes: number; retentionDays: number | null; readOnlyAt: string | null; deleteAfter: string | null; }
-export interface RegisteredCloudDevice { deviceId: string; platform: string; displayName: string; publicKeySpki: string; keyVersion: number; lastSequence: number; revokedAt: string | null; attestation?:string|null; attestationKeyVersion?:number|null; }
+export interface RegisteredCloudDevice { deviceId: string; platform: string; displayName: string; publicKeySpki: string; keyVersion: number; lastSequence: number; watchSelfRegisteredAt: string | null; revokedAt: string | null; attestation?:string|null; attestationKeyVersion?:number|null; }
 export interface StoredCloudKeyEnvelope { id: string; recipientType: string; recipientDeviceId: string | null; envelope: CloudKeyEnvelope; }
 export interface CloudKeyEnvelope { algorithm: string; keyVersion: number; wrappedKeyBase64: string; nonceBase64: string; ephemeralPublicKeySpki: string | null; }
 export interface KeyCommitment {keyVersion:number;commitment:string;rotationProof:string|null;}

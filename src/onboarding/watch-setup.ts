@@ -16,7 +16,7 @@ export interface SetupPorts {
  readAccount():Promise<WatchAccountState|null>;saveAccount(state:WatchAccountState):Promise<void>;
  /** Recheck the owned relay before committing credentials; no tokens leave the host. */
  checkSession():Promise<void>;
- /** R28: use the saved watch credentials, bootstrap then self-register before returning bound. */
+ /** R28: use the saved watch credentials, self-register before attempting cloud key delivery. */
  registerSelf(state:WatchAccountState):Promise<void>;publicKey(userId:string):Promise<string>;
  /** Must fetch authenticated bootstrap, compare epoch, commitments and own attestation. */
  verifiedReady(userId:string):Promise<boolean>;
@@ -29,6 +29,7 @@ export interface SetupPorts {
 /** QR channel authentication covers the batch; readiness always comes from verified cloud trust. */
 export class WatchSetupHandler {
  private userId='';private saved=false;private ready=false;
+ private configuring=false;private cloudErrorCode='';
  private confirmation?:Promise<boolean>;
  private fatalCode='';private ux=false;private consent=false;private accountConflict=false;private publicKeySpki='';
  private decisions:PairingConfirmation={phone:'pending',watch:'pending'};
@@ -84,19 +85,61 @@ export class WatchSetupHandler {
    })();this.replacing=run;try{return await run;}finally{if(this.replacing===run)this.replacing=undefined;}
   }
   if(r.action==='configure'){
-   if(this.ux){this.requireConsent();if(this.accountConflict)throw Error('pairing_replacement_required');}
-   if(!this.confirmation||this.saved)throw Error('请先确认配对');
-   const state=await parseAccountSyncRequest(r,p.parseBackend);this.check();
-   if(state.userId!==this.userId||state.installId!==p.installId||state.backendBaseUrl!=='https://sly-data-plane.watchrss.cn'||state.tokenExpiresAtMillis<=p.now()||!state.watchRefreshToken)throw Error('账号与配对目标不一致');
-   if(!await this.confirmation)throw Error('配对未确认');this.check();
-   const old=await p.readAccount();this.check();if(old&&old.userId!==state.userId)throw Error('account_switch_rejected');
-   await p.checkSession();this.check();if(state.tokenExpiresAtMillis<=p.now())throw Error('账号凭据已过期');
-   // Saving is the durable commit boundary; both local agreement and relay liveness precede it.
-   await p.saveAccount(state);this.check();await p.registerSelf(state);this.check();this.saved=true;this.ready=await p.verifiedReady(this.userId);this.check();
-   return{success:true,bound:true,userId:this.userId,deviceId:p.deviceId,cloudReady:this.ready};
+   if(this.configuring)throw Error('请先确认配对');
+   this.configuring=true;
+   try{return await this.configure(r);}finally{this.configuring=false;}
   }
-  if(r.action==='key'){if(this.ux)this.requireConsent();if(!this.saved||r.userId!==this.userId)throw Error('账号尚未绑定');this.ready=false;if(typeof r.payload!=='string')throw Error('client_upgrade_required');if(utf8Encode(r.payload).length>14*1024)throw Error('pairing_payload_too_large: 请使用审批 v2');const delivery=JSON.parse(r.payload);if(!Array.isArray(delivery.envelopes)||!delivery.attestation)throw Error('invalid_pairing_payload');const envelopes=delivery.envelopes.map((x:any)=>{const e=x.envelope;if(!e||x.keyVersion!==e.keyVersion)throw Error('invalid_pairing_payload');return e;});const trust=await p.trust(this.userId);this.check();await p.acceptDelivery(this.userId,envelopes,trust,delivery.attestation);this.check();this.ready=await p.verifiedReady(this.userId);this.check();if(!this.ready)throw Error('waiting_approval');const keyVersion=await p.currentKeyVersion(this.userId);this.check();if(!Number.isSafeInteger(keyVersion)||keyVersion<1)throw Error('waiting_approval');return{success:true,deviceId:p.deviceId,keyVersion,cloudReady:true};}
-  if(r.action==='finish'){if(!this.saved)throw Error('手表配置尚未完成');this.ready=await p.verifiedReady(this.userId);this.check();if(r.cloudReady&&!this.ready)throw Error('waiting_approval');return{success:true,deviceId:p.deviceId,cloudReady:this.ready};}
+  if(r.action==='key'){if(this.ux)this.requireConsent();if(!this.saved||this.configuring||r.userId!==this.userId)throw Error('账号尚未绑定');if(this.cloudErrorCode)throw Error(this.cloudErrorCode);this.ready=false;if(typeof r.payload!=='string')throw Error('client_upgrade_required');if(utf8Encode(r.payload).length>14*1024)throw Error('pairing_payload_too_large: 请使用审批 v2');const delivery=JSON.parse(r.payload);if(!Array.isArray(delivery.envelopes)||!delivery.attestation)throw Error('invalid_pairing_payload');const envelopes=delivery.envelopes.map((x:any)=>{const e=x.envelope;if(!e||x.keyVersion!==e.keyVersion)throw Error('invalid_pairing_payload');return e;});const trust=await p.trust(this.userId);this.check();await p.acceptDelivery(this.userId,envelopes,trust,delivery.attestation);this.check();this.ready=await p.verifiedReady(this.userId);this.check();if(!this.ready)throw Error('waiting_approval');const keyVersion=await p.currentKeyVersion(this.userId);this.check();if(!Number.isSafeInteger(keyVersion)||keyVersion<1)throw Error('waiting_approval');return{success:true,deviceId:p.deviceId,keyVersion,cloudReady:true};}
+  if(r.action==='finish'){
+   if(!this.saved||this.configuring)throw Error('手表配置尚未完成');
+   if(this.cloudErrorCode){
+    await this.checkSavedAccount();
+   }else{
+    try{this.ready=await p.verifiedReady(this.userId);}
+    catch(error){await this.recordCloudError(error);}
+   }
+   this.check();
+   if(r.cloudReady&&!this.ready)throw Error(this.cloudErrorCode||'waiting_approval');
+   return {success:true,deviceId:p.deviceId,cloudReady:this.ready,...(this.cloudErrorCode?{cloudErrorCode:this.cloudErrorCode}:{})};
+  }
   throw Error('不支持的配置操作');
+ }
+ private async checkSavedAccount(){
+  this.check();
+  const account=await this.p.readAccount();
+  this.check();
+  if(account?.userId!==this.userId||account.installId!==this.p.installId||account.backendBaseUrl!=='https://sly-data-plane.watchrss.cn')throw Error('account_changed');
+ }
+ private async recordCloudError(error:unknown){
+  await this.checkSavedAccount();
+  this.ready=false;
+  const code=(error as {code?:unknown}|null)?.code;
+  this.cloudErrorCode=typeof code==='string'&&/^[a-z][a-z0-9_]{0,79}$/.test(code)?code:'cloud_unavailable';
+ }
+ private async configure(r:Record<string,any>){
+  const p=this.p;
+  if(this.ux){this.requireConsent();if(this.accountConflict)throw Error('pairing_replacement_required');}
+  if(!this.confirmation||(this.saved&&!this.cloudErrorCode))throw Error('请先确认配对');
+  const state=await parseAccountSyncRequest(r,p.parseBackend);this.check();
+  if(state.userId!==this.userId||state.installId!==p.installId||state.backendBaseUrl!=='https://sly-data-plane.watchrss.cn'||state.tokenExpiresAtMillis<=p.now()||!state.watchRefreshToken)throw Error('账号与配对目标不一致');
+  if(!await this.confirmation)throw Error('配对未确认');this.check();
+  const old=await p.readAccount();this.check();if(old&&old.userId!==state.userId)throw Error('account_switch_rejected');
+  await p.checkSession();this.check();if(state.tokenExpiresAtMillis<=p.now())throw Error('账号凭据已过期');
+  let account=state;
+  if(this.saved){
+   if(!old||old.installId!==p.installId||old.backendBaseUrl!==state.backendBaseUrl)throw Error('account_changed');
+   account=old;
+  }else{
+   await p.saveAccount(state);
+   this.saved=true;
+  }
+  this.check();
+  try{
+   await p.registerSelf(account);this.check();
+   this.ready=await p.verifiedReady(this.userId);
+   this.cloudErrorCode='';
+  }catch(error){await this.recordCloudError(error);}
+  this.check();
+  return {success:true,bound:true,userId:this.userId,deviceId:p.deviceId,cloudReady:this.ready,...(this.cloudErrorCode?{cloudErrorCode:this.cloudErrorCode}:{})};
  }
 }

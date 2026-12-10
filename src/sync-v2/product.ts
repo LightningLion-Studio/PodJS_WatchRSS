@@ -1,3 +1,4 @@
+import {watchSyncHeaders} from '../sync-v3/capability';
 /** 26.1 P6 product adapters: account content key, K_id receive through the
  * recovery capsule, and K_id custody next to the account keys. The watch only
  * receives; it never creates a repo or generates a replacement K_id. */
@@ -42,7 +43,7 @@ type RepoIdentityProbe=RepoIdentityDescriptor&{loadCapsule:()=>Promise<any>};
  * when the account has no repo yet (the watch waits for phone/mini). */
 export async function probeRepoIdentity(transport:HttpTransport,origin:string,session:{accessToken:string;legacyDeviceId:string}):Promise<RepoIdentityProbe|null>{
  if(!session.accessToken||!session.legacyDeviceId)throw Error('authorization_required');
- const prefix=origin+'/functions/v1/sync/v2',headers={Authorization:'Bearer '+session.accessToken,'x-watchrss-cloud-device-id':session.legacyDeviceId};
+ const prefix=origin+'/functions/v1/sync/v2',headers={Authorization:'Bearer '+session.accessToken,'x-watchrss-cloud-device-id':session.legacyDeviceId,...watchSyncHeaders};
  const get=(path:string)=>transport.request({method:'GET',url:prefix+path,headers,timeoutMs:10000,readTimeoutMs:10000,acceptHttpErrors:true});
  const r=await get('/repo/descriptor');if(r.status>=300&&r.status<400)throw new SyncV2Error('transport_error');if(r.body.length>16384)throw Error('object_too_large');
  const value=parseNetwork(r.body);if(r.status>=400){const code=value?.error?.code;if(code==='object_missing')return null;throw new SyncV2Error(typeof code==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(code)?code:'transport_error');}

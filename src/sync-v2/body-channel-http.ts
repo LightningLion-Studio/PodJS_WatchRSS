@@ -1,4 +1,4 @@
-import {capability, capabilityHeader} from '../sync-v3/capability';
+import {watchSyncHeaders} from '../sync-v3/capability';
 import type {HttpTransport} from '../cloud/types';
 import type {CloudBlobStore} from '../cloud/cache';
 import {sha256Hex} from '@podjs/framework/crypto';
@@ -23,7 +23,7 @@ export class BodyChannelHttp {
  private async request(method:string,path:string,body?:unknown,raw?:Uint8Array){
   if(!this.options.enabled)throw Error('feature_disabled');await this.options.check();const s=await this.options.session();
   if(!s.accessToken||!s.legacyDeviceId)throw Error('authorization_required');
-  const headers:Record<string,string>={Authorization:'Bearer '+s.accessToken,'x-watchrss-cloud-device-id':s.legacyDeviceId,[capabilityHeader]:capability,'Content-Type':raw?'application/octet-stream':'application/json'};
+  const headers:Record<string,string>={Authorization:'Bearer '+s.accessToken,'x-watchrss-cloud-device-id':s.legacyDeviceId,...watchSyncHeaders,'Content-Type':raw?'application/octet-stream':'application/json'};
   if(method!=='GET'){headers['x-watchrss-library-epoch']=s.legacyEpoch;headers['x-watchrss-content-generation']=s.legacyGeneration;}
   if(raw){headers['x-watchrss-sync-part-sha256']=sha256Hex(raw);for(const [k,v]of Object.entries(this.options.scope))headers[{'repoId':'x-watchrss-sync-repo-id','libraryEpoch':'x-watchrss-sync-library-epoch','contentGeneration':'x-watchrss-sync-content-generation'}[k]!]=v;}
   const query=method==='GET'?(path.includes('?')?'&':'?')+Object.entries(this.options.scope).map(([k,v])=>encodeURIComponent(k)+'='+encodeURIComponent(v)).join('&'):'';

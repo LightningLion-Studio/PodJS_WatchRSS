@@ -1,3 +1,4 @@
+import {stateSqlFixture} from '../cloud/state-sql-fixture';
 import {test,expect} from 'bun:test';
 import {syncV2Origin,SyncV2Http} from '../../src/sync-v2/http';
 import {TrustedClock,requireTrustedNow} from '../../src/sync-v2/trusted-time';
@@ -44,6 +45,8 @@ const member={authorized:true,accountId:f.context.accountId,deviceId:f.request.r
 function backend(over:{descriptor?:any;capsule?:Uint8Array;missing?:boolean}={}){
  const capsule=over.capsule??jsonBytes(f.capsule),recoveryOid='id-key-recovery:sha256:'+sha256Hex(jsonBytes(f.capsule)),descriptor=over.descriptor??f.descriptor,{descriptorOid}=require('../../src/sync-v2/identity');const seen:string[]=[];
  return {seen,transport:{request:async(r:any)=>{seen.push(r.method+' '+r.url);expect(r.headers.Authorization).toBe('Bearer t');
+  expect(r.headers['X-WatchRSS-Sync-Capability']).toBe('3');
+  expect(r.headers['x-watchrss-cloud-reset-version']).toBe('1');
   if(r.url.endsWith('/repo/descriptor'))return over.missing?{status:404,headers:{},body:jsonBytes({error:{code:'object_missing',retryable:false,retryAfterMillis:null,details:{}}})}:{status:200,headers:{},body:jsonBytes({version:2,scope:f.context.scope,descriptorOid:descriptorOid(descriptor),descriptor,recoveryOid})};
   if(r.url.endsWith('/repo/id-key-recovery/'+encodeURIComponent(recoveryOid)))return {status:200,headers:{},body:capsule};throw Error('unexpected '+r.url);}} as any};
 }
@@ -117,9 +120,9 @@ test('P6-9 book/asset body resolver keeps the placeholder',async()=>{expect(awai
 
 import {createHash} from 'node:crypto';
 test('P6-5 logout cleanup prefix covers the K_id slot',async()=>{
- const {clearAccountCloud}=await import('../../src/account/cloud-cleanup');const removed:string[]=[];
- const host:any=async(method:string,args:any)=>{if(method==='crypto.hash')return {digestBase64:createHash('sha256').update(Buffer.from(args.dataBase64,'base64')).digest('base64')};if(method==='secure.update'){removed.push(...args.removePrefixes);return {};}if(method==='file.list')return {entries:[]};return {};};
- try{await clearAccountCloud(host,{userId:'user-1',backendBaseUrl:'https://api.example.com/'});}catch{}
+ const {clearAccountCloud}=await import('../../src/account/cloud-cleanup');const removed:string[]=[],sql=stateSqlFixture();
+ const host:any=async(method:string,args:any)=>{if(method.startsWith('sql.'))return sql.host(method,args);if(method==='crypto.hash')return {digestBase64:createHash('sha256').update(Buffer.from(args.dataBase64,'base64')).digest('base64')};if(method==='secure.update'){removed.push(...args.removePrefixes);return {};}if(method==='file.list')return {entries:[]};return {};};
+ try{await clearAccountCloud(host,{userId:'user-1',backendBaseUrl:'https://api.example.com/'});}finally{sql.db.close();}
  const slot=accountKeyPrefix('https://api.example.com/','user-1')+'syncv2.watchrss.syncv2.identity.x';expect(removed.some(p=>slot.startsWith(p))).toBe(true);
 });
 test('P6-2 application opener refuses a non-https account backend before any request',async()=>{

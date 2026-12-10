@@ -92,9 +92,9 @@ export async function migrateV2Head(options: Pick<Parameters<typeof openApplicat
      if((latest.account?.oid??null)!==commitOid||latest.pendingChoice||latest.hasUnsentEdits||latest.cloud?.pendingPublish)
       throw Error('client_migration_head_unavailable');
     },
-    async *intents(){
+    async *intents(keyVersion){
      for await(const intent of v2MetadataIntents(ctx,options.legacyDeviceId,rows())){
-      yield intent.entityType==='note'&&!intent.payload.deleted?await stageNoteBody(ctx,api,libraryId!,status.activeKeyVersion,intent):intent;
+      yield intent.entityType==='note'&&!intent.payload.deleted?await stageNoteBody(ctx,api,libraryId!,keyVersion,intent):intent;
      }
     },
     async *metadataBlobs(){},

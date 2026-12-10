@@ -278,6 +278,7 @@ test('watch respects driver defer and aborts if a converter supplies repacked bo
   const book = unhex(vectors['TV-04'].expected.chunk1.recordHex);
   const calls: string[] = [];
   const api = {
+    status: async () => { throw Error('unexpected'); },
     migrationBegin: async () => { calls.push('begin'); return {status: 'defer', driverPlatform: 'phone'}; },
     migrationAbort: async () => { calls.push('abort'); return {status: 'aborted'}; },
     migrationHeartbeat: async () => { throw Error('unexpected'); }, migrationFence: async () => { throw Error('unexpected'); },
@@ -422,17 +423,21 @@ test('foreground service treats Sync v3 HTTP 400 invalid_request as terminal wit
 
 test('server-elected metadata driver imports a legacy pointer and compressed reading state without uploading book bytes', async () => {
   const carrier = 'a'.repeat(32), bookId = 'b'.repeat(64), sourceHash = 'c'.repeat(64);
+  const ctx = context(crypto, seed.accountId, async version => version === 3 ? accountKey : undefined);
   const sequence: Entity[] = [];
   let calls: string[] = [], higherPriority = true;
   const source = {
     followHead: async (fence: {commitOid: string|null}) => { expect(fence.commitOid).toBe('commit:test'); },
     async *metadataBlobs(){},
-    intents: () => v2MetadataIntents(ctx, auth.watchDeviceId, (async function*():AsyncGenerator<V2MetadataRow>{
-      yield {kind:'book-reading',id:bookId+':1',deleted:false,value:{bookId,chapterIndex:1,isRead:true,
-        readingProgressMicros:500000,readingPositionBytes:40,readingPositionChangedAt:100}};
-      yield {kind:'book',id:bookId,deleted:false,value:{title:'V2',bookId,chapterCount:1000,deletedChapters:[],deletionClock:0},
-        legacy:{carrierId:carrier,sourceHash,packageBytes:2000}};
-    })()),
+    intents: (version: number) => {
+      expect(version).toBe(3);
+      return v2MetadataIntents(ctx, auth.watchDeviceId, (async function*():AsyncGenerator<V2MetadataRow>{
+        yield {kind:'book-reading',id:bookId+':1',deleted:false,value:{bookId,chapterIndex:1,isRead:true,
+          readingProgressMicros:500000,readingPositionBytes:40,readingPositionChangedAt:100}};
+        yield {kind:'book',id:bookId,deleted:false,value:{title:'V2',bookId,chapterCount:1000,deletedChapters:[],deletionClock:0},
+          legacy:{carrierId:carrier,sourceHash,packageBytes:2000}};
+      })());
+    },
   };
   const api = new SyncV3MigrationHttp({request: async req => {
     const path=req.url.split('/v3')[1];
@@ -440,8 +445,10 @@ test('server-elected metadata driver imports a legacy pointer and compressed rea
     let value: unknown;
     if(path==='/migration/begin') value=higherPriority?{status:'deferred',driverPlatform:'phone'}:{status:'granted',libraryId:id};
     else if(path==='/migration/fence')value={libraryId:id,commitOid:'commit:test',serverRevision:'1',importMode:'head',fenceDeadlineMs:5000};
+    else if(path==='/status')value={...status,migrationState:'migrating',activeKeyVersion:3};
     else if(path==='/migration/import'){
       const {ops}=JSON.parse(text(req.body!));
+      expect(ops.every((op:Op)=>op.keyVersion===3)).toBe(true);
       for(const op of ops)sequence.push({...op,revision:'1',lastSeq:String(sequence.length+1)});
       value={headSeq:'2',results:ops.map((op:Entity)=>({opId:op.opId,status:'applied',newVersion:'1',seq:'1'}))};
     }else if(path.startsWith('/bootstrap'))value={libraryId:id,snapshotSeq:'2',hasMore:false,entities:[...sequence,{entityType:'future',entityId:'future-item'}]};
@@ -458,7 +465,7 @@ test('server-elected metadata driver imports a legacy pointer and compressed rea
   calls=[];
   higherPriority=false;
   expect(await migrateWatchMetadata(ctx,api,notStarted,source,power,()=>1000)).toBe('active');
-  expect(calls).toEqual(['/migration/begin','/migration/fence','/migration/import','/bootstrap?limit=200&maxBytes=262144','/migration/activate']);
+  expect(calls).toEqual(['/migration/begin','/migration/fence','/status','/migration/import','/bootstrap?limit=200&maxBytes=262144','/migration/activate']);
   expect(sequence[0]).toMatchObject({entityType:'book',legacyCarrierIds:[carrier]});
   expect(await openOp(ctx,sequence[0])).toMatchObject({legacyBody:{carrierId:carrier,packageBytes:2000},
     sourceHash,bodyManifestCid:null,catalogCid:null});

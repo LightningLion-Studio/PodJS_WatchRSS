@@ -23,7 +23,7 @@ test('review M1/recheck 13: frozen cross-client transcript matches every receipt
  let saved=false,delivered=false,registered=false;const operations:string[]=[];
  const delivery=JSON.parse(fixture.exchanges[2].request.payload!);
  const handler=new WatchSetupHandler({checkSession:async()=>{},deviceId,installId,now:()=>fixture.now,active:()=>true,crypto,pairing:{sessionId:fixture.pairing.sessionId,secret:new Uint8Array(Buffer.from(fixture.pairing.secretBase64,'base64'))},confirm:async()=>true,readAccount:async()=>null,saveAccount:async()=>{saved=true;operations.push('save-account');},registerSelf:async account=>{
-  expect(saved).toBe(true);const client=new WatchCloudClient({request:async r=>{expect(r.headers.authorization).toBe('Bearer '+account.watchDeviceToken);const registering=r.url.endsWith('/register');operations.push(registering?'register-self':'bootstrap');if(registering){expect(r.headers['x-watchrss-library-epoch']).toBe(trust.libraryEpoch);const body=JSON.parse(Buffer.from(r.body!).toString());expect(body).toMatchObject({deviceId,platform:'watch',publicKeySpki});expect(body.attestation).toBeUndefined();registered=true;}return{status:200,headers:{},body:new TextEncoder().encode(JSON.stringify(registering?{}:{...contentFixture,...trust,member:{},devices:registered?[{deviceId,publicKeySpki}]:[],keyEnvelopes:[]}))};}},{baseUrl:account.backendBaseUrl,accessToken:account.watchDeviceToken},crypto,{require(){}});
+  expect(saved).toBe(true);const client=new WatchCloudClient({request:async r=>{expect(r.headers.authorization).toBe('Bearer '+account.watchDeviceToken);const registering=r.url.endsWith('/register');operations.push(registering?'register-self':'bootstrap');if(registering){expect(r.headers['x-watchrss-library-epoch']).toBe(trust.libraryEpoch);const body=JSON.parse(Buffer.from(r.body!).toString());expect(body).toMatchObject({deviceId,platform:'watch',publicKeySpki});expect(body.attestation).toBeUndefined();registered=true;}return{status:200,headers:{},body:new TextEncoder().encode(JSON.stringify(registering?{}:{...contentFixture,...trust,member:{},devices:registered?[{deviceId,publicKeySpki,watchSelfRegisteredAt:'2026-10-21T00:00:00Z'}]:[],keyEnvelopes:[]}))};}},{baseUrl:account.backendBaseUrl,accessToken:account.watchDeviceToken},crypto,{require(){}});
   const authorization=createCloudAuthorization({userId,deviceId,client,keys:manager,state:new WatchCloudStateStore(values,userId,deviceId,{require(){}},account.backendBaseUrl),crypto:{...crypto,random:async()=>new Uint8Array(),verify:async()=>false},assertCurrent:async()=>{expect(saved).toBe(true);},invalidate:async()=>manager.clear(userId)});await authorization.registerSelf();
  },publicKey:async()=>publicKeySpki,verifiedReady:async()=>{operations.push('verified-ready');return delivered&&await manager.acceptBootstrap(userId,deviceId,[],trust,delivery.attestation)==='ready';},currentKeyVersion:()=>manager.currentKeyVersion(userId),trust:async()=>trust,acceptDelivery:async(_user,envelopes,trust,attestation)=>{const result=await manager.acceptDelivery(userId,deviceId,envelopes,trust,attestation);delivered=result==='ready';return result;},parseBackend:async()=>({valid:true,scheme:'https',host:'sly-data-plane.watchrss.cn'})});
  for(const exchange of fixture.exchanges){expect(await handler.handle(exchange.request)).toEqual(exchange.response);if(exchange.request.action==='configure')expect(operations).toEqual(fixture.expectedConfigureOperations);}
@@ -40,16 +40,33 @@ test('frozen scanner receipt contract rejects missing userId and missing verifie
  const missingVersion={...key};delete missingVersion.keyVersion;expect(acceptsKey(missingVersion)).toBe(false);
 });
 
-test('R28: configure awaits self-registration before bound; a failed registration keeps the account and permits retry',async()=>{
+test('R28: configure awaits self-registration before bound; a cloud failure returns the saved binding and permits registration retry',async()=>{
  let accountState:import('../../src/account/types').WatchAccountState|null=null,release!:()=>void;const gate=new Promise<void>(resolve=>{release=resolve;}),events:string[]=[];let fail=true,responded=false;
  const handler=new WatchSetupHandler({checkSession:async()=>{},deviceId:fixture.deviceId,installId:fixture.installId,now:()=>fixture.now,active:()=>true,pairing:{sessionId:fixture.pairing.sessionId,secret:new Uint8Array(Buffer.from(fixture.pairing.secretBase64,'base64'))},crypto,confirm:async()=>true,readAccount:async()=>accountState,saveAccount:async state=>{accountState=state;events.push('save');},registerSelf:async state=>{expect(accountState?.watchDeviceToken).toBe(state.watchDeviceToken);events.push('register');await gate;if(fail)throw Error('Cloud HTTP 503');},publicKey:async()=>fixture.exchanges[0].response.publicKeySpki!,verifiedReady:async()=>{events.push('ready');return false;},currentKeyVersion:async()=>0,trust:async()=>fixture.trust,acceptDelivery:async()=>{},parseBackend:async()=>({valid:true,scheme:'https',host:'sly-data-plane.watchrss.cn'})});
- await handler.handle(fixture.exchanges[0].request);const pending=handler.handle(fixture.exchanges[1].request);void pending.then(()=>{responded=true;},()=>{});for(let i=0;i<30&&!events.includes('register');i++)await Promise.resolve();expect(events).toEqual(['save','register']);expect(responded).toBe(false);await expect(handler.handle(fixture.exchanges[2].request)).rejects.toThrow('账号尚未绑定');release();await expect(pending).rejects.toThrow('503');expect(accountState).not.toBeNull();expect(events).not.toContain('ready');fail=false;expect(await handler.handle(fixture.exchanges[1].request)).toEqual(fixture.exchanges[1].response);expect(events).toEqual(['save','register','save','register','ready']);
+ await handler.handle(fixture.exchanges[0].request);const pending=handler.handle(fixture.exchanges[1].request);void pending.then(()=>{responded=true;},()=>{});for(let i=0;i<30&&!events.includes('register');i++)await Promise.resolve();expect(events).toEqual(['save','register']);expect(responded).toBe(false);await expect(handler.handle(fixture.exchanges[2].request)).rejects.toThrow('账号尚未绑定');release();await expect(pending).resolves.toMatchObject({bound:true,cloudReady:false,cloudErrorCode:'cloud_unavailable'});expect(accountState).not.toBeNull();expect(events).not.toContain('ready');fail=false;expect(await handler.handle(fixture.exchanges[1].request)).toEqual(fixture.exchanges[1].response);expect(events).toEqual(['save','register','register','ready']);
 });
 
-test('R28: existing self-registration is reused only with matching DER; a conflicting server key requires local re-registration',async()=>{
- for(const same of [true,false]){const values=new Store(),spki=fixture.exchanges[0].response.publicKeySpki!,calls:string[]=[];const keys=new WatchCloudKeyManager({...crypto,publicKey:async()=>spki,unwrap:async()=>new Uint8Array(32)},values,{require(){}},'https://backend.invalid');
-  const client=new WatchCloudClient({request:async r=>{calls.push(r.url);return{status:200,headers:{},body:new TextEncoder().encode(JSON.stringify({...contentFixture,...fixture.trust,member:{},keyEnvelopes:[],devices:[{deviceId:fixture.deviceId,publicKeySpki:same?spki.replace(/=+$/,''):vectors.approval.approverSpki_b64}]}))};}},{baseUrl:'https://backend.invalid',accessToken:'saved-watch-token'},crypto,{require(){}});
+test('self-registration confirms a matching legacy key with the saved watch bearer',async()=>{
+ const stamp='2026-10-21T00:00:00Z',spki=fixture.exchanges[0].response.publicKeySpki!;
+ for(const mode of ['confirmed','legacy','conflict','unconfirmed']){
+  const values=new Store(),calls:string[]=[];
+  const keys=new WatchCloudKeyManager({...crypto,publicKey:async()=>spki,unwrap:async()=>new Uint8Array(32)},values,{require(){}},'https://backend.invalid');
+  let watchSelfRegisteredAt=mode==='confirmed'?stamp:null;
+  const client=new WatchCloudClient({request:async r=>{
+   expect(r.headers.authorization).toBe('Bearer saved-watch-token');
+   const register=r.url.endsWith('/register');
+   calls.push(register?'register':'bootstrap');
+   if(register){
+    expect(JSON.parse(new TextDecoder().decode(r.body))).toMatchObject({deviceId:fixture.deviceId,publicKeySpki:spki,keyVersion:3});
+    if(mode==='legacy')watchSelfRegisteredAt=stamp;
+   }
+   const device={deviceId:fixture.deviceId,keyVersion:3,watchSelfRegisteredAt,publicKeySpki:mode==='conflict'?vectors.approval.approverSpki_b64:spki.replace(/=+$/,'')};
+   return {status:200,headers:{},body:new TextEncoder().encode(JSON.stringify(register?{}:{...contentFixture,...fixture.trust,member:{},keyEnvelopes:[],devices:[device]}))};
+  }},{baseUrl:'https://backend.invalid',accessToken:'saved-watch-token'},crypto,{require(){}});
   const auth=createCloudAuthorization({userId:fixture.userId,deviceId:fixture.deviceId,client,keys,state:new WatchCloudStateStore(values,fixture.userId,fixture.deviceId,{require(){}},'https://backend.invalid'),crypto:{...crypto,random:async()=>new Uint8Array(),verify:async()=>false},assertCurrent:async()=>{},invalidate:async()=>{throw Error('must preserve identity until confirmed');}});
-  if(same)await auth.registerSelf();else await expect(auth.registerSelf()).rejects.toThrow('device_key_conflict: 重新登记本机');expect(calls).toHaveLength(1);expect(calls[0]).toEndWith('/bootstrap');
+  if(mode==='conflict')await expect(auth.registerSelf()).rejects.toThrow('device_key_conflict');
+  else if(mode==='unconfirmed')await expect(auth.registerSelf()).rejects.toThrow('device_registration_failed');
+  else await auth.registerSelf();
+  expect(calls).toEqual(mode==='confirmed'||mode==='conflict'?['bootstrap']:['bootstrap','register','bootstrap']);
  }
 });

@@ -1,3 +1,4 @@
+import {CloudRequestError} from '../src/cloud/bootstrap-client';
 import {test,expect} from 'bun:test';
 import {createHmac} from 'node:crypto';
 import {WatchSetupHandler,type SetupPorts} from '../src/onboarding/watch-setup';
@@ -12,3 +13,29 @@ test('leaving during local SAS confirmation cannot advance binding',async()=>{co
 test('re-pairing uses verified trust readiness and never a version hint',async()=>{const f=fixture();f.setReady(true);await f.handler.handle(prepare);await expect(f.handler.handle(configure)).resolves.toMatchObject({bound:true,cloudReady:true});expect(f.keys()).toBe(0);});
 test('unverified persisted material cannot fabricate readiness on finish',async()=>{const f=fixture();f.ports.currentKeyVersion=async()=>99;await f.handler.handle(prepare);await f.handler.handle(configure);await expect(f.handler.handle({action:'finish',cloudReady:true})).rejects.toThrow('waiting_approval');});
 test('leaving during verified authorization lookup suppresses receipt',async()=>{const f=fixture();let complete!:(v:boolean)=>void;f.ports.verifiedReady=()=>new Promise(r=>{complete=r;});await f.handler.handle(prepare);const result=f.handler.handle(configure);for(let i=0;i<30&&!complete;i++)await Promise.resolve();f.deactivate();complete(true);await expect(result).rejects.toThrow();});
+
+test('a free account can configure and finish when cloud bootstrap denies access',async()=>{
+ const f=fixture();
+ const denied=async()=>{throw new CloudRequestError(403,'cloud_not_readable');};
+ f.ports.registerSelf=denied;
+ f.ports.verifiedReady=denied;
+ await f.handler.handle(prepare);
+ const receipt=await f.handler.handle(configure);
+ expect(f.saved()?.userId).toBe(userId);
+ expect(receipt).toMatchObject({success:true,bound:true,cloudReady:false,cloudErrorCode:'cloud_not_readable'});
+ await expect(f.handler.handle({action:'finish',cloudReady:false})).resolves.toMatchObject({success:true,cloudReady:false});
+ await expect(f.handler.handle({action:'finish',cloudReady:true})).rejects.toThrow();
+});
+
+test('readiness failure after self-registration preserves only the current binding',async()=>{
+ const f=fixture();
+ f.ports.verifiedReady=async()=>{throw new CloudRequestError(403,'cloud_not_readable');};
+ await f.handler.handle(prepare);
+ await expect(f.handler.handle(configure)).resolves.toMatchObject({bound:true,cloudReady:false,cloudErrorCode:'cloud_not_readable'});
+ f.setAccount(null);
+ await expect(f.handler.handle({action:'finish',cloudReady:false})).rejects.toThrow('account_changed');
+ const changed=fixture();
+ changed.ports.registerSelf=async()=>{changed.setAccount(null);throw Error('account_changed');};
+ await changed.handler.handle(prepare);
+ await expect(changed.handler.handle(configure)).rejects.toThrow('account_changed');
+});

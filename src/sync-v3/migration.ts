@@ -1,11 +1,11 @@
 import type {SyncV3MigrationHttp} from './migration-http';
-import {canonical, openOp, planes, randomOp, sealOp, type Context, type EntityType} from './crypto';
+import {accountKey, canonical, openOp, planes, randomOp, sealOp, type Context, type EntityType} from './crypto';
 import {type Intent} from './engine';
 import {splitOps, type Entity, type Op, type Status} from './http';
 import {cid, maxRecordSize, readHeader} from './wrc3';
 
 type Api = Pick<SyncV3MigrationHttp, 'migrationBegin' | 'migrationAbort' | 'migrationHeartbeat' | 'migrationFence' |
-  'migrationImport' | 'migrationActivate' | 'checkBlobs' | 'putBlob' | 'bootstrap'> &
+  'migrationImport' | 'migrationActivate' | 'checkBlobs' | 'putBlob' | 'bootstrap' | 'status'> &
   Partial<Pick<SyncV3MigrationHttp, 'uploadBlobs' | 'setBlobTransport'>>;
 type Fence = Awaited<ReturnType<Api['migrationFence']>>;
 export interface WatchMigrationSource {
@@ -13,7 +13,7 @@ export interface WatchMigrationSource {
   followHead(fence: Fence): Promise<void>;
   verifyHead?(): Promise<void>;
   /** Ordered by owner before its state. No book body encoder is passed to the converter. */
-  intents(): AsyncIterable<Intent>;
+  intents(keyVersion: number): AsyncIterable<Intent>;
   /** Supplies control-plane dependencies only: catalogs for legacy books are not generated on watch. */
   metadataBlobs(): AsyncIterable<{cid: string; record: Uint8Array}>;
 }
@@ -27,8 +27,7 @@ export async function migrateWatchMetadata(ctx: Context, api: Api, status: Statu
   eligibility: {enabled: boolean; charging: boolean; batteryPercent: number; v2Busy: boolean},
   now = Date.now) {
   if (status.accountId !== ctx.accountId || status.migrationState !== 'not_started' ||
-      !eligibility.enabled || eligibility.v2Busy || !canMigrateOnWatch(eligibility) ||
-      !(await ctx.readKey(status.activeKeyVersion))) return 'ineligible';
+      !eligibility.enabled || eligibility.v2Busy || !canMigrateOnWatch(eligibility)) return 'ineligible';
   const lease = await api.migrationBegin();
   // Only the backend has device presence data for all higher-priority clients.
   if (lease.status !== 'granted' && lease.status !== 'resumed') return lease.status;
@@ -53,6 +52,11 @@ export async function migrateWatchMetadata(ctx: Context, api: Api, status: Statu
     if (fence.libraryId !== libraryId || fence.importMode !== 'head') throw Error('client_migration_fence_invalid');
     const deadline = Math.min(now() + 300_000, fence.fenceDeadlineMs);
     const check = () => { if (now() >= deadline) throw Error('client_migration_deadline'); };
+    const frozen = await api.status();
+    if (frozen.accountId !== ctx.accountId || frozen.libraryId !== libraryId || frozen.migrationState !== 'migrating')
+      throw Error('client_migration_fence_invalid');
+    const keyVersion = frozen.activeKeyVersion;
+    await accountKey(ctx, keyVersion);
     await source.followHead(fence);
     check();
     const entities: Partial<Record<EntityType, number>> = {};
@@ -78,7 +82,7 @@ export async function migrateWatchMetadata(ctx: Context, api: Api, status: Statu
       }
       pending = [];
     }
-    for await (const intent of source.intents()) {
+    for await (const intent of source.intents(keyVersion)) {
       check();
       const {entityType, entityId, hlc, payload, legacyCarrierIds, referencedCids} = intent;
       const deleted = payload.deleted === true;
@@ -94,7 +98,7 @@ export async function migrateWatchMetadata(ctx: Context, api: Api, status: Statu
         refs += referencedCids?.length ?? 0;
         legacyRefs += legacyCarrierIds?.length ?? 0;
       }
-      const route = await randomOp(ctx, {entityType, entityId, hlc, keyVersion: status.activeKeyVersion});
+      const route = await randomOp(ctx, {entityType, entityId, hlc, keyVersion});
       pending.push({...await sealOp(ctx, route, payload), expectedVersion: '0', deleted,
         ...(!deleted && legacyCarrierIds?.length ? {legacyCarrierIds} : {}),
         ...(!deleted && referencedCids?.length ? {referencedCids} : {})});
