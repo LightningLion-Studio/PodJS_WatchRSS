@@ -114,7 +114,8 @@ test('saved detail metadata lookup does not create Douyin watched history on rea
 
 test('M4 renders PNG login and JPEG verification, clears QR and reports webpage state', async () => {
   probe = async () => ({status:'available'}); const f=mount(); await settle(); f.press(); await settle();
-  expect(authOptions.qrExtractionScript).toBe('framework-status-script');
+  const {withDouyinVerifyFit}=await import('../src/ui/douyin/verify-fit.ts'),{isRoundDisplay}=await import('../src/ui/responsive-layout.ts');
+  expect(authOptions.qrExtractionScript).toBe(withDouyinVerifyFit('framework-status-script',isRoundDisplay()));
   expect(authOptions.completeOnLoginPanelHidden).toBe(true);
   expect(authOptions.qrWait).toEqual({message:'正在加载抖音登录二维码，需要 30~60 秒，请您耐心等待'});
   expect(authOptions.userAgent).toBe((await import('../src/douyin/request-config.ts')).DOUYIN_USER_AGENT);
@@ -138,7 +139,7 @@ test('M4 renders PNG login and JPEG verification, clears QR and reports webpage 
 test('M4 old host retains legacy extraction with no onStatus', async () => {
   const {DOUYIN_LOGIN_QR_EXTRACTION_SCRIPT}=await import('../src/media/douyin-login.ts');
   probe=async()=>({status:'available'}); const f=mount(); statusCapability=false; await settle(); f.press(); await settle();
-  expect(authOptions.onStatus).toBeUndefined(); expect(authOptions.qrExtractionScript).toBe(DOUYIN_LOGIN_QR_EXTRACTION_SCRIPT);
+  expect(authOptions.onStatus).toBeUndefined(); expect(authOptions.qrExtractionScript).toBe((await import('../src/ui/douyin/verify-fit.ts')).withDouyinVerifyFit(DOUYIN_LOGIN_QR_EXTRACTION_SCRIPT,(await import('../src/ui/responsive-layout.ts')).isRoundDisplay()));
   expect(authOptions.requiredCookieNames).toEqual(['sessionid']);
 });
 for (const cause of ['dispose'] as const) test(`M4 ignores status after ${cause}`, async()=>{

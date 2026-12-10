@@ -579,6 +579,18 @@ test('DYSWIPE loading ring requires empty buffer and measured network stall, nev
  }finally{Date.now=realNow;}
 });
 
+test('DYSWIPE a first frame overdue by 1.5 s shows the ring without stall evidence and clears with the frame',async()=>{
+ const realNow=Date.now;let time=1000;Date.now=()=>time;
+ try{
+  initial='available';current={...state('buffering'),hasRenderedFirstFrame:false,bufferedMs:0,networkStalled:false};heldPrepare=new Promise(()=>{});ticks=[];
+  const root=createRoot(stop=>{stops.push(stop);return VideoPlayerScreen({source:{platform:'douyin',immersive:true,url:'https://fixture/overdue',title:'overdue'},width:233,height:233,active:true,offset:0,round:true});});await flush();
+  const rings=()=>nodes(root).filter(n=>n.kind==='Image'&&n.props.src?.includes('player-loading')).length;
+  time+=1000;ticks.splice(0).forEach(t=>t());await flush();frames.forEach(f=>f());expect(rings()).toBe(0);
+  time+=500;ticks.splice(0).forEach(t=>t());await flush();frames.forEach(f=>f());expect(rings()).toBe(1);
+  stops.pop()!();await flush();
+ }finally{Date.now=realNow;}
+});
+
 test('DYSWIPE3 pending publication retains a second swipe and a later cancellation exactly once',async()=>{
  sessionsCapable=false;initial='available';gestures.length=0;ticks=[];prepares=[];
  const realNow=Date.now,originalPod=(globalThis as any).pod;let time=1000,seq=1,selected=100,calls=0;Date.now=()=>time;

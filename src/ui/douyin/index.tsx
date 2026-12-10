@@ -24,6 +24,8 @@ import { hasCapability } from "@podjs/framework/watch";
 import { authorizeInBrowser } from "../../media/browser-auth.ts";
 import { DOUYIN_LOGIN_QR_EXTRACTION_SCRIPT } from "../../media/douyin-login.ts";
 import { loginGate, loginError, douyinLoginFailureCode, initialLoginStatus, updateLoginStatus, loginStatusMessage, DOUYIN_QR_WAIT, finishLoginStatus } from "./login-state.ts";
+import { withDouyinVerifyFit } from "./verify-fit.ts";
+import { isRoundDisplay } from "../responsive-layout.ts";
 import { ImmersiveEntry } from "./ImmersiveEntry.tsx";
 import { platformCardEntry } from "../PlatformNotice.tsx";
 import { platformScope } from "../../announcement/platform.ts";
@@ -197,7 +199,7 @@ function LoginScreen(props: DouyinScreenProps) {
       const authorize=()=>{
         // Recovery replaces the native operation without changing the page attempt.
         const attempt = ++nativeAttempt;
-        const operation = authorizeInBrowser({url:"https://www.douyin.com/chat?isPopup=1",cookieOrigin:"https://www.douyin.com",qrExtractionScript:statusMode() ? DOUYIN_AUTH_STATUS_SCRIPT : DOUYIN_LOGIN_QR_EXTRACTION_SCRIPT,...(statusMode() ? {completeOnLoginPanelHidden:true,qrWait:DOUYIN_QR_WAIT,onStatus: (event: import("@podjs/framework/services").BrowserAuthStatus) => {
+        const operation = authorizeInBrowser({url:"https://www.douyin.com/chat?isPopup=1",cookieOrigin:"https://www.douyin.com",qrExtractionScript:withDouyinVerifyFit(statusMode() ? DOUYIN_AUTH_STATUS_SCRIPT : DOUYIN_LOGIN_QR_EXTRACTION_SCRIPT,isRoundDisplay()),...(statusMode() ? {completeOnLoginPanelHidden:true,qrWait:DOUYIN_QR_WAIT,onStatus: (event: import("@podjs/framework/services").BrowserAuthStatus) => {
         if (disposed || current !== generation || !acceptingStatus || attempt !== nativeAttempt) return;
         loginLog.status(event);
         qrTelemetry.status(event);
