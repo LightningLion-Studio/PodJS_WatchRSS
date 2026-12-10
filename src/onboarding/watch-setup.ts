@@ -12,7 +12,6 @@ export interface SetupPorts {
  confirmationChanged?(state:PairingConfirmation,accountConflict:boolean):void;
  replaceAccount?(target:{userId:string;deviceId:string;installId:string;sessionId:string;check():void}):Promise<PairingReplacementReceipt>;
  deviceId:string;installId:string;now():number;active():boolean;confirm(label:string,sas:string):Promise<boolean>;pairing:{sessionId:string;secret:Uint8Array};crypto:Pick<V2Crypto,'hmac'>;
- libraryOwnerConflict?(userId:string):Promise<boolean>;
  readAccount():Promise<WatchAccountState|null>;saveAccount(state:WatchAccountState):Promise<void>;
  /** Recheck the owned relay before committing credentials; no tokens leave the host. */
  checkSession():Promise<void>;
@@ -49,7 +48,11 @@ export class WatchSetupHandler {
    if(r.pairingUxVersion===1&&!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(r.userId))throw Error('pairing_invalid_target');
    this.ux=r.pairingUxVersion===1;this.consent=this.ux&&p.messageSequenceMax===255;
    this.userId=r.userId;
-   const old=await p.readAccount();this.check();this.accountConflict=!!old&&old.userId!==this.userId||!!await p.libraryOwnerConflict?.(this.userId);this.check();if(this.accountConflict&&!this.ux)throw Error('account_switch_rejected: 请先退出原账号');
+   const old=await p.readAccount();
+   this.check();
+   // Logout keeps the local library owner until cloud sync resolves its contents.
+   this.accountConflict=old!==null&&old.userId!==this.userId;
+   if(this.accountConflict&&!this.ux)throw Error('account_switch_rejected: 请先退出原账号');
    const sas=await pairingSas(p.crypto,p.pairing.secret,p.pairing.sessionId,this.userId),publicKeySpki=await p.publicKey(this.userId);this.check();
    // R43: start the unchanged SAS UI, but only configure waits for its answer.
    this.publicKeySpki=publicKeySpki;this.confirmationDeadline=p.now()+90000;

@@ -1,3 +1,6 @@
+import {WatchAccountStore} from '../src/account/store';
+import {accountStatusSnapshot} from '../src/account/status';
+import {parseAccountSyncRequest} from '../src/sync/account-actions';
 import {CloudRequestError} from '../src/cloud/bootstrap-client';
 import {test,expect} from 'bun:test';
 import {createHmac} from 'node:crypto';
@@ -39,3 +42,40 @@ test('readiness failure after self-registration preserves only the current bindi
  await changed.handler.handle(prepare);
  await expect(changed.handler.handle(configure)).rejects.toThrow('account_changed');
 });
+
+for(const client of ['mini-program','phone'] as const){
+ test(client+' can pair after logout without taking ownership of the previous local library',async()=>{
+  const {ports}=fixture();
+  const values=new Map<string,string>();
+  const store=new WatchAccountStore({
+   get:key=>values.get(key)??null,
+   set:(key,value)=>{values.set(key,value);},
+   remove:key=>{values.delete(key);},
+  });
+  const target=await parseAccountSyncRequest(configure,ports.parseBackend);
+  const previous={...target,userId:'11111111-1111-4111-8111-111111111111'};
+  await store.save(previous);
+  await store.clear();
+  expect(accountStatusSnapshot(await store.read())).toBeNull();
+  const oldOwner=JSON.stringify([previous.backendBaseUrl,previous.userId]);
+  expect(values.get('watchrss.library.owner')).toBe(oldOwner);
+
+  const pairingPorts={
+   ...ports,messageSequenceMax:255,
+   readAccount:()=>store.read(),saveAccount:(state:typeof target)=>store.save(state),
+   // Reproduce the owner lookup supplied by the affected pairing host.
+   libraryOwnerConflict:async(id:string)=>values.get('watchrss.library.owner')!==JSON.stringify([target.backendBaseUrl,id]),
+  };
+  const handler=new WatchSetupHandler(pairingPorts);
+  if(client==='phone'){
+   expect(await handler.handle({...prepare,pairingUxVersion:1})).toMatchObject({success:true,accountConflict:false});
+   await handler.handle({action:'pairingStatus',userId,decision:'confirmed'});
+  }else{
+   expect(await handler.handle(prepare)).toMatchObject({success:true});
+  }
+  expect(await handler.handle(configure)).toMatchObject({success:true,bound:true,userId});
+  expect((await store.read())?.userId).toBe(userId);
+  await expect(store.ensureLibraryOwner(target,async()=>true)).rejects.toThrow('library_owner_mismatch');
+  expect(values.get('watchrss.library.owner')).toBe(oldOwner);
+ });
+}

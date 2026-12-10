@@ -1,4 +1,4 @@
-import {hostOperation,delay,secureStorage} from '@podjs/framework/services';
+import {hostOperation,delay} from '@podjs/framework/services';
 import {hasCapability} from '@podjs/framework/watch';
 import {replacePairingAccount,releaseByPossession,type PossessionProofArgs,type PairingProofState} from '../account/pairing-release';
 import {revokeAccountCloud} from '../account/cloud-cleanup';
@@ -23,7 +23,6 @@ export function miniProgramPairingHostPorts():PairingPorts{
   const proofState:PairingProofState={};
   const operation=<T>(method:string,args:Record<string,unknown>)=>hostOperation<T>(method,args).result;
   return new WatchSetupHandler({messageSequenceMax,confirmationChanged,replacementAvailable:ownershipReleaseV1===true,
-   libraryOwnerConflict:async userId=>{const owner=await secureStorage.get('watchrss.library.owner');return !!owner&&owner!==JSON.stringify(['https://sly-data-plane.watchrss.cn',userId]);},
    replaceAccount:target=>replacePairingAccount(target,{
     read:()=>summaryAccountStore.read(),releaseStored:(old,release)=>summaryAccountStore.releaseOwnershipForPairing(old,release),
     normal:(account,saveFresh)=>revokeAccountCloud(operation,account,undefined,true,saveFresh),
