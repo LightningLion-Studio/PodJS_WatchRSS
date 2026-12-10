@@ -1,11 +1,12 @@
 import {normalizedDouyinResolution,selectPreferredDouyinVariant} from './playback-selector.ts';
+import {DOUYIN_PROXY} from './proxy-policy.ts';
 import {admitDouyinItem} from './playback-ingress.ts';
 import type {DouyinItem,DouyinVideoVariant} from './types.ts';
 /** Product policy only; the framework enforces storage and transport ceilings. */
 export function douyinPrestoreConfig(value:unknown){
  const v=value&&typeof value==='object'?value as Record<string,unknown>:{};
  const n=(key:string,fallback:number,min:number,max:number)=>typeof v[key]==='number'&&Number.isFinite(v[key])?Math.max(min,Math.min(max,Math.floor(v[key] as number))):fallback;
- return {enabled:v.enabled!==false,ahead:n('ahead',20,1,20),count:n('count',3,1,5),entryBytes:n('entryBytes',32*1024*1024,128*1024,32*1024*1024),totalBytes:n('totalBytes',128*1024*1024,128*1024,128*1024*1024),frameBytes:n('frameBytes',10*1024*1024,128*1024,10*1024*1024),headBytes:n('headBytes',16*1024*1024,128*1024,16*1024*1024),bytesPerSecond:n('bytesPerSecond',256*1024,16*1024,1024*1024),minBattery:n('minBattery',20,0,100),minFreeBytes:n('minFreeBytes',512*1024*1024,0,512*1024*1024)};
+ return {enabled:v.enabled!==false,ahead:n('ahead',DOUYIN_PROXY.prefetchCount,1,20),count:n('count',3,1,5),entryBytes:n('entryBytes',32*1024*1024,128*1024,32*1024*1024),totalBytes:n('totalBytes',128*1024*1024,128*1024,128*1024*1024),frameBytes:n('frameBytes',10*1024*1024,128*1024,10*1024*1024),headBytes:n('headBytes',16*1024*1024,128*1024,16*1024*1024),bytesPerSecond:n('bytesPerSecond',256*1024,16*1024,1024*1024),minBattery:n('minBattery',20,0,100),minFreeBytes:n('minFreeBytes',512*1024*1024,0,512*1024*1024)};
 }
 export function storedDouyinMetadata(item:DouyinItem):Record<string,unknown>{
  const variant=item.variants?.find(v=>v.playUrl===item.playUrl||v.playUrls?.includes(item.playUrl));

@@ -229,7 +229,7 @@ export function createHostDouyinPreload(client:DouyinClient,stock?:import('./sto
   results.begin();const mode=plan.mode;
   const pressured=processMemoryBudgetBytes()>0&&memoryPressureLevel()>=2;
   const limit=videoOptEnabled('traffic')?2:pressured?(mode==='active'?3:2):undefined;
-  const targets=douyinProxyWindow(plan.items,plan.anchor,mode,cfg.enabled?cfg.ahead:6).slice(0,limit);
+  const targets=douyinProxyWindow(plan.items,plan.anchor,mode,cfg.enabled?cfg.ahead:DOUYIN_PROXY.prefetchCount).slice(0,limit);
   const headers=await headersForOwner();if(own!==generation)return;
   // Foreground resolution stays independent: one rejected neighbour cannot block its prepare.
   const prepared=new Map<string,{target:Target;url:string;mirror?:string}>();

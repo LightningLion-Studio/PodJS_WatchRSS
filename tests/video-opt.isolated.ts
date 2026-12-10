@@ -20,10 +20,10 @@ test('all features fail closed and stable installation cohort controls rollout',
  values.set('watchrss.video-opt.bucket',4999);expect(videoOptEnabled('recovery')).toBe(true);expect(videoOptEnabled('adaptive')).toBe(false);
  values.set('watchrss.video-opt.v1',{recovery:true,percent:NaN});expect(videoOptEnabled('recovery')).toBe(false);
 });
-test('video optimization uses the shared resolution order and confirmed HEVC support',async()=>{
- expect((await decodableDouyinItem(item)).playUrl).toBe('https://fixture/hevc');expect(probes).toBeGreaterThan(0);
- supported=false;expect((await decodableDouyinItem(item)).playUrl).toBe("https://fixture/hevc");
- supported=true;invalidateVideoNetwork();expect((await decodableDouyinItem(item)).playUrl).toBe("https://fixture/hevc");
+test('video optimization uses the shared resolution order and keeps AVC when the host only confirms HEVC size',async()=>{
+ expect((await decodableDouyinItem(item)).playUrl).toBe('https://fixture/low');expect(probes).toBeGreaterThan(0);
+ supported=false;expect((await decodableDouyinItem(item)).playUrl).toBe("https://fixture/low");
+ supported=true;invalidateVideoNetwork();expect((await decodableDouyinItem(item)).playUrl).toBe("https://fixture/low");
 });
 test('numeric telemetry allowlist rejects arbitrary labels, headers, IDs, NaN and signed URLs',async()=>{
  enable('metrics');let log='';const logger=new AppLogger({read:async()=>log,size:async()=>log.length,replace:async s=>{log=s;},append:async s=>{log+=s;}});installAppLogger(logger);

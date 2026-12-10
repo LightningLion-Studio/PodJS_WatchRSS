@@ -108,7 +108,13 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   const immersiveDouyin=douyinPlayer()&&props.source.immersive===true;
   const pauseOnDetail = () => douyinPlayer() && props.pauseOnDetail !== false;
   const controlsCoverRoute = () => douyinPlayer() && props.coveredByDouyinControls === true;
-  const [state, setState] = createSignal<ExtendedVideoState | null>(null), [error, setError] = createSignal("");
+  type Snapshot = ExtendedVideoState | null;
+  let latestState: Snapshot = null;
+  const [state, publishState] = createSignal<Snapshot>(null), [error, setError] = createSignal("");
+  const setState = (value: Snapshot | ((previous: Snapshot) => Snapshot)) => {
+    latestState = typeof value === 'function' ? value(latestState) : value;
+    publishState(latestState);
+  };
   createEffect(()=>{if(props.active&&workForeground()&&!error()){const release=playbackWork.hold();onCleanup(release);}});
   const playbackActive=createMemo(()=>props.active&&state()?.state==='playing'&&!state()?.isBuffering&&!error());
   createEffect(()=>{
@@ -229,7 +235,8 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     scheduleStartupWork(resourcePrepareGeneration!==generation&&resourceRetry?.source!==props.source&&(detailReload?.source!==props.source||liveFrame(value)));
   }));
   let playbackTrace:VideoPlaybackTrace|undefined;
-  createEffect(()=>{const value=state();if(value)playbackTrace?.sample(value,props.active&&(!usingSessions()||(value as {presented?:boolean}).presented===true));});
+  const samplePlayback=(value:ExtendedVideoState)=>playbackTrace?.sample(value,props.active&&(!usingSessions()||value.presented===true));
+  createEffect(()=>{const value=state();if(value)samplePlayback(value);});
   let sessionCapacity:"unchecked"|"checking"|"available"|"unavailable"=sessionCapable?"unchecked":"unavailable";
   let autoplayAllowed=false;
   let overlayHeldGeneration: number | undefined;
@@ -302,7 +309,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   }));
   let captured:{source:PlaybackSource;native:number;session?:string;position:number}|undefined;
   function captureFrame(leaving=false) {
-    const source=preparedSource,current=state();
+    const source=preparedSource,current=latestState;
     if(source?.platform!=='douyin'||!source.awemeId||videoSessionOwner!==sessionOwner||!liveFrame(current)||current?.sourceGeneration===undefined)return;
     const native=current.sourceGeneration,session=current.sessionId,position=current.positionMs;
     if(captured?.source===source&&captured.native===native&&captured.session===session&&(!leaving||captured.position===position))return;
@@ -438,6 +445,16 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     if (isCurrent() && immersiveDouyin) setStartLimitConsumed(true);
   };
 
+  const recordProgress=(next:ExtendedVideoState)=>{
+    if(props.onReload)reloadPolicy.observe(generation,next.positionMs,next.state==='playing');
+    const progress=viewing.observe(next);
+    checkpointPosition=progress.positionMs;checkpointDuration=progress.durationMs;
+    if(progress.completed)emitCheckpoint('ended',progress.positionMs,progress.durationMs);
+    else if(progress.reportProgress)props.onProgress?.(progress.positionMs,progress.durationMs);
+    lastPlaybackState=next.state;
+    if(progress.firstEnd)void advanceAfterEnd().catch(failed);
+  };
+
   // Native calls run in order, so the surface stays transparent from prepare until its first frame; only the JS poster needs telling.
   const observeState=(next:ExtendedVideoState)=>{
     if(next.state==='error'){
@@ -450,13 +467,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     if(!previous||firstObserved||next.state!==previous.state||next.isBuffering!==previous.isBuffering||next.hasCachedFirstFrame!==previous.hasCachedFirstFrame)network.refreshUsable();
     if(next.hasRenderedFirstFrame||next.hasCachedFirstFrame){setFirstFrame(true);if(firstObserved)captureFrame();}
     observeVolume(next.volume);
-    if(props.onReload)reloadPolicy.observe(generation,next.positionMs,next.state==='playing');
-    const progress=viewing.observe(next);
-    checkpointPosition=progress.positionMs;checkpointDuration=progress.durationMs;
-    if(progress.completed)emitCheckpoint('ended',progress.positionMs,progress.durationMs);
-    else if(progress.reportProgress)props.onProgress?.(progress.positionMs,progress.durationMs);
-    lastPlaybackState=next.state;
-    if(progress.firstEnd)void advanceAfterEnd().catch(failed);
+    recordProgress(next);
   };
   // Coalesce prepare events without publishing transient READY/volume/size
   // snapshots into the UI. Only a due network-stall indicator needs a redraw.
@@ -472,9 +483,22 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   if(videoServices.onVideoProgress)onCleanup(videoServices.onVideoProgress(progress=>{
     if(disposed||!props.active||!ready()||handoff()||reconnecting()||preparedSource!==props.source||videoSessionOwner!==sessionOwner)return;
     if(usingSessions()?!progress.sessionId||!sessionPool!.ownsActiveSession(progress.sessionId):!!progress.sessionId)return;
-    const previous=state();
+    const previous=latestState;
     if(!previous||previous.sourceGeneration!==progress.sourceGeneration)return;
-    observeState({...previous,...progress,metrics:progress.metrics??previous.metrics});
+    const next={...previous,...progress,metrics:progress.metrics??previous.metrics};
+    const waitingForFrame=!firstFrame()&&(next.hasRenderedFirstFrame||next.hasCachedFirstFrame||
+      (next.bufferedMs===0&&next.networkStalled===true)!==(previous.bufferedMs===0&&previous.networkStalled===true));
+    if(progressVisible()||waitingForFrame||previous.state==='error'){
+      observeState(next);
+    }else{
+      // History, recovery and diagnostics still consume every native sample.
+      // Only the timeline needs to publish the new clock to render effects.
+      latestState=next;
+      samplePlayback(next);
+      observeBufferedStall(next);
+      if(renderDiagnostics)reportVisibility();
+      recordProgress(next);
+    }
   }));
   const poll=async(ownGeneration:number)=>{
     const current=()=>!disposed&&ownGeneration===generation&&props.active&&videoSessionOwner===sessionOwner;
@@ -510,7 +534,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
         advanceGeneration();prepareOp?.cancel();pollTimer?.cancel();autoAdvance.cancel();
         void (usingSessions()?sessionPool!.releaseAll():media.stop()).catch(()=>{});
         failed({code:admissionPending||resourceAttempt?'decoder_admission_deferred':'timeout'},false,'prepare');
-      },!resourceAttempt&&source.platform==='douyin'&&props.onReload?{maxMs:120_000,read:()=>Math.max(state()?.metrics?.bytesLoaded??0,preparingState?.generation===ownGeneration?preparingState.value.metrics?.bytesLoaded??0:0)}:undefined);
+      },!resourceAttempt&&source.platform==='douyin'&&props.onReload?{maxMs:120_000,read:()=>Math.max(latestState?.metrics?.bytesLoaded??0,preparingState?.generation===ownGeneration?preparingState.value.metrics?.bytesLoaded??0:0)}:undefined);
   };
   const prepare = (retryNetwork = false, resourceAttempt?:ResourceRetry) => {
     if(disposed||!props.active||lifecycle()!=="active"||props.source.previewOnly)return;
@@ -532,7 +556,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     if(sessionPool&&sessionCapacity==="checking")return;
     if(props.onReload&&!usingSessions())retiredNativeGeneration=Math.max(retiredNativeGeneration,state()?.sourceGeneration??-1);
     resetViewing(props.source);
-    const previous=state(),sameSource=preparedSource===props.source,fromDetail=detailReload?.source===props.source;
+    const previous=latestState,sameSource=preparedSource===props.source,fromDetail=detailReload?.source===props.source;
     const source=resourceAttempt?{...props.source,resumePositionMs:resourceAttempt.positionMs}
       :props.onReload&&reloadResume!==undefined?{...props.source,resumePositionMs:reloadResume,bypassCache:fromDetail||props.source.bypassCache===false?props.source.bypassCache:true}
       :sameSource&&videoSessionOwner!==sessionOwner&&previous?{...props.source,resumePositionMs:previous.positionMs}
@@ -736,7 +760,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     // A lifecycle release invalidates control replies just like route exit.
     advanceGeneration();prepareOp?.cancel();pollTimer?.cancel();recoveryDeadline.cancel();
     if(usingSessions()){
-      const value=state();if(value){checkpointPosition=value.positionMs;checkpointDuration=value.durationMs;emitCheckpoint("pause_or_exit",value.positionMs,value.durationMs);}
+      const value=latestState;if(value){checkpointPosition=value.positionMs;checkpointDuration=value.durationMs;emitCheckpoint("pause_or_exit",value.positionMs,value.durationMs);}
       preparedSource=undefined;neighborRevision++;dragRevision++;forwardTarget=undefined;clearDrag();setReady(false);void sessionPool!.releaseAll().catch(()=>{});
     }else if(ready()){const pausedGeneration=generation;void media.pause().then(value=>{if(disposed||pausedGeneration!==generation)return;setState(value);checkpointPosition=value.positionMs;checkpointDuration=value.durationMs;emitCheckpoint("pause_or_exit",value.positionMs,value.durationMs);}).catch(failed);}
   });
@@ -761,7 +785,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   const toggle = async () => { try { const pausing = state()?.state === "playing",own=generation;if(props.onReload||douyinPlayer()){autoplayAllowed=!pausing;resumeAfterLifecycle=false;}const next = await (pausing ? media.pause() : media.play());if(disposed||own!==generation||videoSessionOwner!==sessionOwner)return;setState(next); checkpointPosition = next.positionMs; checkpointDuration = next.durationMs; if (pausing) emitCheckpoint("pause_or_exit", next.positionMs, next.durationMs); } catch (value) { failed(value); } };
   let seekSource: PlaybackSource | undefined, seekGeneration = -1;
   const seekTo = async (delta: number) => {
-    const current = state();
+    const current = latestState;
     if (!props.active || !current || videoSessionOwner !== sessionOwner) return;
     if (!seekRunning || seekSource !== props.source || seekGeneration !== generation) {
       desiredSeek = current.positionMs; seekSource = props.source; seekGeneration = generation;
@@ -802,7 +826,14 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     void requestTransform();
   };
   const changeMode = () => { animationDiagnostics.begin('scale',nextScaleMode(mode()),rotation()); panVelocity = 0; setMode(nextScaleMode(mode())); setPan(0);setMotion(true); void requestTransform(); };
-  const backgroundTap = () => { if (tapTimer) { tapTimer.cancel(); tapTimer = undefined; void toggle(); return; } tapTimer = delay(280); void tapTimer.result.then(() => { tapTimer = undefined; setControlsVisible(value => !value); }).catch(() => {}); };
+  const backgroundTap = () => {
+    if(tapTimer){tapTimer.cancel();tapTimer=undefined;void toggle();return;}
+    tapTimer=delay(280);
+    void tapTimer.result.then(()=>{
+      tapTimer=undefined;
+      batch(()=>{if(setControlsVisible(value=>!value))publishState(latestState);});
+    }).catch(()=>{});
+  };
   let backwardTarget:DouyinPreparedSource|undefined,backwardWarm:Promise<DouyinPreparedSource|undefined>|undefined;
   let degradingSessions=false,neighborRevision=0,forwardResolved=false,forwardWarm:Promise<DouyinPreparedSource|undefined>|undefined,forwardTarget:DouyinPreparedSource|undefined;
   const cancelledSessionError=(value:unknown)=>/cancel|stale|abort/i.test(String((value as {code?:unknown}|null)?.code??'')+' '+String(value));
@@ -1189,7 +1220,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
       reloadResume = checkpointPosition;
     }
     if(props.source.previewOnly&&needsFreshResolution&&!untrack(error))preparedSource=undefined;
-    const current = untrack(state);
+    const current = latestState;
     if (videoSessionOwner === sessionOwner && current && current.durationMs > 0) {
       resumeAutoplay = autoplayAllowed && current.state !== 'ended'
         && (current.state !== 'paused' || overlayHeldGeneration === generation);
@@ -1313,7 +1344,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
       resumeAfterOverlay = autoplayAllowed && untrack(() => !ready() || state()?.state === "playing");
       autoplayAllowed = false;
       if (usingSessions()) {
-        const value = untrack(state);
+        const value = latestState;
         if (value) emitCheckpoint("pause_or_exit", value.positionMs, value.durationMs);
         preparedSource = undefined;
         neighborRevision++;
@@ -1355,7 +1386,23 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     onDown: () => { panVelocity = 0; }, onPanStart: () => { panningStart = pan(); }, onPanMove: contact => { const r = range(); setPan(Math.max(-r.range, Math.min(r.range, panningStart + contact.dx))); void requestTransform(); }, onPanEnd: contact => { panVelocity = contact.vx; panFrameAt = Date.now();setMotion(true); props.onPanStateChange?.(pan(), range().range); }
   },displayRotation,playerViewport));
   const spinnerVisible=()=>props.active&&workForeground()&&!props.onReload&&!error()&&!networkPrompt()&&(props.source.platform==='douyin'&&props.source.immersive?(frameOverdue()||spinnerDue()&&state()?.bufferedMs===0&&state()?.networkStalled===true)&&(!firstFrame()||handoff())&&(!dragAxis()||handoff()):!state()||state()?.state==='buffering'||state()?.buffered===false||state()?.isBuffering===true);
-  createEffect(()=>{if(!renderDiagnostics)return;state();props.active;props.offset;error();networkPrompt();const now=Date.now();if(props.source.platform==='douyin'&&props.source.immersive&&props.active&&now-lastBenchmarkHeartbeat>=1000){lastBenchmarkHeartbeat=now;benchmark.begin('player_visible',{...(state()?.volumeIndex!==undefined?{system_index:state()!.volumeIndex,system_max:state()!.volumeMax,system_muted:state()!.muted===true,ringer_mode:state()!.ringerMode??'unknown',silenced:state()!.silenced===true}:{}),...(state()?.appliedVolume!==undefined?{audio_gain_milli:Math.round(state()!.appliedVolume!*1000)}:{}),...(state()?.audioTrackSelected!==undefined?{audio_track:state()!.audioTrackSelected}:{}),state:props.active&&props.offset===0&&lifecycle()==='active'&&!error()&&!networkPrompt()?'present':'absent',visibility_reason:!props.active?'inactive':props.offset!==0?'route_offset':lifecycle()!=='active'?'lifecycle':error()?'player_error':networkPrompt()?'network_prompt':'ready',player_state:closedPlayerState(state()?.state),has_frame:state()?.hasRenderedFirstFrame===true,offset_abs_milli:Math.min(1000000000,Math.round(Math.abs(props.offset)*1000))});} });
+  function reportVisibility(){
+    if(!renderDiagnostics)return;
+    const value=state(),active=props.active,offset=props.offset,fault=error(),prompt=networkPrompt();
+    const now=Date.now();
+    if(props.source.platform!=='douyin'||!props.source.immersive||!active||now-lastBenchmarkHeartbeat<1000)return;
+    lastBenchmarkHeartbeat=now;
+    const reason=offset!==0?'route_offset':lifecycle()!=='active'?'lifecycle':fault?'player_error':prompt?'network_prompt':'ready';
+    benchmark.begin('player_visible',{
+      ...(value?.volumeIndex!==undefined?{system_index:value.volumeIndex,system_max:value.volumeMax,
+        system_muted:value.muted===true,ringer_mode:value.ringerMode??'unknown',silenced:value.silenced===true}:{}),
+      ...(value?.appliedVolume!==undefined?{audio_gain_milli:Math.round(value.appliedVolume*1000)}:{}),
+      ...(value?.audioTrackSelected!==undefined?{audio_track:value.audioTrackSelected}:{}),
+      state:reason==='ready'?'present':'absent',visibility_reason:reason,player_state:closedPlayerState(value?.state),
+      has_frame:value?.hasRenderedFirstFrame===true,offset_abs_milli:Math.min(1000000000,Math.round(Math.abs(offset)*1000)),
+    });
+  }
+  createEffect(reportVisibility);
   createEffect(()=>{
     if(!(props.source.platform==='douyin'&&props.source.immersive)||!props.active||!workForeground()||firstFrame()&&!handoff())return;
     const started=Date.now();let live=true,timer:HostOperation<void>|undefined;
@@ -1479,6 +1526,9 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   const [detailOpen, setDetailOpen] = createSignal(false);
   const slide = createDetailSlide(() => detailViewport().width, setDetailOpen);
   const detailShown = slide.shown;
+  const progressVisible=()=>props.active&&workForeground()&&props.offset===0&&!controlsCoverRoute()&&
+    (detailShown()||controlsVisible()&&!error()&&!networkPrompt());
+  createEffect(()=>{if(progressVisible())publishState(latestState);});
   const pauseForOverlay = () => pauseOnDetail() && (detailOpen() || controlsCoverRoute());
 
   createEffect(() => {
@@ -1493,7 +1543,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     overlayHeldGeneration = paused ? own : undefined;
     const command = ++overlayCommand;
     if (paused) autoAdvance.cancel();
-    const value = untrack(state);
+    const value = latestState;
     if ((!autoplayAllowed && !resumeFromLifecycle) || value?.state === "ended") return;
     if (!paused) {
       autoplayAllowed = true;
@@ -1513,8 +1563,8 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
       }
     });
   });
-  createEffect(()=>{
-    const value=state(),source=props.source,own=generation;
+  function observeBufferedStall(value:ExtendedVideoState|null){
+    const source=props.source,own=generation;
     const enabled=()=>!disposed&&props.active&&source.platform==='douyin'&&!!props.onReload&&ready()&&!reconnecting()&&!detailShown()&&
       lifecycle()==='active'&&videoSessionOwner===sessionOwner&&autoplayAllowed&&!networkPrompt();
     bufferedStall.observe(value??undefined,own,enabled(),delay,ticket=>{void(async()=>{
@@ -1528,7 +1578,8 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
         else setState(fresh);
       }catch(value){if(!disposed&&generation===own&&props.source===source&&bufferedStall.current(ticket))failed(value,false,'state');}
     })();});
-  });
+  }
+  createEffect(()=>{state();observeBufferedStall(latestState);});
   const canOpenDetail = () => props.active && props.offset === 0 && !error() && !networkPrompt() && !dragAxis() && !handoff();
   createEffect(() => {
     if (!props.active) {
@@ -1555,7 +1606,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     advanceGeneration();
     neighborRevision++;
     dragRevision++;
-    const current = state();
+    const current = latestState;
     if (preparedSource?.platform === 'douyin' && preparedSource === props.source && current && current.durationMs > 0) {
       const playing = current.state !== 'ended' && (current.state !== 'paused' || pausedForOverlay)
         && (autoplayAllowed || resumeAutoplay === true || resumeAfterLifecycle);

@@ -3,7 +3,7 @@ let jankStateChanged:(v:any)=>void=()=>{};
 import { afterEach, expect, mock, test } from 'bun:test';
 import { plugin } from 'bun';
 import { createRequire } from 'node:module';
-import { createComponent, createMemo, createRenderEffect, createRoot, createSignal, mergeProps, batch, For, type JSX } from 'solid-js';
+import { createComponent, createMemo, createRenderEffect, createRoot, createSignal, getListener, mergeProps, batch, For, type JSX } from 'solid-js';
 import { dispatchMemoryPressure } from '@podjs/framework/memory';
 import type { InternetStatus } from '../src/onboarding/state.ts';
 import type { DouyinItem } from '../src/douyin/types.ts';
@@ -1427,15 +1427,40 @@ test('duplicate first frames make one functional capture, with a new exit frame 
  expect(captured).toBe(2);stops.pop()!();expect(sampled).toBe(0);expect(captured).toBe(2);
 });
 
-test('compact progress updates full checkpoint position while stale sessions and generations cannot overwrite it',async()=>{
- const checkpoints:number[]=[];
- const source={platform:'douyin' as const,immersive:true,title:'progress',awemeId:'progress',url:'https://video/progress'};
- createRoot(stop=>{stops.push(stop);return VideoPlayerScreen({source,width:233,height:233,active:true,offset:0,round:true,onCheckpoint:(kind,pos)=>{if(kind==='pause_or_exit')checkpoints.push(pos);}});});await flush();
- jankStateChanged({...state('playing'),sourceGeneration:8,positionMs:500,durationMs:10_000});
- compactTick({sourceGeneration:8,positionMs:4200,durationMs:10000,bufferedMs:2200,networkStalled:false});
- compactTick({sourceGeneration:6,positionMs:7000,durationMs:10000,bufferedMs:200,networkStalled:false});
- compactTick({sourceGeneration:8,sessionId:'other',positionMs:8900,durationMs:10000,bufferedMs:200,networkStalled:false});
- stops.pop()!();expect(checkpoints.at(-1)).toBe(4200);expect(prepares.at(-1).compactProgress).toBe(true);
+test('hidden controls consume progress without invalidating player effects and reveal the latest time',async()=>{
+ const source={platform:'douyin' as const,immersive:true,title:'tick',url:'file:///tick'};
+ const history:number[]=[],checkpoints:number[]=[];
+ let reactiveReads=0;
+ const before=gestures.length;
+ const root=createRoot(stop=>{stops.push(stop);return VideoPlayerScreen({
+  get source(){if(getListener())reactiveReads++;return source;},
+  width:233,height:233,active:true,offset:0,round:true,onProgress:pos=>history.push(pos),
+  onCheckpoint:(kind,pos)=>{if(kind==='pause_or_exit')checkpoints.push(pos);},
+ });});
+ await flush();
+ current={...state('playing'),sourceGeneration:4,positionMs:1000,durationMs:60000};
+ await flush();
+ const tap=gestures.slice(before).find(g=>g.onLongPress&&g.onTap);
+ const toggle=async()=>{tap.onTap();ticks.splice(0).forEach(release=>release());await flush();};
+ const elapsed=()=>nodes(root).find(n=>n.kind==='Text'&&n.props.class?.includes('text-right'))?.props.children;
+ expect(elapsed()).toBe('0:01');
+ await toggle();expect(elapsed()).toBeUndefined();
+ reactiveReads=0;
+ for(const positionMs of [2200,3600,4800]){
+  compactTick({sourceGeneration:4,positionMs,durationMs:60000,bufferedMs:5000,networkStalled:false});
+ }
+ expect(history.slice(-3)).toEqual([2200,3600,4800]);
+ expect(reactiveReads).toBe(0);
+ await toggle();expect(elapsed()).toBe('0:04');
+ compactTick({sourceGeneration:4,positionMs:5200,durationMs:60000,bufferedMs:5000,networkStalled:false});
+ expect(elapsed()).toBe('0:05');
+ await toggle();
+ compactTick({sourceGeneration:4,positionMs:6700,durationMs:60000,bufferedMs:1200,networkStalled:false});
+ compactTick({sourceGeneration:3,positionMs:7000,durationMs:60000,bufferedMs:200,networkStalled:false});
+ compactTick({sourceGeneration:4,sessionId:'other',positionMs:8900,durationMs:60000,bufferedMs:200,networkStalled:false});
+ stops.pop()!();
+ expect(checkpoints.at(-1)).toBe(6700);
+ expect(prepares.at(-1).compactProgress).toBe(true);
 });
 
 test('PERFVIDEO cached preview disappears when selected playback fails',async()=>{

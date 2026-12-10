@@ -48,12 +48,17 @@ export function prefersLowMemoryDouyinRendition():boolean {
 export function selectPreferredDouyinVariant(variants:readonly DouyinVideoVariant[]):DouyinVideoVariant|undefined {
   const playable=variants.filter(v=>typeof v?.playUrl==='string'&&v.playUrl.trim()
     &&(v.format!=='dash'||!!v.audioUrl)&&(v.codec!=='h265'||douyinCodecRuntimePolicy.canDecodeHevc(v)));
+  // Size support alone admits HEVC as a fallback. Prefer it over AVC only
+  // when the host confirms hardware decoding at this geometry.
+  const candidates=playable.some(v=>v.codec==='h264')
+    ? playable.filter(v=>v.codec!=='h265'||douyinCodecRuntimePolicy.hasHardwareHevc(v))
+    : playable;
   // A lower tier is optional. Keep the standard capped order as the fallback.
-  const smaller=prefersLowMemoryDouyinRendition()?playable.filter(v=>{
+  const smaller=prefersLowMemoryDouyinRendition()?candidates.filter(v=>{
     const resolution=normalizedDouyinResolution(v);
     return resolution!==undefined&&resolution<=360&&(shortEdge(v)??0)<=360;
   }):[];
-  const pool=smaller.length?smaller:playable;
+  const pool=smaller.length?smaller:candidates;
   const bitrate=(v:DouyinVideoVariant)=>v.bitrate>0?v.bitrate:Infinity;
   return pool.reduce<DouyinVideoVariant|undefined>((best,v)=>{
     if(!best)return v;
@@ -77,8 +82,13 @@ export function applyPreferredDouyinPlayback<T extends DouyinItem>(item:T):T {
 /** Session-scoped sticky policy. HEVC requires explicit device size confirmation. */
 export class DouyinCodecRuntimePolicy {
   private attempts=0;private failures=0;private forced=false;
-  private readonly confirmed=new Set<string>();
-  confirmHevcSize(v:Pick<DouyinVideoVariant,'width'|'height'>,supported:boolean){const key=`${v.width}x${v.height}`;if(supported&&v.width>0&&v.height>0)this.confirmed.add(key);else this.confirmed.delete(key);}
+  private readonly confirmed=new Map<string,boolean>();
+  confirmHevcSize(v:Pick<DouyinVideoVariant,'width'|'height'>,supported:boolean,hardwareAccelerated=false){
+    const key=`${v.width}x${v.height}`;
+    if(supported&&v.width>0&&v.height>0)this.confirmed.set(key,hardwareAccelerated);
+    else this.confirmed.delete(key);
+  }
+  hasHardwareHevc(v:Pick<DouyinVideoVariant,'width'|'height'>){return this.confirmed.get(`${v.width}x${v.height}`)===true;}
   canDecodeHevc(v:Pick<DouyinVideoVariant,'width'|'height'>){return !this.forced&&this.confirmed.has(`${v.width}x${v.height}`);}
 
   shouldPreferH264InAutoMode(){return this.forced;}

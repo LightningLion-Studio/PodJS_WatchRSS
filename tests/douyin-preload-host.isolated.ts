@@ -651,16 +651,17 @@ test('unchanged authorized prefix targets publish one native window on a repeate
  }finally{host.stop(owner);}
 });
 
-test('full default window batches distant targets without thrashing registrations',async()=>{
+test('default window keeps four ahead across repeated native registration',async()=>{
  const videos=Array.from({length:30},(_,n)=>({...items[0]!,awemeId:String(n),playUrl:'https://fixture.invalid/'+n}));
  const host=createHostDouyinPreload({resolvePlayback:async(_id:string,options:any)=>({ok:true,data:options.feedItem}),buildPlaybackHeaders:async()=>({})} as any),owner={};
  windows=[];registrations=[];host.allowBluetooth(true,owner);
  try{
   host.start(owner,videos,'5','active');for(let n=0;n<8;n++)await flush();
-  expect(windows.at(-1).items).toHaveLength(24);
+  expect(windows.at(-1).items.map((target:any)=>target.uri)).toEqual(
+   [5,6,4,3,2,7,8,9].map(id=>`podjs-media-cache://play/${id}.mp4`));
   const cold=windows.length;
   host.start(owner,videos,'5','active');for(let n=0;n<8;n++)await flush();
-  expect(registrations).toHaveLength(24);
+  expect(registrations).toHaveLength(8);
   expect(windows.length-cold).toBe(1);
   expect(cold).toBeLessThanOrEqual(8);
  }finally{host.stop(owner);}

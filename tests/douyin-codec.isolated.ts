@@ -1,7 +1,7 @@
 import {expect,mock,test} from 'bun:test';
-let supported:boolean|undefined,capable=true,calls:any[]=[];
+let hardware:boolean|undefined,supported:boolean|undefined,capable=true,calls:any[]=[];
 mock.module('@podjs/framework/watch',()=>({hasCapability:()=>capable,kv:{get:()=>undefined}}));
-mock.module('@podjs/framework/services',()=>({videoSessions:{capabilities:async(options:any)=>{calls.push(options);return {decoderSizeSupported:supported};}}}));
+mock.module('@podjs/framework/services',()=>({videoSessions:{capabilities:async(options:any)=>{calls.push(options);return {decoderSizeSupported:supported,decoderHardwareAccelerated:hardware};}}}));
 const {decodableDouyinItem}=await import('../src/media/video-opt.ts');
 const {applyPreferredDouyinPlayback,douyinCodecRuntimePolicy}=await import('../src/douyin/playback-selector.ts');
 const item=(width=540)=>({awemeId:'hevc',playUrl:'',variants:[{playUrl:'https://fixture/hevc',codec:'h265' as const,bitrate:100,width,height:960}]}) as any;
@@ -26,4 +26,19 @@ test('confirmed unsupported geometry is shared by successive recommendations',as
   expect((await decodableDouyinItem(item(478))).playUrl).toBe('https://fixture/hevc');
   expect(calls).toHaveLength(2);
  }finally{Date.now=clock;}
+});
+
+test('only hardware-confirmed HEVC can outrank playable AVC',async()=>{
+ capable=true;supported=true;
+ for(const [index,accelerated] of [undefined,false,true].entries()){
+  hardware=accelerated;
+  const clip=item(480+index),hevc=clip.variants[0];
+  const avc={...hevc,width:720,codec:'h264',bitrate:500,playUrl:'https://fixture/avc'};
+  try{
+   const selected=await decodableDouyinItem({...clip,playUrl:hevc.playUrl,variants:[hevc,avc]});
+   expect(selected.playUrl).toBe(accelerated?hevc.playUrl:avc.playUrl);
+   expect(applyPreferredDouyinPlayback(selected).playUrl).toBe(selected.playUrl);
+   expect(applyPreferredDouyinPlayback(clip).playUrl).toBe(hevc.playUrl);
+  }finally{douyinCodecRuntimePolicy.confirmHevcSize(hevc,false);hardware=undefined;}
+ }
 });

@@ -3,9 +3,10 @@ import {completeDouyinRendition,douyinPrestoreConfig,storedDouyinMetadata,restor
 import {douyinProxyWindow} from '../../src/douyin/proxy-policy.ts';
 import {DouyinClient} from '../../src/douyin/client.ts';
 import type {DouyinItem} from '../../src/douyin/types.ts';
-test('disk window includes twenty ahead while config bounds all new budgets',()=>{
+test('disk window includes four ahead while config bounds all new budgets',()=>{
  const items=Array.from({length:40},(_,i)=>({awemeId:String(i),playUrl:'https://fixture.invalid/'+i}) as DouyinItem);
- const window=douyinProxyWindow(items,'10','active');expect(window).toHaveLength(24);expect(window.filter(v=>Number(v.awemeId)>10)).toHaveLength(20);expect(window[0].awemeId).toBe('10');
+ expect(douyinPrestoreConfig(undefined).ahead).toBe(4);
+ const window=douyinProxyWindow(items,'10','active');expect(window).toHaveLength(8);expect(window.filter(v=>Number(v.awemeId)>10)).toHaveLength(4);expect(window[0].awemeId).toBe('10');
  expect(douyinProxyWindow(items,'10','active',6)).toHaveLength(10);
  expect(douyinPrestoreConfig({entryBytes:1e12,totalBytes:1e12,ahead:1e12,frameBytes:1e12})).toMatchObject({entryBytes:32*1024*1024,totalBytes:128*1024*1024,ahead:20,frameBytes:10*1024*1024});expect(douyinPrestoreConfig({enabled:false}).enabled).toBe(false);
 });

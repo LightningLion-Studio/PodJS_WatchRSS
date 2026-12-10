@@ -1,5 +1,5 @@
 import type {DouyinItem} from './types.ts';
-export const DOUYIN_PROXY={entryLimit:24,prefetchCount:20,backwardCount:3,snapshotCount:6,minEntryBytes:128*1024,maxEntryBytes:4*1024*1024,maxPrefetchBytes:2*1024*1024,minTotalBytes:6*1024*1024,maxTotalBytes:16*1024*1024} as const;
+export const DOUYIN_PROXY={entryLimit:24,prefetchCount:4,backwardCount:3,snapshotCount:6,minEntryBytes:128*1024,maxEntryBytes:4*1024*1024,maxPrefetchBytes:2*1024*1024,minTotalBytes:6*1024*1024,maxTotalBytes:16*1024*1024} as const;
 /** Samples for approximately 1.5 s plus a bounded header allowance. Native MP4 planning adds moov. */
 export function douyinPreviewBytes(contentLength:number|undefined,durationMs:number,bitrate=0):number {
  const rate=bitrate>0?bitrate:contentLength&&durationMs>0?contentLength*8000/durationMs:512*1024;

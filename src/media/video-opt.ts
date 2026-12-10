@@ -52,7 +52,7 @@ export function preserveSelectedDouyinItem<T extends DouyinItem>(item:T):T {
   if(videoOptEnabled('adaptive')&&item.variants?.some(v=>v.codec==='h264'&&(v.playUrl===item.playUrl||v.playUrls?.includes(item.playUrl))))return item;
   return applyPreferredDouyinPlayback(item);
 }
-const hevcProbes=new Map<string,Promise<boolean>>();
+const hevcProbes=new Map<string,Promise<void>>();
 const unsupportedHevcSizes=new Map<string,number>();
 /** Experimental selection only publishes a new source after a real decoder probe. */
 export async function decodableDouyinItem<T extends DouyinItem>(item:T):Promise<T> {
@@ -74,11 +74,13 @@ export async function decodableDouyinItem<T extends DouyinItem>(item:T):Promise<
             unsupportedHevcSizes.set(key,Date.now()+60_000);
             if(unsupportedHevcSizes.size>32)unsupportedHevcSizes.delete(unsupportedHevcSizes.keys().next().value!);
           }
-          return result.decoderSizeSupported===true&&result.decoderRuntimeDowngraded!==true;
-        }).catch(()=>false).finally(()=>hevcProbes.delete(key));
+          // Older hosts report size support for software decoders too.
+          const hardware='decoderHardwareAccelerated' in result&&result.decoderHardwareAccelerated===true;
+          douyinCodecRuntimePolicy.confirmHevcSize(v,result.decoderSizeSupported===true&&result.decoderRuntimeDowngraded!==true,hardware);
+        }).catch(()=>{}).finally(()=>hevcProbes.delete(key));
         hevcProbes.set(key,probe);
       }
-      douyinCodecRuntimePolicy.confirmHevcSize(v,await probe);
+      await probe;
     }
     item=applyPreferredDouyinPlayback(item);
   }
