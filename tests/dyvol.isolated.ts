@@ -16,7 +16,7 @@ mock.module('../src/debug/douyin-host.ts',()=>({douyinDebug:{allowed:false}}));
 mock.module('../src/onboarding/network-host.ts',()=>({observeHostInternet:(set:any)=>{set('online');return()=>{};}}));
 mock.module('../src/ui/route-activity.tsx',()=>({restoredSignal:(_kind:any,_key:any,value:any)=>createSignal(value),booleanState:(v:any)=>typeof v==='boolean'}));
 let prepared=0,tick=0;const realNow=Date.now;
-mock.module('@podjs/framework/watch',()=>({kv:{get(){},set(){}},hasCapability:()=>true,lifecycle:()=>'active',onLifecycleChange:()=>()=>{},normalizedRelativeAxisStep:(delta:number)=>Math.sign(delta)}));
+mock.module('@podjs/framework/watch',()=>({bindRoundVideoVolume:()=>()=>{},kv:{get(){},set(){}},hasCapability:()=>true,lifecycle:()=>'active',onLifecycleChange:()=>()=>{},normalizedRelativeAxisStep:(delta:number)=>Math.sign(delta)}));
 let audioChanged:(v:any)=>void=()=>{};let actual=.5;let muted=false;const writes:number[]=[],polls:(()=>void)[]=[];
 const value=()=>({ok:true,state:'playing',positionMs:0,durationMs:10000,width:540,height:960,volume:muted?0:actual,volumeIndex:muted?0:Math.round(actual*16),muted:muted||actual===0,volumeMax:16,hasRenderedFirstFrame:true,sourceGeneration:prepared,presented:true});
 const port:any={prepare:()=>{prepared++;return {result:Promise.resolve(value()),cancel(){}};},state:async()=>value(),setMuted:async(v:boolean)=>{muted=v;return value();},setVolume:async(v:number)=>{writes.push(v);actual=Math.round(v*16)/16;return value();}};

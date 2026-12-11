@@ -21,7 +21,7 @@ mock.module('../src/logs/app-logger.ts',()=>({appLogger:{d(){},i(){},w(){},e(){}
 mock.module('../src/debug/douyin-host.ts',()=>({douyinDebug:{allowed:false}}));
 mock.module('../src/cache/host.ts',()=>({managedCache:{}}));
 const values=new Map<string,any>();
-mock.module('@podjs/framework/watch',()=>({kv:{get:(k:string)=>values.get(k),set:(k:string,v:any)=>values.set(k,v),delete:(k:string)=>values.delete(k)},hasCapability:()=>false,lifecycle:()=> 'active',onLifecycleChange:()=>()=>{},normalizedRelativeAxisStep:(n:number)=>Math.sign(n)}));
+mock.module('@podjs/framework/watch',()=>({bindRoundVideoVolume:()=>()=>{},kv:{get:(k:string)=>values.get(k),set:(k:string,v:any)=>values.set(k,v),delete:(k:string)=>values.delete(k)},hasCapability:()=>false,lifecycle:()=> 'active',onLifecycleChange:()=>()=>{},normalizedRelativeAxisStep:(n:number)=>Math.sign(n)}));
 mock.module('../src/onboarding/network-host.ts',()=>({observeHostInternet:(fn:any)=>{fn('available');return()=>{};}}));
 let ticks:(()=>void)[]=[],prepares:any[]=[],seeks:number[]=[],plays=0,nativeErrors:unknown[]=[],stateError:unknown,current:any;
 const nativeState=(name:string,positionMs=12345)=>({ok:true,state:name,positionMs,durationMs:600000,width:640,height:360,volume:.2,volumeMax:15,hasRenderedFirstFrame:name==='ready'||name==='playing'});

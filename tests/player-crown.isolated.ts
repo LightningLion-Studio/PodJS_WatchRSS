@@ -37,7 +37,10 @@ const port:any = {
 };
 for(const method of ['state','play','pause','retire','seek','stop','setBounds','setTransform','setLoop'])port[method]=async()=>snapshot();
 mock.module('../src/media/video-opt.ts',()=>({videoOptEnabled:()=>false,takeVideoResolution:()=>({event(){},sample(){samples++;}})}));
-mock.module('@podjs/framework/watch',()=>({kv:{get(){},set(){}},hasCapability:()=>true,lifecycle:()=>'active',onLifecycleChange:()=>()=>{}}));
+let binding:{guard:boolean;visible:(shown:boolean)=>void}|undefined;
+mock.module('@podjs/framework/watch',()=>({bindRoundVideoVolume:(guard:boolean,visible:(shown:boolean)=>void)=>{
+ binding={guard,visible};return()=>{binding=undefined;};
+},kv:{get(){},set(){}},hasCapability:()=>true,lifecycle:()=>'active',onLifecycleChange:()=>()=>{}}));
 mock.module('@podjs/framework/services',()=>({videoSessions:port,video:port,
  hostOperation:()=>({result:Promise.resolve({decoderLimit:1,maxSessions:1,surfacePromotion:false,verticalTransition:false}),cancel(){}}),
  onVideoAudioChanged:(fn:any)=>{audioChanged=fn;return()=>{};},onVideoStateChanged:(fn:any)=>{stateChanged=fn;return()=>{};},onVideoFirstFrame:()=>()=>{},
@@ -54,9 +57,9 @@ const flush=async()=>{for(let i=0;i<80;i++)await Promise.resolve();};
 let dispose:undefined|(()=>void);
 beforeEach(()=>{index=8;muted=silenced=false;writes.length=timers.length=samples=0;pendingReply=undefined;now=1000;Date.now=()=>now;});
 afterEach(()=>{dispose?.();dispose=undefined;Date.now=realNow;});
-async function mount(guard=false) {
+async function mount(guard=false,round=false) {
  let handle!:import('../src/ui/VideoPlayerScreen.tsx').VideoPlayerHandle;
- const tree=createRoot(stop=>{dispose=stop;return VideoPlayerScreen({source:{url:'file:///fixture',title:'fixture',digitalCrownVolume:true,volumeGuard:guard},width:233,height:233,offset:0,round:false,active:true,ref:v=>handle=v});});
+ const tree=createRoot(stop=>{dispose=stop;return VideoPlayerScreen({source:{url:'file:///fixture',title:'fixture',digitalCrownVolume:true,volumeGuard:guard},width:233,height:233,offset:0,round,active:true,ref:v=>handle=v});});
  await flush();
  function labels(node:any):string {
    if(typeof node==='function')return labels(node());
@@ -201,4 +204,15 @@ for (const direction of [1,-1]) test(`same-source delayed echoes preserve every 
  }
  expect(display).toEqual(direction===1?[6,13,19]:[13,6,0]);
  expect(writes.map(([target])=>target)).toEqual(direction===1?[1,2,3]:[2,1,0]);
+});
+
+test('round player binds the configured guard only while mounted', async()=>{
+ await mount(false,true);
+ expect(binding?.guard).toBe(false);
+ binding!.visible(true);
+ binding!.visible(false);
+ dispose?.();
+ expect(binding).toBeUndefined();
+ await mount(true,true);
+ expect(binding?.guard).toBe(true);
 });

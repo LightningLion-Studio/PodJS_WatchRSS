@@ -16,7 +16,7 @@ mock.module('../src/debug/douyin-host.ts',()=>({douyinDebug:{allowed:false}}));
 mock.module('../src/onboarding/network-host.ts',()=>({observeHostInternet:(set:any)=>{set('online');return()=>{};}}));
 mock.module('../src/ui/route-activity.tsx',()=>({restoredSignal:(_kind:any,_key:any,value:any)=>createSignal(value),booleanState:(v:any)=>typeof v==='boolean'}));
 let phase='active',listener:(phase:string)=>void=()=>{},prepared=0,stateCalls=0,rejectOld!:(e:unknown)=>void,oldPending=false;
-mock.module('@podjs/framework/watch',()=>({kv:{get(){},set(){}},hasCapability:()=>true,lifecycle:()=>phase,onLifecycleChange:(fn:any)=>{listener=fn;return()=>{};},normalizedRelativeAxisStep:()=>0}));
+mock.module('@podjs/framework/watch',()=>({bindRoundVideoVolume:()=>()=>{},kv:{get(){},set(){}},hasCapability:()=>true,lifecycle:()=>phase,onLifecycleChange:(fn:any)=>{listener=fn;return()=>{};},normalizedRelativeAxisStep:()=>0}));
 const value=(id='active')=>({ok:true,sessionId:id,state:'playing',positionMs:0,durationMs:10000,width:540,height:960,volume:1,hasRenderedFirstFrame:true,sourceGeneration:prepared,presented:true});
 const port:any={prepare:(p:any)=>{prepared++;return {result:Promise.resolve(value(p.sessionId)),cancel(){}};},state:(id:string)=>{stateCalls++;if(stateCalls===1){oldPending=true;return new Promise((_yes,no)=>rejectOld=no);}return Promise.resolve(value(id));},release:async()=>({released:true}),captureFrame:async()=>({available:false})};
 for(const method of ['play','pause','retire','seek','stop','setBounds','setTransform','setVolume','setLoop','promote','transition'])port[method]=async(id:string)=>value(id);

@@ -20,7 +20,7 @@ import {onMemoryTrim} from '@podjs/framework/memory';
 import {playbackFailure} from '../media/playback-failure.ts';
 import {takeVideoResolution,videoOptEnabled,type VideoPlaybackTrace} from '../media/video-opt.ts';
 import {framePreviewPath,frameSource,type DouyinFramePreview} from '../douyin/frame-preview.ts';
-import {kv} from "@podjs/framework/watch";
+import {kv, bindRoundVideoVolume} from "@podjs/framework/watch";
 import {availableLoopModes, nextLoopMode, VideoLoopPreferences, VideoViewingProgress, VideoAutoAdvance, type VideoLoopMode} from "../media/loop-mode.ts";
 import {afterPaint} from '@podjs/framework/render';
 import {renderCheckpoint} from '@podjs/framework/render-checkpoint';
@@ -252,6 +252,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   let transformRunning = false, transformDirty = false, seekRunning = false, desiredSeek = 0;
   // Android converts one physical scroll unit to 15 degrees. RelativeAxis uses millidegrees.
   const crownUnitsPerStep = 3 * 15_000;
+  const [nativeVolume, setNativeVolume] = createSignal(false);
   const [volumePercent, setVolumePercent] = createSignal(0);
   const [volumeMuted, setVolumeMuted] = createSignal(false);
   type VolumeCommand = { source: PlaybackSource; generation: number; revision: number; index: number; max: number; direction: -1 | 1 };
@@ -299,7 +300,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
       crownGuard = { lastEventMs: Number.NEGATIVE_INFINITY };
     }
     if (!volumeDirty) displayVolume(index, max, value.muted === true);
-    if (source === "event" && (moved || muteChanged)) showVolumeOverlay();
+    if (source === "event" && (moved || muteChanged) && !nativeVolume()) showVolumeOverlay();
   }
   const top = () => props.top ?? 0, screenHeight = () => props.height + top();
   const pagerRotation = () => rotation();
@@ -1468,7 +1469,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     volumeTimer = undefined;
     setVolumeVisible(false);
   }
-  const volumeInputReady = () => props.active && !disposed && videoSessionOwner === sessionOwner && ready() && preparedSource === props.source;
+  const volumeInputReady = () => props.active && ready() && !disposed && videoSessionOwner === sessionOwner && preparedSource === props.source;
   const needsVolumeWrite = (index: number, direction: number) => observedAudio &&
     (index !== audioIndex(observedAudio) || direction === 1 && index > 0 && (observedAudio.muted || observedAudio.silenced));
   const submitVolume = (index: number, max: number, direction: -1 | 1) => {
@@ -1579,6 +1580,17 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   const [detailOpen, setDetailOpen] = createSignal(false);
   const slide = createDetailSlide(() => detailViewport().width, setDetailOpen);
   const detailShown = slide.shown;
+  const volumeOverlay = () => nativeVolume() || volumeVisible();
+  createEffect(() => {
+    if (!props.round || !props.active || !workForeground() || props.offset !== 0 ||
+        !props.source.digitalCrownVolume || detailShown() || controlsCoverRoute() ||
+        error() || networkPrompt() || !volumeInputReady()) return;
+    const release = bindRoundVideoVolume(props.source.volumeGuard === true, shown => {
+      if (!shown) hideVolumeOverlay();
+      setNativeVolume(shown);
+    });
+    onCleanup(() => { release(); setNativeVolume(false); });
+  });
   const progressVisible=()=>props.active&&workForeground()&&props.offset===0&&!controlsCoverRoute()&&
     (detailShown()||controlsVisible()&&!error()&&!networkPrompt());
   createEffect(()=>{if(progressVisible())publishState(latestState);});
@@ -1678,7 +1690,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   });
   // Round screens: while the crown capsule shows, control rows in the (rotatable) layer move off it or leave it blank.
   const layerQuarter = () => normalizeRotation(Math.round(displayRotation() / 90) * 90);
-  const avoidRow = (icons: RowIcon[], top: number, height: number) => createMemo(() => props.round && volumeVisible() && controlsVisible() ? avoidVolumeArc(VOLUME_ARC, icons, top, height, -layerQuarter()) : undefined);
+  const avoidRow = (icons: RowIcon[], top: number, height: number) => createMemo(() => props.round && volumeOverlay() && controlsVisible() ? avoidVolumeArc(VOLUME_ARC, icons, top, height, -layerQuarter()) : undefined);
   const topPair = avoidRow([{ left: 79.5, width: 24 }, { left: 129.5, width: 24 }], 16, 24);
   const topTriple = avoidRow([{ left: 57.5, width: 24 }, { left: 104.5, width: 24 }, { left: 151.5, width: 24 }], 18, 24);
   const bottomRow = avoidRow([{ left: 57.5, width: 24 }, { left: 102.5, width: 28 }, { left: 151.5, width: 24 }], 194, 28);
@@ -1735,8 +1747,8 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
       </Show>
       <PlayerButton left={47.5 + dx(bottomRow, 0)} hidden={hidden(bottomRow, 0)} top={186} size={44} icon="rewind" iconSize={24} enabled={props.active && !detailShown() && prepared()} onPress={() => void seekTo(-4000)} onHold={elapsed => void seekTo(seekHoldStep(elapsed, -1))} /><PlayerButton left={91.5 + dx(bottomRow, 1)} hidden={hidden(bottomRow, 1)} top={183} size={50} icon={state()?.state === "playing" ? "pause" : "play"} iconSize={28} enabled={props.active && !detailShown() && prepared()} onPress={() => void toggle()} /><PlayerButton left={141.5 + dx(bottomRow, 2)} hidden={hidden(bottomRow, 2)} top={186} size={44} icon="forward" iconSize={24} enabled={props.active && !detailShown() && prepared()} onPress={() => void seekTo(4000)} onHold={elapsed => void seekTo(seekHoldStep(elapsed, 1))} />
     </View></Show>
-    <Show when={props.active && controlsVisible() && !error() && !networkPrompt() && !detailShown() && !(props.round && volumeVisible())}><PlayerDetailArrow left={uiLeft()} top={uiTop()} scale={uiScale()} rotation={displayRotation()} round={props.round} onOpen={() => { if (canOpenDetail()) slide.open(); }} /></Show>
-    <Show when={volumeVisible() && props.round && !detailShown()}><VolumeArcCapsule width={props.width} height={props.height} percent={volumePercent()} muted={volumeMuted()} /></Show>
+    <Show when={props.active && controlsVisible() && !error() && !networkPrompt() && !detailShown() && !(props.round && volumeOverlay())}><PlayerDetailArrow left={uiLeft()} top={uiTop()} scale={uiScale()} rotation={displayRotation()} round={props.round} onOpen={() => { if (canOpenDetail()) slide.open(); }} /></Show>
+    <Show when={!nativeVolume() && volumeVisible() && props.round && !detailShown()}><VolumeArcCapsule width={props.width} height={props.height} percent={volumePercent()} muted={volumeMuted()} /></Show>
     <Show when={detailShown()}><View class="absolute overflow-hidden" style={{
       insetL: detailViewport().x, insetT: detailViewport().y - top(), width: detailViewport().width,
       height: detailViewport().height, radius: detailViewport().radius,
