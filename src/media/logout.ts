@@ -1,3 +1,4 @@
+import { FAVORITE_FOLDER_KEY } from '../bili/favorites.ts';
 import { clearDouyinBrowserData, type DouyinBrowser, type BrowserDiagnostic } from '../douyin/browser.ts';
 
 export interface LogoutCache { clearBucket(bucket: 'bili-preview' | 'douyin-preload'): Promise<unknown> }
@@ -6,6 +7,8 @@ export interface LogoutCache { clearBucket(bucket: 'bili-preview' | 'douyin-prel
 export async function clearBiliLogoutData(store: { delete(key: string): unknown }, cache: LogoutCache): Promise<void> {
   await store.delete('watchrss.bili.interactions.v1');
   await store.delete('watchrss.bili.playback-progress.v1');
+  // The remembered favorite folder belongs to the signed-out account.
+  await store.delete(FAVORITE_FOLDER_KEY);
   await cache.clearBucket('bili-preview');
 }
 

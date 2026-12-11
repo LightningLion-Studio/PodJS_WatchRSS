@@ -8,6 +8,7 @@ import {restoredSignal,booleanState,stringState} from '../route-activity.tsx';
 import { CommentScreen } from "./CommentScreen.tsx";
 import { BiliDetailController, type DetailState, type DetailTarget } from "../../bili/detail.ts";
 import { BiliFeedBrowser, BiliSearchHistory, favoritePager, historyPager, searchPager, type BrowseState } from "../../bili/browse.ts";
+import { BiliFavoriteFolders, favoriteFolderCount, favoriteFolderId, favoriteFolderTitle, type FavoriteFoldersState } from "../../bili/favorites.ts";
 import {biliShareLink,biliActionTitle,type ShareHandler} from "../../sharing/policy.ts";
 import { Show, createEffect, createMemo, createSignal, mergeProps, onCleanup, onMount, untrack, type Accessor } from "solid-js";
 import { Image, Text, View } from "@pocketjs/framework/components";
@@ -269,22 +270,23 @@ function emptyStateEntry(title: string, subtitle: string, width: number): Scroll
 }
 
 /** Native BiliListScreen: 21sp title + 9sp 下拉刷新 header, BiliFeedCard items 8dp apart, auto load-more near the end. */
-function BiliListPage(props: BiliScreenProps & { title: string; items: ScrollEntry[]; loading: boolean; error?: unknown; canLoadMore?: boolean; onRefresh: () => void; onMore?: () => void }) {
+function BiliListPage(props: BiliScreenProps & { title: string; header?: ScrollEntry; empty?: { title: string; subtitle: string }; footer?: ScrollEntry[]; inputActive?: () => boolean; items: ScrollEntry[]; loading: boolean; error?: unknown; canLoadMore?: boolean; onRefresh: () => void; onMore?: () => void }) {
   const width = () => props.width ?? 233;
   const align = headerAlignment();
   const entries = createMemo<ScrollEntry[]>(() => [
-    { height: 48, render: () => <View class="absolute inset-0">
+    props.header ?? { height: 48, render: () => <View class="absolute inset-0">
       <Text class={align.round ? "absolute left-[0] right-[0] top-[0] text-[21px] leading-[25] text-center text-[#f5f5f5]" : "absolute left-[0] right-[0] top-[0] text-[21px] leading-[25] text-left text-[#f5f5f5]"}>{props.title}</Text>
       <Text class={align.round ? "absolute left-[0] right-[0] top-[31] text-[9px] leading-[17] text-center text-[#b6b6b6]" : "absolute left-[0] right-[0] top-[31] text-[9px] leading-[17] text-left text-[#b6b6b6]"}>下拉刷新</Text>
     </View> },
-    ...(!props.items.length && !props.loading ? [props.error ? emptyStateEntry("加载失败", String(props.error instanceof Error ? props.error.message : props.error), width()) : emptyStateEntry("暂无内容", "稍后再试", width())] : []),
+    ...(!props.items.length && !props.loading ? [props.error ? emptyStateEntry("加载失败", String(props.error instanceof Error ? props.error.message : props.error), width()) : emptyStateEntry(props.empty?.title ?? "暂无内容", props.empty?.subtitle ?? "稍后再试", width())] : []),
+    ...(props.footer ?? []),
     ...props.items,
     ...(props.items.length && props.error ? [messageEntry('加载失败: '+String(props.error),width())] : []),
     ...(props.loading && props.items.length ? [{ height: 21, render: () => <Text class="absolute left-[0] top-[0] text-[17px] leading-[21] text-[#b6b6b6]">加载中...</Text> }] : []),
     { height: 40, render: () => null },
   ]);
   const settled = (_first: number, last: number) => { if (last >= entries().length - 4 && props.canLoadMore && !props.loading && props.items.length) props.onMore?.(); };
-  return <ScrollEntries onRefresh={props.onRefresh} height={props.height} entries={entries()} gap={8} onSettledRange={settled} ref={value => props.ref?.({ scroller: value.scroller, onRootBack: () => false })} />;
+  return <ScrollEntries inputActive={props.inputActive} onRefresh={props.onRefresh} height={props.height} entries={entries()} gap={8} onSettledRange={settled} ref={value => props.ref?.({ scroller: value.scroller, onRootBack: () => false })} />;
 }
 
 function HistoryScreen(props: BiliScreenProps) {
@@ -301,20 +303,102 @@ function WatchLaterScreen(props: BiliScreenProps) {
   return <BiliListPage {...props} title="稍后再看" items={items()} loading={page.loading()} error={page.error()} onRefresh={page.refetch} />;
 }
 
-/** Native FAVORITE list opens the first favorite folder directly. */
-function FavoritesScreen(props: BiliScreenProps) {
- const network=useNetworkRecovery();
-  const folders = asyncData(() => network.run(()=>props.client.favoriteFolders()));
-  const mediaId = createMemo(() => { const first = folders.value()?.[0]; return first ? first.id ?? first.fid : undefined; });
-  return <Show when={mediaId()} keyed fallback={<BiliListPage {...props} title="收藏夹" items={[]} loading={folders.loading()} error={folders.error()} onRefresh={folders.refetch} />}>
-    {id => <FavoriteFolderScreen {...props} route={{ name: "favorite-folder", mediaId: id, title: "收藏夹" }} />}
-  </Show>;
+const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+/** Favorites title row: current folder name (one line, ellipsized) and count; a ▼ marks it as the folder switcher. */
+function favoriteHeaderEntry(title: string, caption: string, width: number, onPress?: () => void): ScrollEntry {
+  const contentWidth = width - 36, arrowGap = 4, arrowWidth = onPress ? measureFor(13)("▼") : 0;
+  const name = measuredLines(title, contentWidth - (onPress ? arrowGap + arrowWidth : 0), measureFor(21), 1)[0] ?? "";
+  const left = headerOffsetX(contentWidth, measureFor(21)(name) + (onPress ? arrowGap + arrowWidth : 0));
+  const align = headerAlignment();
+  return { height: 48, render: () => <View onPress={onPress} focusable={!!onPress} accessibilityRole={onPress ? "button" : "header"} accessibilityLabel={onPress ? `切换收藏夹，当前：${title}` : title} class={onPress ? "absolute inset-0 active:scale-96" : "absolute inset-0"}>
+    <Text style={{ insetL: left }} class="absolute top-[0] text-[21px] leading-[25] text-[#f5f5f5]">{name}</Text>
+    {onPress ? <Text style={{ insetL: left + measureFor(21)(name) + arrowGap }} class="absolute top-[6] text-[13px] leading-[16] text-[#fb7299]">▼</Text> : null}
+    <Text class={align.round ? "absolute left-[0] right-[0] top-[31] text-[9px] leading-[17] text-center text-[#b6b6b6]" : "absolute left-[0] right-[0] top-[31] text-[9px] leading-[17] text-left text-[#b6b6b6]"}>{caption}</Text>
+  </View> };
 }
 
-function FavoriteFolderScreen(props: BiliScreenProps & { route: Extract<BiliRoute, { name: "favorite-folder" }> }) {
+const favoriteCountText = (folder: BiliFavoriteFolder | undefined) => { const count = favoriteFolderCount(folder); return count === undefined ? "" : `${count} 个视频`; };
+
+/** One folder in the switcher: 14sp title (one line), 9sp count; the current folder has the accent outline. */
+function favoriteFolderRow(folder: BiliFavoriteFolder, current: boolean, width: number, onPress: () => void): ScrollEntry {
+  const title = favoriteFolderTitle(folder), textWidth = width - 36 - 24;
+  const name = measuredLines(title, textWidth, measureFor(14), 1)[0] ?? "";
+  const caption = [favoriteCountText(folder), current ? "当前" : ""].filter(Boolean).join(" · ") || "收藏夹";
+  return { height: 52, render: () => <View onPress={onPress} focusable accessibilityRole="button" accessibilityLabel={`${title}${favoriteCountText(folder) ? `，${favoriteCountText(folder)}` : ""}${current ? "，当前收藏夹" : ""}`}
+    class={current ? "absolute inset-0 rounded-[16] bg-[#23272a] border-[#fb7299] border-[1] active:scale-96" : "absolute inset-0 rounded-[16] bg-[#1c1f21] active:scale-96"}>
+    <Text class="absolute left-[12] right-[12] top-[8] h-[18] overflow-hidden text-sm leading-[18] text-[#f5f5f5]">{name}</Text>
+    <Text class={current ? "absolute left-[12] right-[12] top-[28] text-[9px] leading-[17] text-[#fb7299]" : "absolute left-[12] right-[12] top-[28] text-[9px] leading-[17] text-[#b6b6b6]"}>{caption}</Text>
+  </View> };
+}
+
+/** Full-screen folder list over the mounted folder list (crown/scroll friendly on the round face).
+ * Back, 关闭 or tapping the current folder closes it without reloading the current folder. */
+function FavoriteFolderPicker(props: BiliScreenProps & { state: FavoriteFoldersState; onSelect: (mediaId: number) => void; onRetry: () => void; onClose: () => void }) {
+  const entries = createMemo<ScrollEntry[]>(() => {
+    const width = props.width ?? 233, state = props.state;
+    return [
+      { height: 40, render: () => <View class="absolute inset-0">
+        <Text accessibilityRole="header" class="absolute left-[0] right-[0] top-[1] text-[17px] leading-[20] text-center text-[#f5f5f5]">选择收藏夹</Text>
+        <Text class="absolute left-[0] right-[0] top-[22] text-[9px] leading-[17] text-center text-[#b6b6b6]">{state.loading ? "正在刷新…" : `共 ${state.folders.length} 个`}</Text>
+      </View> },
+      ...state.folders.map(folder => { const id = favoriteFolderId(folder)!; return favoriteFolderRow(folder, id === state.selected, width, () => props.onSelect(id)); }),
+      ...(state.error ? [messageEntry(`收藏夹列表加载失败: ${errorText(state.error)}`, width), pillEntry("重试", width, state.loading ? undefined : props.onRetry, 0)] : []),
+      pillEntry("关闭", width, props.onClose, 0),
+      { height: 40, render: () => null },
+    ];
+  });
+  return <ScrollEntries inputActive={() => props.active !== false} height={props.height} entries={entries()} gap={8} ref={value => props.ref?.({ scroller: value.scroller, onRootBack: () => { props.onClose(); return true; } })} />;
+}
+
+/** Native FAVORITE list opens a folder directly: the folder remembered for this account, else the first.
+ * The title row switches folders when the account has more than one. */
+function FavoritesScreen(props: BiliScreenProps) {
+  const network = useNetworkRecovery();
+  const [state, setState] = createSignal<FavoriteFoldersState>({ folders: [], loading: true, loaded: false });
+  const folders = new BiliFavoriteFolders({ getSession: () => props.client.getSession(), favoriteFolders: () => network.run(() => props.client.favoriteFolders()) }, kv, value => setState(() => value));
+  onMount(() => void folders.load());
+  onCleanup(() => folders.dispose());
+  useCachedNetworkContent(() => state().folders.length > 0);
+  const [picking, setPicking] = createSignal(false);
+  const mediaId = createMemo(() => state().selected);
+  const current = createMemo(() => state().folders.find(folder => favoriteFolderId(folder) === mediaId()));
+  const switchable = createMemo(() => state().folders.length > 1);
+  // The folder list stays mounted under the switcher, so closing it keeps loaded pages and the scroll position.
+  // Back closes the switcher before it leaves the page; the list's scroller is handed back on close.
+  let listHandle: BiliScreenRef | undefined;
+  const close = () => { if (!picking()) return false; setPicking(false); if (listHandle) props.ref?.({ ...listHandle, onRootBack: close }); return true; };
+  const listRef = (value: BiliScreenRef) => { listHandle = value; if (!picking()) props.ref?.({ ...value, onRootBack: close }); };
+  const select = (id: number) => { if (folders.select(id)) close(); };
+  const listActive = () => props.active !== false && !picking();
+  const width = () => props.width ?? 233;
+  const header = createMemo(() => {
+    const folder = current(), count = favoriteCountText(folder);
+    return favoriteHeaderEntry(favoriteFolderTitle(folder), [count, switchable() ? "点按切换" : "下拉刷新"].filter(Boolean).join(" · "), width(), switchable() ? () => setPicking(true) : undefined);
+  });
+  const noFolder = createMemo<{ header: ScrollEntry; empty?: { title: string; subtitle: string }; footer: ScrollEntry[] }>(() => {
+    const value = state();
+    if (value.error && !value.folders.length) return { header: favoriteHeaderEntry("收藏夹", "下拉刷新", width()), footer: [pillEntry("重试", width(), value.loading ? undefined : () => void folders.load(), 0)] };
+    return { header: favoriteHeaderEntry("收藏夹", value.loading || !value.loaded ? "加载中..." : "下拉刷新", width()), empty: { title: "暂无收藏夹", subtitle: "在手机端创建收藏夹后下拉刷新" }, footer: [] };
+  });
+  return <>
+    <Show when={mediaId()} keyed fallback={<BiliListPage {...props} ref={listRef} inputActive={listActive} title="收藏夹" header={noFolder().header} empty={noFolder().empty} footer={noFolder().footer} items={[]} loading={state().loading || (!state().loaded && !state().error)} error={state().folders.length ? undefined : state().error} onRefresh={() => void folders.load()} />}>
+      {id => <FavoriteFolderScreen {...props} ref={listRef} inputActive={listActive} route={{ name: "favorite-folder", mediaId: id, title: favoriteFolderTitle(current()) }} header={header()}
+        empty={{ title: "收藏夹为空", subtitle: switchable() ? "点按标题切换其他收藏夹" : "下拉刷新" }} onRefreshFolders={() => void folders.load()} />}
+    </Show>
+    <Show when={picking()}>
+      <View class="absolute inset-0 bg-[#000000]">
+        <FavoriteFolderPicker {...props} state={state()} onSelect={select} onRetry={() => void folders.load()} onClose={() => void close()} />
+      </View>
+    </Show>
+  </>;
+}
+
+function FavoriteFolderScreen(props: BiliScreenProps & { route: Extract<BiliRoute, { name: "favorite-folder" }>; header?: ScrollEntry; empty?: { title: string; subtitle: string }; inputActive?: () => boolean; onRefreshFolders?: () => void }) {
   const page = pagedData<BiliItem>(() => props.route.mediaId, changed => favoritePager(props.client, props.route.mediaId, changed));
   const items = createMemo(() => page.state().items.map(item => listVideoEntry(item, listSummary(item.owner?.name, item.duration), props.width ?? 233, () => props.onNavigate({ name: "detail", aid: item.aid, bvid: item.bvid, cid: item.cid }))));
-  return <BiliListPage {...props} title={props.route.title || "收藏夹"} items={items()} loading={page.state().loading} error={page.state().error} canLoadMore={page.state().canLoadMore} onRefresh={page.refetch} onMore={page.more} />;
+  const refresh = () => { props.onRefreshFolders?.(); page.refetch(); };
+  return <BiliListPage {...props} title={props.route.title || "收藏夹"} header={props.header} empty={props.empty} inputActive={props.inputActive} items={items()} loading={page.state().loading} error={page.state().error} canLoadMore={page.state().canLoadMore} onRefresh={refresh} onMore={page.more} />;
 }
 
 function LoginScreen(props: BiliScreenProps) {

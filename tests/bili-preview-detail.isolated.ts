@@ -19,7 +19,8 @@ mock.module('@pocketjs/framework/renderer', () => ({ createComponent, mergeProps
 mock.module('@pocketjs/framework/components', () => ({ FocusScope: element, View: element, Text: element, Image: element }));
 let descriptionMeasures=0;
 mock.module('@pocketjs/framework/host', () => ({ getOps: () => ({ measureText: (text: string) => { if (text.includes('界')) descriptionMeasures++; return text.length * 7; } }) }));
-mock.module('@podjs/framework/watch', () => ({ kv: { get: () => undefined, set() {} } }));
+const realWatch = await import('@podjs/framework/watch');
+mock.module('@podjs/framework/watch', () => ({ ...realWatch, getDisplayMetrics: () => ({ shape: 'round', logicalWidth: 233, logicalHeight: 233, physicalWidth: 466, physicalHeight: 466 }), kv: { get: () => undefined, set() {} } }));
 mock.module('@podjs/framework/services', () => ({ delay: () => ({ result: Promise.resolve(), cancel() {} }), hostOperation: () => ({ result: Promise.resolve(), cancel() {} }) }));
 mock.module('../src/ui/ScrollEntries.tsx', () => ({ ScrollEntries: (props: any) => element({ get children() { return props.entries.map((entry: any) => entry.render()); } }) }));
 let rss: any;
