@@ -857,7 +857,7 @@ function mountVolumePlayer(startVolumeLimit?: number | null) {
  });
  return {
   next: () => setSource({ ...source(), url: 'https://fixture/volume/b', title: 'B' }),
-  crown: (step: number) => handle.onCrown(step),
+  crown: (step: number) => handle.onCrown(step * 15_000),
   render: () => nodes(root),
   press: (label: string, scope: unknown = root) => {
    const buttons = nodes(scope).filter(node => node.props.onPress);
@@ -883,7 +883,7 @@ for (const transition of ['next video', 'weak-network retry']) {
    });
   };
   try {
-   const firstTarget = .2 - 1 / 45;
+   const firstTarget = 2 / 15;
    for (let step = 0; step < 10; step++) f.crown(-1);
    expect(writes).toEqual([firstTarget]);
    if (transition === 'weak-network retry') {
@@ -946,7 +946,7 @@ test('cold video ignores crown and detail steppers until it knows the system vol
   await flush();
   f.press('PlayerDetail-volume-plus', detail);
   await flush();
-  expect(writes).toEqual([0, 1 / 15]);
+  expect(writes).toEqual([1 / 15]);
  } finally {
   heldPrepare = undefined;
   video.setVolume = original; video.play = originalPlay; Date.now = now;
@@ -1005,8 +1005,8 @@ test('DYSILENT all platforms opt in and crown carries explicit up/down intent',a
   try{
    createRoot(stop=>{stops.push(stop);return VideoPlayerScreen({source:{platform,url:'local-complete.mp4',title:'local',digitalCrownVolume:true,resumePositionMs:100},width:233,height:233,active:true,offset:0,round:true,ref:v=>handle=v});});
    await flush();expect(prepares.at(-1).respectSilentMode).toBe(true);
-   expect(handle.onCrown(1)).toBe(true);await flush();expect(calls.at(-1)[1]).toBe(1);
-   expect(handle.onCrown(-1)).toBe(true);await flush();expect(calls.at(-1)[1]).toBe(-1);
+   expect(handle.onCrown(45_000)).toBe(true);await flush();expect(calls.at(-1)[1]).toBe(1);
+   expect(handle.onCrown(-45_000)).toBe(true);await flush();expect(calls.at(-1)[1]).toBe(-1);
   }finally{stops.pop()!();video.setVolume=previous;}
  }
 });

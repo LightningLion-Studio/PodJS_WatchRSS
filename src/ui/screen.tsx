@@ -1664,18 +1664,18 @@ export default function WatchRSS(props: {
     motion.release(0, Date.now(), false, true);
     return true;
   });
-  const removeAxis = onAxisDelta(RelativeAxis.Primary, (delta: number) => {
+  const removeAxis = onAxisDelta(RelativeAxis.Primary, (millidegrees: number) => {
     if (warningShown()) return;
     if (disclosurePending()) {
       const list = effectivePage() === "home" ? homeDisclosureList : effectiveCurrent().disclosureList;
-      list?.scroller.scrollBy((delta * rowHeight) / (12 * RelativeAxisUnits.PerDegree), {durMs:120});
+      list?.scroller.scrollBy((millidegrees * rowHeight) / (12 * RelativeAxisUnits.PerDegree), {durMs:120});
       return;
     }
     if (effectivePage() === "home" && homeNoticeVisible()) return;
-    if (motion.phase === "idle" && !effectiveCurrent().player?.onCrown(delta)) {
+    if (motion.phase === "idle" && !effectiveCurrent().player?.onCrown(millidegrees)) {
       if (effectiveCurrent().page === "reader") effectiveCurrent().reader?.manualScroll();
       effectiveCurrent().list?.scroller.scrollBy(
-        (delta * rowHeight) / (12 * RelativeAxisUnits.PerDegree),
+        (millidegrees * rowHeight) / (12 * RelativeAxisUnits.PerDegree),
         { durMs: 120 },
       );
     }

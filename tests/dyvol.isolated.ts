@@ -29,9 +29,9 @@ test('slow player detents survive quantized native replies and intervening nativ
  let handle:any;
  createRoot(stop=>{dispose=stop;VideoPlayerScreen({source:{url:'https://fixture.invalid/video',title:'fixture',startVolumeLimit:null,digitalCrownVolume:true},width:233,height:233,offset:0,round:true,active:true,ref:value=>handle=value});});
  await flush();expect(prepared).toBe(1);expect(actual).toBe(.5);expect(writes).toEqual([]);
- for(let i=0;i<3;i++){tick+=1000;expect(handle.onCrown(1)).toBe(true);await flush();jankStateChanged(value());await flush();}
- expect(writes).toHaveLength(3);expect(writes[0]).toBeCloseTo(.5+1/48);expect(writes[2]).toBeCloseTo(.5+1/16);expect(actual).toBe(.5625);
- actual=.25;audioChanged(value());await flush();handle.onCrown(1);await flush();expect(writes.at(-1)).toBeCloseTo(.25+1/48);
+ for(let i=0;i<3;i++){tick+=1000;expect(handle.onCrown(15_000)).toBe(true);await flush();jankStateChanged(value());await flush();}
+ expect(writes).toEqual([9/16]);expect(actual).toBe(.5625);
+ actual=.25;audioChanged(value());await flush();handle.onCrown(45_000);await flush();expect(writes.at(-1)).toBe(5/16);
 });
 
 const text=(v:any):string=>typeof v==='function'?text(v()):Array.isArray(v)?v.map(text).join(''):String(v??'');
@@ -53,7 +53,7 @@ test('20 separated crown detents preserve fractions and each changes at most one
  await flush();actual=4/16;audioChanged(value());await flush();
  for(const direction of [1,-1]){
   const start=actual;
-  for(let i=0;i<10;i++){tick+=1000;const previous=actual;handle.onCrown(direction*(i%2?1000:1));await flush();expect(Math.abs(actual-previous)*16).toBeLessThanOrEqual(1);jankStateChanged(value());await flush();}
+  for(let i=0;i<10;i++){tick+=1000;const previous=actual;handle.onCrown(direction*15_000);await flush();expect(Math.abs(actual-previous)*16).toBeLessThanOrEqual(1);jankStateChanged(value());await flush();}
   expect(actual).toBeCloseTo(start+direction*3/16);
  }
  expect(actual).toBe(4/16);

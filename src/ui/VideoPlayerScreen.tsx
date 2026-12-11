@@ -35,7 +35,7 @@ import { createGesture } from "@pocketjs/framework/gesture";
 import { getOps } from "@pocketjs/framework/host";
 import { hitNode, pressNode } from "@pocketjs/framework/input";
 import { onFrame } from "@pocketjs/framework/lifecycle";
-import { hasCapability, lifecycle, onLifecycleChange, normalizedRelativeAxisStep } from "@podjs/framework/watch";
+import { hasCapability, lifecycle, onLifecycleChange } from "@podjs/framework/watch";
 import * as videoServices from '@podjs/framework/services';
 import { video, onVideoStateChanged, onVideoAudioChanged, onVideoFirstFrame, delay, type HostOperation, type VideoPrepare, type VideoBounds, type VideoState } from "@podjs/framework/services";
 import { formatPlayerTime, systemVolumePercent, holdStepCount, guardedCrownVolume, nextScaleMode, playerPanRange, progressWidth, seekHoldStep, type CrownVolumeGuardState, type PlayerScaleMode } from "./video-player.ts";
@@ -111,7 +111,8 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   type Snapshot = ExtendedVideoState | null;
   let latestState: Snapshot = null;
   const [state, publishState] = createSignal<Snapshot>(null), [error, setError] = createSignal("");
-  const setState = (value: Snapshot | ((previous: Snapshot) => Snapshot)) => {
+  const setState = (value: Snapshot | ((previous: Snapshot) => Snapshot), includesAudio = true) => {
+    if (includesAudio && value && typeof value !== "function") observeVolume(value);
     latestState = typeof value === 'function' ? value(latestState) : value;
     publishState(latestState);
   };
@@ -249,22 +250,53 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   // Only the tween keeps an unwrapped angle. Every consumer sees the same turn.
   let rotationFrom = 0, rotationTo = 0, rotationFrameAngle = 0, rotationStarted = 0;
   let transformRunning = false, transformDirty = false, seekRunning = false, desiredSeek = 0;
-  type VolumeCommand = { source: PlaybackSource; generation: number; target: number; direction: -1 | 1 };
-  let volumeDirty: VolumeCommand | undefined, volumeRunningGeneration: number | undefined;
-  let virtualVolume: number | undefined, observedVolume: number | undefined;
+  // Android converts one physical scroll unit to 15 degrees. RelativeAxis uses millidegrees.
+  const crownUnitsPerStep = 3 * 15_000;
+  const [volumePercent, setVolumePercent] = createSignal(0);
+  const [volumeMuted, setVolumeMuted] = createSignal(false);
+  type VolumeCommand = { source: PlaybackSource; generation: number; revision: number; index: number; max: number; direction: -1 | 1 };
+  let volumeDirty: VolumeCommand | undefined, volumeInFlight: VolumeCommand | undefined;
+  let observedAudio: VideoState | undefined, audioRevision = 0;
+  let crownPosition = 0;
   let crownGuard: CrownVolumeGuardState = { lastEventMs: Number.NEGATIVE_INFINITY };
   const advanceGeneration = () => {
-    volumeDirty = undefined;
-    virtualVolume = observedVolume = undefined;
+    volumeDirty = observedAudio = undefined;
+    crownPosition = 0;
     crownGuard = { lastEventMs: Number.NEGATIVE_INFINITY };
+    setVolumePercent(0);
+    setVolumeMuted(false);
     return ++generation;
   };
   const ownsGeneration = (own: number) => !disposed && own === generation && videoSessionOwner === sessionOwner;
-  const observeVolume = (volume: number | undefined) => {
-    if (volume === observedVolume || volumeRunningGeneration === generation || volumeDirty?.generation === generation) return;
-    virtualVolume = observedVolume = volume;
-    crownGuard = { lastEventMs: Number.NEGATIVE_INFINITY };
+  const audioMax = (value: VideoState) => Math.max(1, value.volumeMax ?? 15);
+  const audioIndex = (value: VideoState) => value.volumeIndex ?? Math.round(value.volume * audioMax(value));
+  const displayVolume = (index: number, max: number, muted: boolean) => {
+    setVolumePercent(systemVolumePercent(index, max));
+    setVolumeMuted(muted);
   };
+  function observeVolume(value: VideoState, source: "state" | "event" | "reply" = "state") {
+    if (!Number.isFinite(value.volumeIndex ?? value.volume)) return;
+    const index = audioIndex(value), max = audioMax(value), previous = observedAudio;
+    const moved = !previous || index !== audioIndex(previous) || max !== audioMax(previous);
+    const pending = volumeInFlight?.generation === generation ? volumeInFlight : undefined;
+    if (source === "state" && (pending || volumeDirty)) return;
+    const muteChanged = previous?.muted !== value.muted, silenceChanged = previous?.silenced !== value.silenced;
+    observedAudio = value;
+    if (source !== "reply" && !moved && !muteChanged && !silenceChanged) return;
+    const outstanding = pending ?? volumeDirty;
+    const external = source === "event" && outstanding && (index !== outstanding.index || max !== outstanding.max ||
+      outstanding.direction === 1 && (muteChanged && value.muted || silenceChanged && value.silenced));
+    if (external) {
+      ++audioRevision; // An older setVolume reply must not undo an external change.
+      volumeDirty = undefined;
+    }
+    if (moved && source !== "reply" && (!pending || external) && !volumeDirty) {
+      crownPosition = index * crownUnitsPerStep;
+      crownGuard = { lastEventMs: Number.NEGATIVE_INFINITY };
+    }
+    if (!volumeDirty) displayVolume(index, max, value.muted === true);
+    if (source === "event" && (moved || muteChanged)) showVolumeOverlay();
+  }
   const top = () => props.top ?? 0, screenHeight = () => props.height + top();
   const pagerRotation = () => rotation();
   const pagerLength = () => pagerRotation() % 180 === 0 ? props.height : props.width;
@@ -301,11 +333,8 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   onCleanup(onVideoAudioChanged(value=>{
     if(disposed||!props.active||!ready()||preparedSource!==props.source||videoSessionOwner!==sessionOwner)return;
     if(usingSessions()?!value.sessionId||!sessionPool!.ownsActiveSession(value.sessionId):!!value.sessionId)return;
-    const previous=state();
-    if(!previous||previous.sourceGeneration!==value.sourceGeneration)return;
-    if(value.volumeIndex!==previous.volumeIndex||value.volumeMax!==previous.volumeMax||value.muted!==previous.muted)showVolumeOverlay();
-    setState(previous=>({...previous,...value}));
-    observeVolume(value.volume);
+    if(!latestState||latestState.sourceGeneration!==value.sourceGeneration)return;
+    observeVolume(value, "event");
   }));
   let captured:{source:PlaybackSource;native:number;session?:string;position:number}|undefined;
   function captureFrame(leaving=false) {
@@ -456,17 +485,16 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   };
 
   // Native calls run in order, so the surface stays transparent from prepare until its first frame; only the JS poster needs telling.
-  const observeState=(next:ExtendedVideoState)=>{
+  const observeState=(next:ExtendedVideoState, compact=false)=>{
     if(next.state==='error'){
       if(lastPlaybackState!=='error'){failed({code:next.errorCode});recoverPlaybackFailure({code:next.errorCode,mirrorIndex:next.mirrorIndex});}
       lastPlaybackState='error';return;
     }
     const previous=state(),firstObserved=liveFrame(next)&&!liveFrame(previous);
-    setState(next);
+    setState(next, !compact);
     if(next.state==='playing'&&next.hasRenderedFirstFrame)networkRetriedSource=undefined;
     if(!previous||firstObserved||next.state!==previous.state||next.isBuffering!==previous.isBuffering||next.hasCachedFirstFrame!==previous.hasCachedFirstFrame)network.refreshUsable();
     if(next.hasRenderedFirstFrame||next.hasCachedFirstFrame){setFirstFrame(true);if(firstObserved)captureFrame();}
-    observeVolume(next.volume);
     recordProgress(next);
   };
   // Coalesce prepare events without publishing transient READY/volume/size
@@ -489,7 +517,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     const waitingForFrame=!firstFrame()&&(next.hasRenderedFirstFrame||next.hasCachedFirstFrame||
       (next.bufferedMs===0&&next.networkStalled===true)!==(previous.bufferedMs===0&&previous.networkStalled===true));
     if(progressVisible()||waitingForFrame||previous.state==='error'){
-      observeState(next);
+      observeState(next,true);
     }else{
       // History, recovery and diagnostics still consume every native sample.
       // Only the timeline needs to publish the new clock to render effects.
@@ -587,7 +615,6 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
       if (!isCurrent()) return;
       appLogger.i('VideoPlayer', `ready durationMs=${prepared.durationMs}`);
       resumeAfterLifecycle = false;
-      observeVolume(prepared.volume);
       setReady(true);
       if (prepared.hasRenderedFirstFrame || prepared.hasCachedFirstFrame) setFirstFrame(true);
       setState(prepared);
@@ -1096,7 +1123,6 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
             // A native frame event can beat the cached promotion reply.
             const observed=state();
             const frame=observed?.sourceGeneration===next.sourceGeneration&&observed?.hasRenderedFirstFrame?observed:next;
-            observeVolume(frame.volume);
             setState(frame);setFirstFrame(frame.hasRenderedFirstFrame===true||frame.hasCachedFirstFrame===true);setReady(true);
             let painted:HostOperation<unknown>;
             try{painted=afterPaint();}catch{painted=delay(100);}
@@ -1162,7 +1188,6 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
           promoted.state = await (canAutoplay && !pauseForOverlay() && !networkPrompt() ? media.play() : media.state());
           if (!isCurrent()) return;
         }
-        observeVolume(promoted.state.volume);
         // Install ownership BEFORE publishing the reactive source. Publication
         // must not schedule another prepare/release of the surface on screen.
         let publication:Promise<boolean>|undefined;
@@ -1238,7 +1263,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     prepareOp?.cancel();
     pollTimer?.cancel();
     tapTimer?.cancel();
-    volumeTimer?.cancel();
+    hideVolumeOverlay();
     recoveryDeadline.cancel();
     forwardTarget = undefined;
     clearDrag();
@@ -1386,6 +1411,15 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     onDown: () => { panVelocity = 0; }, onPanStart: () => { panningStart = pan(); }, onPanMove: contact => { const r = range(); setPan(Math.max(-r.range, Math.min(r.range, panningStart + contact.dx))); void requestTransform(); }, onPanEnd: contact => { panVelocity = contact.vx; panFrameAt = Date.now();setMotion(true); props.onPanStateChange?.(pan(), range().range); }
   },displayRotation,playerViewport));
   const spinnerVisible=()=>props.active&&workForeground()&&!props.onReload&&!error()&&!networkPrompt()&&(props.source.platform==='douyin'&&props.source.immersive?(frameOverdue()||spinnerDue()&&state()?.bufferedMs===0&&state()?.networkStalled===true)&&(!firstFrame()||handoff())&&(!dragAxis()||handoff()):!state()||state()?.state==='buffering'||state()?.buffered===false||state()?.isBuffering===true);
+  function benchmarkAudio() {
+    const value = observedAudio;
+    return {
+      ...(value?.volumeIndex!==undefined?{system_index:value.volumeIndex,system_max:value.volumeMax,
+        system_muted:value.muted===true,ringer_mode:value.ringerMode??'unknown',silenced:value.silenced===true}:{}),
+      ...(value?.appliedVolume!==undefined?{audio_gain_milli:Math.round(value.appliedVolume*1000)}:{}),
+      ...(value?.audioTrackSelected!==undefined?{audio_track:value.audioTrackSelected}:{}),
+    };
+  }
   function reportVisibility(){
     if(!renderDiagnostics)return;
     const value=state(),active=props.active,offset=props.offset,fault=error(),prompt=networkPrompt();
@@ -1394,10 +1428,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     lastBenchmarkHeartbeat=now;
     const reason=offset!==0?'route_offset':lifecycle()!=='active'?'lifecycle':fault?'player_error':prompt?'network_prompt':'ready';
     benchmark.begin('player_visible',{
-      ...(value?.volumeIndex!==undefined?{system_index:value.volumeIndex,system_max:value.volumeMax,
-        system_muted:value.muted===true,ringer_mode:value.ringerMode??'unknown',silenced:value.silenced===true}:{}),
-      ...(value?.appliedVolume!==undefined?{audio_gain_milli:Math.round(value.appliedVolume*1000)}:{}),
-      ...(value?.audioTrackSelected!==undefined?{audio_track:value.audioTrackSelected}:{}),
+      ...benchmarkAudio(),
       state:reason==='ready'?'present':'absent',visibility_reason:reason,player_state:closedPlayerState(value?.state),
       has_frame:value?.hasRenderedFirstFrame===true,offset_abs_milli:Math.min(1000000000,Math.round(Math.abs(offset)*1000)),
     });
@@ -1412,72 +1443,90 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   });
   createEffect(()=>{const observed=firstFrame()&&!handoff(),value=state();frameWait.observe(observed);setSpinnerDue(frameWait.visible()&&value?.bufferedMs===0&&value?.networkStalled===true);if(observed||frameWait.visible())return;const timer=delay(1000);void timer.result.then(()=>{publishPreparationBuffer();setSpinnerDue(frameWait.visible()&&state()?.bufferedMs===0&&state()?.networkStalled===true);}).catch(()=>{});onCleanup(()=>timer.cancel());});
   createEffect(()=>{if(!props.active||!workForeground()||!motion())return;onFrame(() => { const now = Date.now(); animationDiagnostics.frame(now);animationDiagnostics.end('scale'); if (panVelocity !== 0) { const elapsed = Math.min(50, Math.max(0, now - panFrameAt)), r = range(), next = Math.max(-r.range, Math.min(r.range, pan() + panVelocity * elapsed / 1000)); setPan(next); panVelocity *= Math.exp(-5 * elapsed / 1000); if (Math.abs(panVelocity) < 5 || next === -r.range || next === r.range) panVelocity = 0; panFrameAt = now; void requestTransform(); } if (!rotationStarted) {if(!panVelocity)setMotion(false);return;} const elapsed = now - rotationStarted, t = Math.min(1, elapsed / 300), eased = 1 - Math.pow(1 - t, 3); if (t >= 1) { finishRotation(); if (!panVelocity) setMotion(false); } else { rotationFrameAngle = rotationFrom + (rotationTo - rotationFrom) * eased; setDisplayRotation(normalizeRotation(rotationFrameAngle)); } void requestTransform(); });});
-  const showVolumeOverlay = () => {
-    setVolumeVisible(true);volumeTimer?.cancel();volumeTimer=delay(900);
-    void volumeTimer.result.then(()=>setVolumeVisible(false)).catch(()=>{});
-  };
-  const [optimisticVolume, setOptimisticVolume] = createSignal<{ target: number; muted: boolean } | undefined>(undefined);
-  const CROWN_VOLUME_TICKS_PER_STEP = 3;
-  let crownTickDirection: -1 | 1 | 0 = 0;
-  let crownTickCount = 0;
-  let crownTickAt = 0;
+  let volumeHideDeadline = 0;
+  function armVolumeTimer(ms: number) {
+    const timer = volumeTimer = delay(ms);
+    void timer.result.then(() => {
+      if (volumeTimer !== timer) return;
+      volumeTimer = undefined;
+      const remaining = volumeHideDeadline - Date.now();
+      if (remaining > 0) armVolumeTimer(remaining);
+      else setVolumeVisible(false);
+    }).catch(() => {});
+  }
+  function showVolumeOverlay() {
+    volumeHideDeadline = Date.now() + 900;
+    setVolumeVisible(true);
+    if (!volumeTimer) armVolumeTimer(900);
+  }
+  function hideVolumeOverlay() {
+    volumeTimer?.cancel();
+    volumeTimer = undefined;
+    setVolumeVisible(false);
+  }
   const volumeInputReady = () => props.active && !disposed && videoSessionOwner === sessionOwner && ready() && preparedSource === props.source;
-  const submitVolume = async (command: VolumeCommand) => {
-    virtualVolume = command.target;
-    setOptimisticVolume({ target: command.target, muted: command.target <= 0 });
-    volumeDirty = command;
-    if (volumeRunningGeneration !== undefined) return;
-
-    // Only dispatch the explicit command still queued after the previous reply.
+  const needsVolumeWrite = (index: number, direction: number) => observedAudio &&
+    (index !== audioIndex(observedAudio) || direction === 1 && index > 0 && (observedAudio.muted || observedAudio.silenced));
+  const submitVolume = (index: number, max: number, direction: -1 | 1) => {
+    const pending = volumeDirty ?? (volumeInFlight?.generation === generation && volumeInFlight.revision === audioRevision ? volumeInFlight : undefined);
+    if (pending?.index === index && pending.max === max &&
+      (pending.direction === direction || !needsVolumeWrite(index, direction))) return;
+    if (!pending && !needsVolumeWrite(index, direction)) return;
+    displayVolume(index, max, index === 0);
+    volumeDirty = { source: props.source, generation, revision: audioRevision, index, max, direction };
+    if (!volumeInFlight) void flushVolume();
+  };
+  async function flushVolume() {
     while (volumeDirty) {
-      const pending = volumeDirty;
+      const command = volumeDirty;
       volumeDirty = undefined;
-      const isCurrent = () => props.active && ownsGeneration(pending.generation) && pending.source === props.source;
-      if (!isCurrent()) { setOptimisticVolume(undefined); continue; }
-      volumeRunningGeneration = pending.generation;
+      const isCurrent = () => props.active && ownsGeneration(command.generation) && command.source === props.source;
+      if (!isCurrent() || !needsVolumeWrite(command.index, command.direction)) continue;
+      volumeInFlight = command;
       try {
-        const next = await media.setVolume(pending.target, pending.direction);
-        if (!isCurrent()) { setOptimisticVolume(undefined); continue; }
-        observedVolume = next.volume;
-        if (!volumeDirty) {
-          setOptimisticVolume(undefined);
-          setState(previous => previous ? { ...previous, volume: next.volume, volumeMax: next.volumeMax,
-            volumeIndex: next.volumeIndex, muted: next.muted, appliedVolume: next.appliedVolume, ringerMode: next.ringerMode, silenced: next.silenced } : previous);
+        const next = await media.setVolume(command.index / command.max, command.direction);
+        if (isCurrent() && command.revision === audioRevision) {
+          observeVolume(next, "reply");
+          if (!volumeDirty && (audioIndex(next) !== command.index || audioMax(next) !== command.max)) {
+            crownPosition = audioIndex(next) * crownUnitsPerStep;
+          }
         }
       } catch (value) {
-        setOptimisticVolume(undefined);
-        if (isCurrent()) failed(value);
+        if (isCurrent() && command.revision === audioRevision) {
+          if (!volumeDirty && observedAudio) {
+            const index = audioIndex(observedAudio);
+            crownPosition = index * crownUnitsPerStep;
+            displayVolume(index, audioMax(observedAudio), observedAudio.muted === true);
+          }
+          failed(value);
+        }
       } finally {
-        volumeRunningGeneration = undefined;
+        volumeInFlight = undefined;
       }
     }
-  };
-  const crownVolume = (direction: -1 | 1) => {
-    const current = virtualVolume;
-    if (current === undefined || !volumeInputReady()) return;
-    const now = Date.now();
-    if (direction !== crownTickDirection || now - crownTickAt > 600) {
-      crownTickDirection = direction;
-      crownTickCount = 0;
-    }
-    crownTickAt = now;
-    crownTickCount += 1;
-    if (crownTickCount < CROWN_VOLUME_TICKS_PER_STEP) return;
-    crownTickCount = 0;
-    const maxSteps = Math.max(1, state()?.volumeMax ?? 15);
-    const guarded = guardedCrownVolume(current, direction / maxSteps, maxSteps, props.source.volumeGuard === true, crownGuard, now);
+  }
+  const crownVolume = (delta: number) => {
+    if (!Number.isFinite(delta) || !delta || !observedAudio || !volumeInputReady()) return;
+    const max = audioMax(observedAudio), range = max * crownUnitsPerStep;
+    const guarded = guardedCrownVolume(crownPosition / range, delta / range, max, props.source.volumeGuard === true, crownGuard, Date.now());
     crownGuard = guarded.state;
-    void submitVolume({ source: props.source, generation, target: guarded.volume, direction });
+    // Keep the remainder in integer axis units even after a quantized native reply.
+    crownPosition = Math.round(guarded.volume * range);
+    submitVolume(Math.round(crownPosition / crownUnitsPerStep), max, delta > 0 ? 1 : -1);
   };
-  const adjustVolume = (delta: number) => { const direction = normalizedRelativeAxisStep(delta); if (!props.active || !props.source.digitalCrownVolume || direction === 0) return false; crownVolume(direction); showVolumeOverlay(); return true; };
-  // Detail panel steppers use whole system volume steps.
+  const adjustVolume = (delta: number) => {
+    if (!props.active || !props.source.digitalCrownVolume || !Number.isFinite(delta) || !delta) return false;
+    crownVolume(delta);
+    showVolumeOverlay();
+    return true;
+  };
   const stepVolume = (steps: number) => {
-    const current = virtualVolume;
-    if (current === undefined || !steps || !volumeInputReady()) return;
-    const maxSteps = Math.max(1, state()?.volumeMax ?? 15);
+    if (!observedAudio || !steps || !volumeInputReady()) return;
+    const max = audioMax(observedAudio);
     crownGuard = { lastEventMs: Number.NEGATIVE_INFINITY };
-    const target = Math.max(0, Math.min(maxSteps, Math.round(current * maxSteps) + steps)) / maxSteps;
-    void submitVolume({ source: props.source, generation, target, direction: steps > 0 ? 1 : -1 });
+    const index = Math.max(0, Math.min(max, Math.round(crownPosition / crownUnitsPerStep) + steps));
+    crownPosition = index * crownUnitsPerStep;
+    submitVolume(index, max, steps > 0 ? 1 : -1);
   };
   // Playback speed (hosts that report state.speed). The chosen speed follows page changes
   // and re-prepares: a state that disagrees is corrected once per source generation.
@@ -1619,7 +1668,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     prepareOp?.cancel();
     pollTimer?.cancel();
     tapTimer?.cancel();
-    volumeTimer?.cancel();
+    hideVolumeOverlay();
     startupWorkTimer?.cancel();
     releaseOwnedPlayback();
   });
@@ -1632,12 +1681,6 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   const dx = (row: () => { dx: number[] } | undefined, i: number) => row()?.dx[i] ?? 0, hidden = (row: () => { hidden: boolean[] } | undefined, i: number) => row()?.hidden[i] ?? false;
   const portraitVideo = createMemo(() => { const w = state()?.width ?? props.source.videoWidth ?? 0, h = state()?.height ?? props.source.videoHeight ?? 0; return w > 0 && h > 0 ? h > w : props.source.platform === "douyin"; });
   const detailCover = createMemo(() => props.source.posterUrl ? { url: props.source.posterUrl, bucket: props.source.platform === "bili" ? "bili-preview" as const : undefined, portrait: portraitVideo() } : undefined, undefined, { equals: (a, b) => a?.url === b?.url && a?.portrait === b?.portrait && a?.bucket === b?.bucket });
-  const volumePercent = () => {
-    const opt = optimisticVolume(), maxSteps = Math.max(1, state()?.volumeMax ?? 15);
-    if (opt !== undefined) return systemVolumePercent(Math.round(opt.target * maxSteps), maxSteps);
-    return systemVolumePercent(state()?.volumeIndex ?? Math.round((state()?.volume??0)*(state()?.volumeMax??1)),state()?.volumeMax??1);
-  };
-  const volumeMuted = () => optimisticVolume()?.muted ?? (state()?.muted === true);
   const uiScale = () => Math.min(props.width / 233, props.height / 233), uiLeft = () => (props.width - 233) / 2, uiTop = () => (props.height - 233) / 2;
   const errorWidth=()=>Math.max(170,props.width-62);
   const errorLines=createMemo(()=>measuredLines(props.onReload?error():'播放失败',errorWidth()-16,text=>getOps().measureText(text,0),3));
@@ -1658,8 +1701,8 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     if(!visible&&benchmarkSpinner&&spinnerBenchmark){benchmark.cancelPresented('spinner_shown',spinnerBenchmark.seq);spinnerBenchmark=undefined;}
     benchmarkSpinner=!!visible;
   });
-  createEffect(()=>{if(renderDiagnostics&&props.source.platform==='douyin'&&props.source.immersive&&!props.active)benchmark.begin('player_visible',{...(state()?.volumeIndex!==undefined?{system_index:state()!.volumeIndex,system_max:state()!.volumeMax,system_muted:state()!.muted===true,ringer_mode:state()!.ringerMode??'unknown',silenced:state()!.silenced===true}:{}),...(state()?.appliedVolume!==undefined?{audio_gain_milli:Math.round(state()!.appliedVolume!*1000)}:{}),...(state()?.audioTrackSelected!==undefined?{audio_track:state()!.audioTrackSelected}:{}),state:'absent'});});
-  onCleanup(()=>{if(renderDiagnostics&&props.source.platform==='douyin'&&props.source.immersive)benchmark.begin('player_visible',{...(state()?.volumeIndex!==undefined?{system_index:state()!.volumeIndex,system_max:state()!.volumeMax,system_muted:state()!.muted===true,ringer_mode:state()!.ringerMode??'unknown',silenced:state()!.silenced===true}:{}),...(state()?.appliedVolume!==undefined?{audio_gain_milli:Math.round(state()!.appliedVolume!*1000)}:{}),...(state()?.audioTrackSelected!==undefined?{audio_track:state()!.audioTrackSelected}:{}),state:'absent'});});
+  createEffect(()=>{if(renderDiagnostics&&props.source.platform==='douyin'&&props.source.immersive&&!props.active)benchmark.begin('player_visible',{...benchmarkAudio(),state:'absent'});});
+  onCleanup(()=>{if(renderDiagnostics&&props.source.platform==='douyin'&&props.source.immersive)benchmark.begin('player_visible',{...benchmarkAudio(),state:'absent'});});
   let coverWasVisible=false,coverGeneration=0;
   createEffect(()=>{
     if(!renderDiagnostics)return;
@@ -1700,7 +1743,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
         <PlayerDetailPanel width={detailViewport().width} height={detailViewport().height} rotation={displayRotation} slide={slide} ref={value => detail = value}
           title={() => props.source.title} author={() => props.source.author} description={() => props.source.description} cover={detailCover}
           positionMs={() => state()?.positionMs ?? 0} durationMs={() => state()?.durationMs ?? 0} seekable={prepared} onSeek={delta => void seekTo(delta)}
-          volumePercent={volumePercent} muted={() => state()?.muted === true} onVolume={(steps, crown) => { if (crown) { const direction = normalizedRelativeAxisStep(steps); if (direction && props.active) crownVolume(direction); } else stepVolume(steps); }}
+          volumePercent={volumePercent} muted={volumeMuted} onVolume={(delta, crown) => crown ? crownVolume(delta) : stepVolume(delta)}
           speed={() => speedSupported() ? speedTarget() : undefined} onSpeed={changeSpeed} />
       </View>
     </View></Show>

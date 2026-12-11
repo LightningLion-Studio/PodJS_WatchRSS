@@ -175,7 +175,7 @@ export function PlayerDetailPanel(props: PlayerDetailProps) {
   props.ref?.({ crown(delta) {
     const degrees = delta / PER_DEGREE, control = selected();
     if (control === "progress") { if (props.seekable()) props.onSeek(Math.round(degrees * 250)); return; }
-    if (control === "volume") { props.onVolume(Math.sign(delta), true); return; }
+    if (control === "volume") { props.onVolume(delta, true); return; }
     if (control === "speed") {
       speedCrown += degrees; const steps = Math.trunc(speedCrown / 12);
       if (steps) { speedCrown -= steps * 12; const current = props.speed(); if (current !== undefined) props.onSpeed(stepSpeed(current, steps)); }

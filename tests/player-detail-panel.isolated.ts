@@ -28,8 +28,8 @@ test('crown scrolls continuously until a pill is selected, and deselect or pan r
  const f=mount();f.handle.crown(10000);f.tick();const first=f.offset();expect(first).toBeCloseTo(40,0);f.handle.crown(3000);f.tick();expect(f.offset()).toBeCloseTo(52,0);
  f.find('PlayerDetail-progress-value').props.onPress();f.tick();const centred=f.offset();f.handle.crown(4000);f.tick();expect(f.seeks).toEqual([1000]);expect(f.offset()).toBe(centred);
  f.find('PlayerDetail-progress-value').props.onPress();f.handle.crown(5000);f.tick();expect(f.offset()).toBeGreaterThan(centred);
- f.find('PlayerDetail-volume-value').props.onPress();f.tick();f.handle.crown(1000);expect(f.volumes).toEqual([[1,true]]);
- const pager=gestures.find(g=>g.axis==='any');pager.onPanStart({id:1,dy:-10});pager.onPanMove({id:1,fdy:-30});pager.onPanEnd({id:1,vy:0});f.tick();f.handle.crown(5000);expect(f.volumes).toEqual([[1,true]]);
+ f.find('PlayerDetail-volume-value').props.onPress();f.tick();f.handle.crown(1000);expect(f.volumes).toEqual([[1000,true]]);
+ const pager=gestures.find(g=>g.axis==='any');pager.onPanStart({id:1,dy:-10});pager.onPanMove({id:1,fdy:-30});pager.onPanEnd({id:1,vy:0});f.tick();f.handle.crown(5000);expect(f.volumes).toEqual([[1000,true]]);
  f.find('PlayerDetail-speed-value').props.onPress();f.handle.crown(12000);expect(f.speeds).toEqual([1.25]);
 });
 test('cancelled dismiss stays open and system back restores the player',()=>{

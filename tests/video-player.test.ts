@@ -32,18 +32,16 @@ describe("video player helpers", () => {
   });
   test("caps the first continuous crown raise from low volume", () => {
     const first = guardedCrownVolume(.1, .3, 16, true, { lastEventMs: Number.NEGATIVE_INFINITY }, 1_000);
-    expect(first.volume).toBe(.2);
+    expect(first.volume).toBe(.21);
     const capped = guardedCrownVolume(first.volume, .3, 16, true, first.state, 1_200);
     expect(capped.volume).toBe(.21);
     const afterPause = guardedCrownVolume(capped.volume, .3, 16, true, capped.state, 2_000);
-    expect(afterPause.volume).toBeCloseTo(.31);
+    expect(afterPause.volume).toBeCloseTo(.51);
   });
 });
 
-test("player crown gain is one third with fractional steps and reverse motion",()=>{
- let volume=.5,state={lastEventMs:Number.NEGATIVE_INFINITY};
- for(let i=0;i<3;i++){const next=guardedCrownVolume(volume,1/16,16,false,state,1000*i);volume=next.volume;state=next.state;}
- expect(volume).toBeCloseTo(.5+1/16);
- for(let i=0;i<3;i++){const next=guardedCrownVolume(volume,-1/16,16,false,state,4000+1000*i);volume=next.volume;state=next.state;}
- expect(volume).toBeCloseTo(.5);
+test("guard accepts the already-scaled delta in both directions",()=>{
+ const state={lastEventMs:0};
+ expect(guardedCrownVolume(.5,1/16,16,false,state,1).volume).toBe(9/16);
+ expect(guardedCrownVolume(.5,-1/16,16,false,state,1).volume).toBe(7/16);
 });

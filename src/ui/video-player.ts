@@ -32,7 +32,7 @@ export function guardedCrownVolume(current: number, requestedDelta: number, maxS
   if (requestedDelta === 0) return { volume: clamped, state: previous };
   const fresh = !Number.isFinite(previous.lastEventMs) || nowMs - previous.lastEventMs > 600;
   let cap = fresh || requestedDelta < 0 || !enabled ? undefined : previous.sessionCap;
-  let volume = Math.max(0, Math.min(1, clamped + requestedDelta / 3));
+  let volume = Math.max(0, Math.min(1, clamped + requestedDelta));
   if (enabled && requestedDelta > 0) {
     const activation = Math.round(Math.max(1, maxSteps) * .21) / Math.max(1, maxSteps);
     const effective = cap ?? (clamped < activation ? .21 : undefined);

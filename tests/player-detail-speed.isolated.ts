@@ -52,9 +52,9 @@ test('late speed reply cannot replace the new source position',async()=>{
 
 test('the detail crown retains the low-volume cap and returns to the player on close',async()=>{
  actual=0;const f=mount();await flush();f.open();expect(f.handle.canSwipeBack()).toBe(false);
- for(let i=0;i<60;i++){panelProps.onVolume(1,true);await flush();}
+ for(let i=0;i<60;i++){panelProps.onVolume(15_000,true);await flush();}
  expect(Math.max(...writes)).toBeLessThanOrEqual(.21);const count=writes.length;
- panelProps.slide.close();expect(f.handle.canSwipeBack()).toBe(true);expect(f.handle.onCrown(1)).toBe(true);await flush();expect(writes.length).toBe(count+1);
+ panelProps.slide.close();expect(f.handle.canSwipeBack()).toBe(true);expect(f.handle.onCrown(-45_000)).toBe(true);await flush();expect(writes.length).toBe(count+1);
 });
 test('the entry arrow is centred on scaled round screens',async()=>{
  const f=mount(466,466);await flush();f.visit();expect(arrowProps.scale).toBe(2);expect(arrowProps.left+233/2).toBe(466/2);expect(arrowProps.top+233/2).toBe(466/2);
