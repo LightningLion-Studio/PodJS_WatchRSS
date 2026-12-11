@@ -53,3 +53,22 @@ test('Bluetooth validates without opening UI before completion and preserves nat
  completeRemoteInput({request,response:{success:false}});expect(takeRemoteInput()).toBeUndefined();completeRemoteInput({request,response});expect(takeRemoteInput()).toBe('https://example.invalid/中文');expect(takeRemoteInput()).toBeUndefined();
  expect(remoteInputUrl(null)).toBe('null');expect(remoteInputUrl('\u001c')).toBe('');expect(remoteInputUrl('\ufeff')).toBe('\ufeff');clearRemoteInput();
 });
+
+test('teen mode rejects the custom URL action while local sync commands remain usable',async()=>{
+ const {createApplicationActionHandler}=await import('../src/sync/application-actions.ts');
+ const {completeRemoteInput,takeRemoteInput,clearRemoteInput}=await import('../src/remote-input/inbox.ts');
+ let teenMode=true;
+ const handle=createApplicationActionHandler({remoteInputEnabled:()=>!teenMode,notes:{} as never,deviceId:async()=>'watch',notesChanged(){},readerSync:{apply:async()=>({success:true,action:'syncReader',applied:1})}});
+ const request={action:'remoteInput',url:'https://example.invalid/feed'};
+ clearRemoteInput();
+ const rejected=await handle(request);
+ expect(rejected).toEqual({success:false,message:'青少年模式已关闭自定义 RSS'});
+ completeRemoteInput({request,response:rejected});
+ expect(takeRemoteInput()).toBeUndefined();
+ expect(await handle({action:'ping',nonce:'local'})).toEqual({success:true,action:'pong',nonce:'local'});
+ expect(await handle({action:'syncReader'})).toEqual({success:true,action:'syncReader',applied:1});
+ teenMode=false;
+ const accepted=await handle(request);
+ completeRemoteInput({request,response:accepted});
+ expect(takeRemoteInput()).toBe(request.url);
+});

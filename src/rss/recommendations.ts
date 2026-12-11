@@ -141,3 +141,23 @@ export const recommendationGroups: RecommendationGroup[] = [
     ]
   }
 ];
+
+export function isVideoRecommendationGroup(id: string | undefined): boolean {
+  return id === "bilibili" || id === "douyin";
+}
+
+const rssGroups = recommendationGroups.filter(group => !isVideoRecommendationGroup(group.id));
+const officialRssUrls = new Set(rssGroups.flatMap(group => group.channels.map(channel => normalizeRecommendedUrl(channel.url))));
+
+function normalizeRecommendedUrl(url: string): string {
+  // Older entries may omit a final slash or capitalize the scheme or host.
+  return url.trim().replace(/^https?:\/\/[^/?#]+/i, origin => origin.toLowerCase()).replace(/\/$/, "");
+}
+
+export function isRecommendedRssUrl(url: string): boolean {
+  return officialRssUrls.has(normalizeRecommendedUrl(url));
+}
+
+export function visibleRecommendationGroups(teenMode: boolean): RecommendationGroup[] {
+  return teenMode ? rssGroups : recommendationGroups;
+}

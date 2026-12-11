@@ -26,7 +26,7 @@ export interface HomeScreenProps {
   speechState?: SpeechPlaybackState; speechSpectrum?: readonly number[];
   onProfile: () => void; onNotes: () => void; onRecommend: () => void;
   onSpeech: () => void;
-  onAdd: () => void; onChannel: (channel: Channel) => void; onBeian: () => void;
+  onAdd?: () => void; onChannel: (channel: Channel) => void; onBeian: () => void;
   onRefresh: () => void; onMoveChannelToTop: (channel: Channel) => Promise<void>;
   onToggleChannelPinned: (channel: Channel) => Promise<void>;
   onMarkChannelRead: (channel: Channel) => Promise<void>;
@@ -178,9 +178,9 @@ export default function HomeScreen(props: HomeScreenProps) {idleHit(3);
       ...movableHomeEntries(props.channels,props.notesPlacement).map(item=>item.kind==="notes"
         ? {entry:card("notes",{title:"备忘录",summary:"纯文本编辑 · 手机同步",onPress:props.onNotes,summaryLines:1,pinned:item.isPinned,titleSize:16}),notes:true}
         : {entry:channelCard(item.channel),channel:item.channel}),
-      ...(shouldShowHomeEmptyState(props.channels)?[{entry:card("empty",{title:"还没有 RSS 频道",summary:"点击下方添加你的第一个订阅源",summaryLines:1,titleSize:17})}]:[]),
+      ...(shouldShowHomeEmptyState(props.channels)?[{entry:card("empty",{title:"还没有 RSS 频道",summary:props.onAdd?"点击下方添加你的第一个订阅源":"点击 RSS推荐 添加频道",summaryLines:1,titleSize:17})}]:[]),
       {entry:card("recommend",{title:"RSS推荐",summary:"一键加入官方支持频道",onPress:props.onRecommend,summaryLines:1,titleSize:17})},
-      {entry:addButton()},
+      ...(props.onAdd ? [{entry:addButton()}] : []),
       {entry:{key:"beian",height:25,bounds:centred(caption("浙ICP备2024111886号-5A"),4,17),render:() => <View onPress={props.onBeian} focusable class="absolute inset-0 items-center justify-center"><Text class="text-[9px] leading-[17] text-[#b6b6b6]">浙ICP备2024111886号-5A</Text></View>}},
     ];
   });

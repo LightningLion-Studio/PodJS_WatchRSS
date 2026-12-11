@@ -79,12 +79,14 @@ test('pausing a streamed journal chunk closes its host reader without decoding o
 test('production application host permits reader cleanup after disposal while keeping business calls fenced',async()=>{
  // Execute the application's actual host closure with synthetic dependencies.
  const source=await Bun.file(new URL('../../src/cloud/application.ts',import.meta.url)).text();
- const line=source.split('\n').find(line=>line.trim().startsWith('const host='))!;
- const body=new Bun.Transpiler({loader:'ts'}).transformSync('function fixture(){'+line+'\nreturn host;}');let disposed=false;const calls:string[]=[];
+ const hostClosure=source.slice(source.indexOf('  const host=<T>'),source.indexOf('  // 26.4 P6-10'));
+ const body=new Bun.Transpiler({loader:'ts'}).transformSync('function fixture(){const workerChanges=new Set();'+hostClosure+'\nreturn host;}');let disposed=false;const calls:string[]=[];
  const guard={require(){if(disposed)throw Error('disposed');}};
  const host=new Function('guard','hostOperation',body+'\nreturn fixture();')(guard,(method:string)=>({result:Promise.resolve(calls.push(method))}));
  await host('file.openText',{path:'synthetic'});disposed=true;
  await host('file.closeText',{id:'reader'});await host('crypto.closeSealedGzip',{id:'stream'});
- expect(calls).toEqual(['file.openText','file.closeText','crypto.closeSealedGzip']);
+ await host('cloud.localTransfer',{active:false});
+ expect(calls).toEqual(['file.openText','file.closeText','crypto.closeSealedGzip','cloud.localTransfer']);
+ expect(()=>host('cloud.localTransfer',{active:true})).toThrow('disposed');
  expect(()=>host('file.readTextChunk',{id:'reader'})).toThrow('disposed');expect(()=>host('sql.transaction',{})).toThrow('disposed');
 });

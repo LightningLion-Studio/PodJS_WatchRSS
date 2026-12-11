@@ -1,3 +1,5 @@
+import {teenModeEnabled} from '../settings/teen-mode.ts';
+import {isRestrictedMediaUrl,TEEN_MEDIA_DISABLED} from '../settings/teen-mode-policy.ts';
 import {followBrowserTheme} from './theme-follow';
 import {ReaderPresetStore,activeReaderPreset,onReaderPresetsChanged} from '../reader/preset-store';
 import { browser, delay, type BrowserOpenOptions } from '@podjs/framework/services';
@@ -44,6 +46,7 @@ export function readerBrowserOptions(preset: ReaderPreset, restoreActivity=false
 
 /** Callers retain their existing error presentation. Only missing capability falls back. */
 export async function openBrowserUrl(url: string, origin: BrowserOrigin, preset?: ReaderPreset, port: BrowserPort = host): Promise<void> {
+  if (port===host && teenModeEnabled() && (origin==='bili'||origin==='douyin'||isRestrictedMediaUrl(url)))throw Error(TEEN_MEDIA_DISABLED);
   if (usesInAppBrowser(origin, url) && port.hasCapability('system.browser.inApp')) {
     if (!url.trim()) return; // WebViewActivity.open ignores blank URLs.
     if (!preset) throw new Error('In-app browser requires the current reader preset');

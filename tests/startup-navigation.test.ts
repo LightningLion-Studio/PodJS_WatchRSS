@@ -88,3 +88,39 @@ test('malformed content state falls back to home, without a durable last-screen 
   expect(pages(startupActivityNavigation(state))).toEqual(['home']);
  }
 });
+
+test('teen mode rejects persisted platform, custom add, and cloud v2 routes before mounting',()=>{
+ const blocked:ActivityRoute[]=[
+  {page:'douyin',douyinRoute:{name:'history'}},
+  {page:'bili',biliRoute:{name:'detail',aid:123}},
+  {page:'video',videoTarget:{kind:'douyin',awemeId:'42',immersive:true}},
+  {page:'video',videoTarget:{kind:'bili',aid:12,cid:34}},
+  {page:'recommendations',recommendationGroup:'bilibili'},
+  {page:'recommendations',recommendationGroup:'douyin'},
+  {page:'add-rss',addUrl:'https://custom.invalid/feed'},
+  {page:'remote-input'},
+  {page:'remote-input',exportMode:'bili'},
+  {page:'sync-v2'},
+ ];
+ for(const route of blocked){
+  const saved=captureActivityNavigation(empty(),[{page:'home'},route,{page:'settings'}]);
+  expect(startupActivityNavigation(saved,false,true)).toBeNull();
+  expect(startupActivityNavigation(saved,false,false)).not.toBeNull();
+ }
+ for(const route of [{page:'account-status'},{page:'phone-connection'},{page:'cloud-sync'},{page:'recommendations',recommendationGroup:'36kr'},{page:'remote-input',exportMode:'favorite'}] as const){
+  const saved=captureActivityNavigation(empty(),[{page:'home'},route]);
+  expect(pages(startupActivityNavigation(saved,false,true))).toEqual(['home',route.page]);
+ }
+});
+
+test('legacy resume rejects both platform targets in teen mode and keeps local article resolution',async()=>{
+ const {resolveResumeTarget,resumeTargetForStack}=await import('../src/navigation/resume-state.ts');
+ const resolver={hasChannel:()=>true,getArticle:async(id:string)=>({id})};
+ for(const kind of ['bili','douyin'] as const){
+  const target={version:1,kind,route:{name:'detail',aid:123,awemeId:'42'}} as const;
+  expect(await resolveResumeTarget(target,resolver,true)).toEqual({version:1,kind:'home'});
+  expect(await resolveResumeTarget(target,resolver,false)).toEqual(target);
+  expect(resumeTargetForStack([{page:'home'},{page:kind}],true)).toEqual({version:1,kind:'home'});
+ }
+ expect(await resolveResumeTarget({version:1,kind:'reader',articleId:'1'},resolver,true)).toMatchObject({article:{id:'1'}});
+});

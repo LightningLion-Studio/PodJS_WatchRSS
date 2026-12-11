@@ -6,6 +6,8 @@ import {mergeBookShelf} from './sync-v3/book-shelf';
 import {openWatchV3Books,readSyncV3PendingBookChapter,resolveSyncV3BookChapterId} from "./sync-v3/book-reader.ts";
 import {bookIdPrefix,isSyncV3Book,syncV3BookSource} from "./sync-v3/book-id.ts";
 import {notifyNotesChanged as publishNotesChanged} from './notes/changes';
+import {teenModeEnabled} from './settings/teen-mode.ts';
+import {allowsRssFetch,allowsRssSource,isRestrictedMediaUrl,TEEN_RSS_DISABLED} from './settings/teen-mode-policy.ts';
 import {NoteAssetFileIndex} from './notes/asset-files';
 import {registerNoteAssetPath} from './notes/presentation';
 import {idleHit} from './diagnostics/idle-counters';
@@ -27,7 +29,7 @@ import {createBookFiles} from './books/files-port';
 import {bookFileWork,importBookPackage} from './sync/library-binary/book-import';
 import {isLocalOnlyRssSource} from './cloud/rss-identity';
 import {resolvePoolFeed,poolFeedXml} from './cloud/rss-pool';
-import {createCloudTransport} from './cloud/transport';
+import {createCloudAccountTransport,createCloudTransport} from './cloud/transport';
 import {watchAppVersion} from './core/app-version';
 import {LibraryClearOperation,LibraryClearError,type LibraryClearOptions} from './core/library-clear';
 import {LIBRARY_CONTENT_ROOTS,clearPrivateContentFiles} from './core/clear-private-files';
@@ -186,14 +188,51 @@ async function insertBuiltin(builtin:BuiltinChannel,now=Date.now()):Promise<impo
 let downloadSequence = 0;
 let addPreviewSequence=0;
 const pendingAddPreviews=new Map<string,{url:string;xml:string|null;builtin:BuiltinChannel|undefined;mode?:RssAcquisitionMode}>();
-async function fetchFeed(url:string,job?:OriginalDownload,purpose:RssFetchPurpose='refresh'){
- const parsed=await uri.parse(url,'android');
- const eligible=!builtinForInput(url,parsed.host)&&/^https?:\/\//i.test(url)&&!isImportedContentUrl(url)&&!isLocalOnlyRssSource(url);
- return acquireRssFeed(url,purpose,eligible,{
-  cancelled:()=>job?.cancelled??false,
-  pool:async()=>poolFeedXml(await resolvePoolFeed(summaryAccountStore,createCloudTransport(<T>(method:string,args:Record<string,unknown>)=>{const task=hostOperation<T>(method,args);if(method==='http.download'&&job){job.cancel=()=>task.cancel();if(job.cancelled)task.cancel();}return task.result;},{require(){}}),url,watchAppVersion,job)),
-  direct:async()=>{const request=requestFeedText(url,(cookie,userAgent)=>{const download:OriginalDownload={cancelled:false};return {result:downloadFeedText(url,download,cookie,userAgent),cancel(){download.cancelled=true;download.cancel?.();}};});if(job){job.cancel=()=>request.cancel();if(job.cancelled)request.cancel();}return request.result;},
- });
+const activeFeedLoads = new Map<OriginalDownload,string>();
+function requireRssFetch(url:string) {
+ if(!allowsRssFetch(teenModeEnabled(),url))throw Error(TEEN_RSS_DISABLED);
+}
+export function cancelRestrictedRssLoads() {
+ const cancel=(job:OriginalDownload,url:string)=>{if(!job.cancelled&&!allowsRssFetch(true,url)){job.cancelled=true;job.cancel?.();}};
+ for(const [job,url] of activeFeedLoads)cancel(job,url);
+ for(const job of refreshJobs.values())if(job.url)cancel(job,job.url);
+ for(const [token,preview] of pendingAddPreviews)if(!allowsRssFetch(true,preview.url))pendingAddPreviews.delete(token);
+}
+async function fetchFeed(url:string,job:OriginalDownload={cancelled:false},purpose:RssFetchPurpose='refresh'){
+ requireRssFetch(url);
+ activeFeedLoads.set(job,url);
+ const check=()=>{if(job.cancelled)throw Error('刷新已取消');};
+ const beforeRequest=()=>{requireRssFetch(url);check();};
+ try{
+  const parsed=await uri.parse(url,'android');
+  check();
+  const eligible=!builtinForInput(url,parsed.host)&&/^https?:\/\//i.test(url)&&!isImportedContentUrl(url)&&!isLocalOnlyRssSource(url);
+  return await acquireRssFeed(url,purpose,eligible,{
+   cancelled:()=>job.cancelled,
+   pool:async()=>{
+    check();
+    const transport=createCloudTransport(<T>(method:string,args:Record<string,unknown>)=>{
+     if(method==='http.download')beforeRequest();
+     const task=hostOperation<T>(method,args);
+     if(method==='http.download')job.cancel=()=>task.cancel();
+     return task.result;
+    },{require:check});
+    const accountTransport=createCloudAccountTransport(<T>(method:string,args:Record<string,unknown>)=>
+     hostOperation<T>(method,args).result,beforeRequest);
+    return poolFeedXml(await resolvePoolFeed(summaryAccountStore,transport,url,watchAppVersion,job,accountTransport));
+   },
+   direct:async()=>{
+    check();
+    const request=requestFeedText(url,(cookie,userAgent)=>{
+     beforeRequest();
+     const download:OriginalDownload={cancelled:false};
+     return {result:downloadFeedText(url,download,cookie,userAgent),cancel(){download.cancelled=true;download.cancel?.();}};
+    });
+    job.cancel=()=>request.cancel();
+    return request.result;
+   },
+  });
+ }finally{activeFeedLoads.delete(job);}
 }
 async function fetchFeedText(url:string,job?:OriginalDownload){return (await fetchFeed(url,job)).xml;}
 async function recordRssOrigin(url:string,mode:RssAcquisitionMode){
@@ -386,6 +425,7 @@ bindOfflineDownloads({
 function mapArticle(row: Record<string, unknown>): Article {
   const preview=articlePreview(row.preview_content==null?undefined:String(row.preview_content),row.description==null?undefined:String(row.description),String(row.image_url??""),String(row.link??""));
   return { offlineCandidate: Number(row.offline_candidate) === 1, id: String(row.id), channelId: String(row.channel_id), channelTitle: String(row.channel_title ?? "RSS"),
+    ...(row.channel_url == null ? {} : {channelUrl:String(row.channel_url)}),
     title: String(row.title),enclosureImageUrl:row.image_url?String(row.image_url):undefined,videoUrl:row.video_url?String(row.video_url):undefined,audioUrl:row.audio_url?String(row.audio_url):undefined, content: htmlToText(String(row.content ?? row.description ?? "")), savedAt:row.saved_at==null?undefined:Number(row.saved_at),saveSortOrder:row.save_sort_order==null?undefined:Number(row.save_sort_order),
     excerpt: String(row.summary ?? preview.summary ?? ""), link: String(row.link ?? ""), imageUrl: String(row.preview_image_url ?? preview.imageUrl ?? ""), watchLater: !!Number(row.is_watch_later),
     publishedAt: String(row.pub_date ?? ""), read: !!row.is_read, saved: !!row.is_saved };
@@ -451,7 +491,7 @@ export const services: AppServices = {
     emitChannel({id,kind:"refresh"});
   },
   setOriginalUpdatesPaused(id,paused) { originalCache.setPaused(id,paused); },
-  async requestOriginalContents(id,articles) { await init();const channel=(await db.query('SELECT url FROM channels WHERE id=?',[Number(id)]))[0];if(!channel||isImportedContentUrl(String(channel.url)))return;await originalCache.prefetch(id,articles); },
+  async requestOriginalContents(id,articles) { await init();const channel=(await db.query('SELECT url FROM channels WHERE id=?',[Number(id)]))[0];if(!channel||isImportedContentUrl(String(channel.url))||!allowsRssSource(teenModeEnabled(),String(channel.url)))return;await originalCache.prefetch(id,articles); },
   subscribeChannel(listener) { channelListeners.add(listener);return ()=>channelListeners.delete(listener); },
   async listChannels() { await init(); const local=(await db.query(`SELECT c.*,COALESCE(p.use_original_content,0) use_original_content,
     CASE WHEN s.sort_order IS NOT NULL THEN s.sort_order WHEN c.sort_order<0 THEN -c.sort_order ELSE c.sort_order END logical_sort_order,
@@ -475,6 +515,15 @@ export const services: AppServices = {
       const offset=Math.max(0,Math.floor(query.offset??Math.max(0,Math.floor(query.page??0))*limit));
       return (await openWatchV3Books())?.directory(query.channelId.slice(bookIdPrefix.length),offset,limit)??[];
     }
+    if(teenModeEnabled()) {
+      const sources=await db.query("SELECT id,url FROM channels");
+      if(teenModeEnabled()) {
+        const ids=sources.filter(row=>allowsRssSource(true,String(row.url))).map(row=>Number(row.id));
+        if(!ids.length)return [];
+        conditions.push(`a.channel_id IN (${ids.map(()=>"?").join(",")})`);
+        params.push(...ids);
+      }
+    }
     if(query.channelId) { conditions.push("a.channel_id=?"); params.push(Number(query.channelId)); }
     const saveType=query.saveType ?? (query.saved ? "favorite" : undefined);
     if(saveType) { conditions.push("s.saved=1 AND s.save_type=?"); params.push(saveType); }
@@ -487,10 +536,14 @@ export const services: AppServices = {
     const pageSize = Math.max(1,Math.min(201,Math.floor(query.pageSize ?? 30)));
     const offset = Math.max(0,Math.floor(query.offset ?? Math.max(0,Math.floor(query.page ?? 0))*pageSize));
     params.push(pageSize,offset);
-    return (await db.query(`SELECT a.id,a.channel_id,a.title,a.pub_date,a.is_read,a.is_saved,a.link,a.image_url,a.audio_url,a.video_url,p.summary,p.image_url preview_image_url,CASE WHEN p.article_id IS NULL THEN substr(a.content,1,4096) END preview_content,EXISTS(SELECT 1 FROM article_saved_states w WHERE w.article_id=a.id AND w.save_type='watchLater' AND w.saved=1) is_watch_later,substr(a.description,1,2048) description,c.title channel_title,${offlineCandidate}${saveType ? ",COALESCE(t.created_at,s.changed_at) saved_at,s.sort_order save_sort_order" : ""} FROM articles a JOIN channels c ON c.id=a.channel_id LEFT JOIN article_previews p ON p.article_id=a.id ${saveType ? "JOIN article_saved_states s ON s.article_id=a.id LEFT JOIN article_saved_entry_times t ON t.article_id=s.article_id AND t.save_type=s.save_type" : ""} ${conditions.length ? "WHERE "+conditions.join(" AND "):""} ORDER BY ${saveType ? "s.sort_order,s.changed_at DESC," : ""} a.fetched_at DESC,a.id DESC LIMIT ? OFFSET ?`, params)).map(mapArticle);
+    return (await db.query(`SELECT a.id,a.channel_id,a.title,a.pub_date,a.is_read,a.is_saved,a.link,a.image_url,a.audio_url,a.video_url,p.summary,p.image_url preview_image_url,CASE WHEN p.article_id IS NULL THEN substr(a.content,1,4096) END preview_content,EXISTS(SELECT 1 FROM article_saved_states w WHERE w.article_id=a.id AND w.save_type='watchLater' AND w.saved=1) is_watch_later,substr(a.description,1,2048) description,c.title channel_title,${offlineCandidate}${saveType ? ",c.url channel_url,COALESCE(t.created_at,s.changed_at) saved_at,s.sort_order save_sort_order" : ""} FROM articles a JOIN channels c ON c.id=a.channel_id LEFT JOIN article_previews p ON p.article_id=a.id ${saveType ? "JOIN article_saved_states s ON s.article_id=a.id LEFT JOIN article_saved_entry_times t ON t.article_id=s.article_id AND t.save_type=s.save_type" : ""} ${conditions.length ? "WHERE "+conditions.join(" AND "):""} ORDER BY ${saveType ? "s.sort_order,s.changed_at DESC," : ""} a.fetched_at DESC,a.id DESC LIMIT ? OFFSET ?`, params)).map(mapArticle);
   },
   async searchArticles(channelId,keyword){
     await init();const term=keyword.trim();if(!term||!channelId)return [];
+    if(teenModeEnabled()){
+      const source=(await db.query("SELECT url FROM channels WHERE id=?",[Number(channelId)]))[0];
+      if(!source||!allowsRssSource(teenModeEnabled(),String(source.url)))return [];
+    }
     const pattern=`%${term.replace(/\\/g,'\\\\').replace(/%/g,'\\%').replace(/_/g,'\\_')}%`;
     // Native Room searches the complete content/originalContent string. Our long bodies
     // are chunked, so an adjacent-chunk join must also inspect the seam.
@@ -543,8 +596,8 @@ export const services: AppServices = {
     appLogger.d('DetailScreen','Load article');
     await init();
     await repairEncodedRssBodies(db,{id:Number(id)});
-    const rows=await db.query("SELECT a.id,a.channel_id,a.title,a.pub_date,a.is_read,a.is_saved,a.link,a.image_url,a.audio_url,a.video_url,p.summary,p.image_url preview_image_url,CASE WHEN p.article_id IS NULL THEN substr(a.content,1,4096) END preview_content,EXISTS(SELECT 1 FROM article_saved_states w WHERE w.article_id=a.id AND w.save_type='watchLater' AND w.saved=1) is_watch_later,substr(a.description,1,2048) description,c.title channel_title FROM articles a JOIN channels c ON c.id=a.channel_id LEFT JOIN article_previews p ON p.article_id=a.id WHERE a.id=?",[Number(id)],"reader.metadata");
-    if(!rows[0]) return null;
+    const rows=await db.query("SELECT a.id,a.channel_id,a.title,a.pub_date,a.is_read,a.is_saved,a.link,a.image_url,a.audio_url,a.video_url,p.summary,p.image_url preview_image_url,CASE WHEN p.article_id IS NULL THEN substr(a.content,1,4096) END preview_content,EXISTS(SELECT 1 FROM article_saved_states w WHERE w.article_id=a.id AND w.save_type='watchLater' AND w.saved=1) is_watch_later,substr(a.description,1,2048) description,c.title channel_title,c.url channel_url FROM articles a JOIN channels c ON c.id=a.channel_id LEFT JOIN article_previews p ON p.article_id=a.id WHERE a.id=?",[Number(id)],"reader.metadata");
+    if(!rows[0]||!allowsRssSource(teenModeEnabled(),String(rows[0].channel_url))) return null;
     const link=String(rows[0].link??"");
     const cloudBody=async()=>{
       const row=await localArticleState(id);
@@ -598,12 +651,15 @@ export const services: AppServices = {
     await init();
     const input=normalizeAddChannelUrl(url);
     const parsedUri=await uri.parse(input,'android');
+    requireRssFetch(input);
     if(!validAddChannelUrl(input,parsedUri?.scheme??null,parsedUri?.host??null))throw new Error('URL 不合法');
     const builtin=builtinForInput(input,parsedUri.host);
     if(builtin)return insertBuiltin(builtin);
     const existing=(await db.query('SELECT id,url,title,description FROM channels WHERE url=?',[input]))[0];
+    requireRssFetch(input);
     if(existing)return {id:String(existing.id),url:String(existing.url),title:String(existing.title),description:existing.description==null?null:String(existing.description)};
     const feed=await fetchFeed(input,undefined,'add'),xml=feed.xml;
+    requireRssFetch(input);
     const parsed=parseFeed(xml,Date.now(),input);
     const channel=await repo.addChannel(input,parsed.title);
     const result=await repo.refreshChannel(channel.id,xml,undefined,feed.mode==='pool');
@@ -615,12 +671,15 @@ export const services: AppServices = {
     await init();
     const input=normalizeAddChannelUrl(url);
     const parsedUri=await uri.parse(input,'android');
+    requireRssFetch(input);
     if(!validAddChannelUrl(input,parsedUri?.scheme??null,parsedUri?.host??null))throw new Error('URL 不合法');
     const builtin=builtinForInput(input,parsedUri?.host??null);
     const target=builtin?.url??input;
     const existing=(await db.query('SELECT id,url,title,description FROM channels WHERE url=?',[target]))[0];
+    requireRssFetch(input);
     if(existing)return {kind:'existing',channel:{id:String(existing.id),url:String(existing.url),title:String(existing.title),description:existing.description==null?null:String(existing.description)}};
     const feed=builtin?null:await fetchFeed(input,undefined,'add');
+    requireRssFetch(input);
     const xml=feed?.xml??null;
     const parsed=xml?parseFeed(xml,Date.now(),input):null;
     const token=`add-${++addPreviewSequence}`;
@@ -632,7 +691,9 @@ export const services: AppServices = {
     await init();
     const preview=pendingAddPreviews.get(token);
     if(!preview)throw new Error('预览已失效，请重新解析地址');
+    requireRssFetch(preview.url);
     const existing=(await db.query('SELECT id,url,title,description FROM channels WHERE url=?',[preview.url]))[0];
+    requireRssFetch(preview.url);
     if(existing){pendingAddPreviews.delete(token);return {id:String(existing.id),url:String(existing.url),title:String(existing.title),description:existing.description==null?null:String(existing.description)};}
     if(preview.builtin){const channel=await insertBuiltin(preview.builtin);pendingAddPreviews.delete(token);return channel;}
     const channel=await repo.addChannel(preview.url);
@@ -647,7 +708,7 @@ export const services: AppServices = {
     if(channelId){if(!isSyncV3Book(channelId))await refreshChannel(channelId);return;}
     let firstError:unknown;
     for(const channel of await repo.listChannels()){
-      if(channel.url.startsWith("builtin:"))continue;
+      if(channel.url.startsWith("builtin:")||!allowsRssFetch(teenModeEnabled(),channel.url))continue;
       try{await refreshChannel(String(channel.id));}catch(error){firstError??=error;}
     }
     if(firstError!==undefined)throw firstError;
@@ -671,7 +732,7 @@ export const services: AppServices = {
 type ChannelEvent={id:string;kind:"refresh"|"original"|"error"|"library"|"notes";message?:string;origin?:"local"|"remote"};
 const channelListeners=new Set<(event:ChannelEvent)=>void>();
 function emitChannel(event:ChannelEvent){for(const listener of channelListeners)try{listener(event);}catch{}}
-type RefreshJob=OriginalDownload&{promise:Promise<void>};
+type RefreshJob=OriginalDownload&{promise:Promise<void>;url?:string};
 const refreshJobs=new Map<string,RefreshJob>();
 function refreshChannel(id:string,replace=false):Promise<void> {
   if(libraryClearOperation.running||libraryWriteBlocked)return Promise.reject(Error("本机资料正在清空"));
@@ -683,14 +744,16 @@ function refreshChannel(id:string,replace=false):Promise<void> {
     await init();
     const row=(await db.query("SELECT url FROM channels WHERE id=?",[Number(id)]))[0];if(!row)throw new Error("频道不存在");
     const url=String(row.url);if(isImportedContentUrl(url)||!/^https?:\/\//i.test(url))return;
+    job.url=url;
     const feed=await fetchFeed(url,job),xml=feed.xml;if(job.cancelled)return;
     const current=(await db.query("SELECT url FROM channels WHERE id=?",[Number(id)]))[0];
-    if(job.cancelled||String(current?.url??"")!==url)return;
+    if(job.cancelled||!allowsRssFetch(teenModeEnabled(),url)||String(current?.url??"")!==url)return;
     await repo.refreshChannel(Number(id),xml,()=>job.cancelled,feed.mode==='pool');await recordRssOrigin(url,feed.mode);if(!job.cancelled)emitChannel({id,kind:"refresh"});
   })().catch(error=>{if(!job.cancelled)throw error;}).finally(()=>{if(refreshJobs.get(id)===job)refreshJobs.delete(id);});
   return job.promise;
 }
 const originalCache=new OriginalContentCache(db,async(sourceUrl,job)=>{
+  if(teenModeEnabled()&&isRestrictedMediaUrl(sourceUrl))throw Error(TEEN_RSS_DISABLED);
   const path=`original/fetch-${Date.now()}-${++downloadSequence}.html`;
   try {
     const request=hostOperation<DownloadResult>("http.download",{url:sourceUrl,path,temporary:true,text:true,maxBytes:8*1024*1024,timeoutMs:30000,headers:{"User-Agent":"Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"}});
@@ -841,6 +904,7 @@ export async function promoteLocalRssSources():Promise<void>{
   if(!await summaryAccountStore.read())return;
   for(const row of await db.query('SELECT c.id,c.url FROM channels c JOIN rss_local_sources l ON l.url=c.url ORDER BY c.id')){
    if(!await summaryAccountStore.read())return;
+   if(!allowsRssFetch(teenModeEnabled(),String(row.url)))continue;
    try{await refreshChannel(String(row.id));}catch{appLogger.w('RssPool','Local source promotion deferred');}
   }
  })().finally(()=>{promotingLocalRss=undefined;});

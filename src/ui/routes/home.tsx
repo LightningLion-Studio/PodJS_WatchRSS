@@ -1,3 +1,4 @@
+import {TEEN_CLOUD_DISABLED} from '../../settings/teen-mode-policy.ts';
 import {NetworkRecoveryContext} from '../../network/context';
 import type {NetworkRecovery} from '../../network/recovery';
 import {idleHit} from '../../diagnostics/idle-counters';
@@ -45,6 +46,7 @@ interface HomeRoutesProps {
   width: number;
   height: number;
   channels: () => Channel[];
+  teenMode?: () => boolean;
   notesPlacement: HomeScreenProps["notesPlacement"];
   refreshing: () => boolean;
   busy: () => boolean;
@@ -80,9 +82,11 @@ export function HomeRoutes(props: HomeRoutesProps) {idleHit(4);
 
   // A cloud failure must not wait for the user to reopen the cloud page. The
   // active route alone mounts this existing round-list choice surface.
-  const [cloudOwnerChoice,setCloudOwnerChoice]=createSignal(!!readCloudAccountStatus()?.ownerChoiceRequired);
+  const [ownerChoiceRequired,setCloudOwnerChoice]=createSignal(!!readCloudAccountStatus()?.ownerChoiceRequired);
   onCleanup(subscribeCloudAccountStatus(()=>setCloudOwnerChoice(!!readCloudAccountStatus()?.ownerChoiceRequired)));
+  const cloudOwnerChoice = () => !props.teenMode?.() && ownerChoiceRequired();
   const openChannel = (channel: Channel) => {
+    if (props.teenMode?.() && (channel.url === "builtin:bili" || channel.url === "builtin:douyin")) return props.goHome();
     if (channel.url === "builtin:bili") {
       void props.openBili({ name: "entry" });
     } else if (channel.url === "builtin:douyin") {
@@ -118,7 +122,7 @@ export function HomeRoutes(props: HomeRoutesProps) {idleHit(4);
           onProfile={() => void props.go("profile")}
           onNotes={() => void props.go("notes")}
           onRecommend={() => void props.go("recommendations")}
-          onAdd={props.openAdd}
+          onAdd={props.teenMode?.() ? undefined : props.openAdd}
           onChannel={openChannel}
           onMoveChannelToTop={(channel) =>
             props.channelAction(channel.id, "move")
@@ -164,31 +168,34 @@ export function HomeRoutes(props: HomeRoutesProps) {idleHit(4);
           }}
         />
       </Show>
-      <Show when={props.page() === "cloud-sync"}>
-        <CloudSyncScreen
-          width={props.width}
-          height={props.height}
-          active={()=>cloudActive()&&!cloudOwnerChoice()}
-          progress={applicationCloudProgress}
-          keepAwake={keepCloudAwake}
-          load={props.services.readAccountStatus}
-          subscribe={props.services.subscribeAccountStatus}
-          readCloud={readCloudAccountStatus}
-          available={() => readCloudAccountStatus() !== undefined}
-          sync={manualCloud}
-          approval={applicationCloudApproval}
-          approver={applicationCloudApprover}
-          handoff={applicationCloudHandoff}
-          actions={cloudActions}
-          clearLocal={clearLocalPrivateLibrary}
-          onPhone={() => void props.go("phone-connection")}
-          syncV2={applicationSyncV2Ui()}
-          onSyncV2={(target) => { setSyncV2Target(target); void props.go("sync-v2"); }}
-          onError={props.setError}
-          ref={(value) => (props.entry.list = value)}
-        />
+      <Show when={props.page() === "cloud-sync" ? (props.teenMode?.() ? "teen" : "normal") : undefined} keyed>
+        {(mode) => (
+          <CloudSyncScreen
+            width={props.width}
+            height={props.height}
+            active={()=>cloudActive()&&!cloudOwnerChoice()}
+            syncDisabledMessage={mode === "teen" ? TEEN_CLOUD_DISABLED : undefined}
+            progress={mode === "normal" ? applicationCloudProgress : undefined}
+            keepAwake={mode === "normal" ? keepCloudAwake : undefined}
+            load={props.services.readAccountStatus}
+            subscribe={props.services.subscribeAccountStatus}
+            readCloud={mode === "normal" ? readCloudAccountStatus : undefined}
+            available={() => readCloudAccountStatus() !== undefined}
+            sync={manualCloud}
+            approval={mode === "normal" ? applicationCloudApproval : undefined}
+            approver={mode === "normal" ? applicationCloudApprover : undefined}
+            handoff={mode === "normal" ? applicationCloudHandoff : undefined}
+            actions={cloudActions}
+            clearLocal={clearLocalPrivateLibrary}
+            onPhone={() => void props.go("phone-connection")}
+            syncV2={mode === "normal" ? applicationSyncV2Ui() : undefined}
+            onSyncV2={(target) => { setSyncV2Target(target); void props.go("sync-v2"); }}
+            onError={props.setError}
+            ref={(value) => (props.entry.list = value)}
+          />
+        )}
       </Show>
-      <Show when={props.page() === "sync-v2" && applicationSyncV2Ui()}>
+      <Show when={props.page() === "sync-v2" && !props.teenMode?.() && applicationSyncV2Ui()}>
         {(port) => (
           <SyncV2Screen
             width={props.width}

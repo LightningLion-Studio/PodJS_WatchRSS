@@ -57,7 +57,7 @@ const sync=async(manual:boolean,mode?:string)=>{
  serviceStatus.retryAtMillis=owner?.userId==='A'?retryForA:undefined;
  return !!grant;
 };
-mock.module('@podjs/framework/watch',()=>({
+mock.module('@podjs/framework/watch',()=>({kv:{get:()=>undefined},
  lifecycle:()=>life,onLifecycleChange:(fn:(state:string)=>void)=>sub(lifecycleListeners,fn),
 }));
 mock.module('@podjs/framework/services',()=>({fileChunks:{readBytes:async()=>{throw Error('Unexpected archived book read');}},

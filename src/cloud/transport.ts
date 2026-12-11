@@ -73,3 +73,24 @@ export function createCloudTransport(host:CloudHostRequest,guard:CloudGuard=clou
   }finally{if(input)await host('file.delete',{path:input}).catch(()=>{});if(output)await host('file.delete',{path:output}).catch(()=>{});releaseHttpSlot(handles);}
  }};
 }
+
+/** Token rotation can commit on the server as soon as HTTP starts. Fence new
+ * requests but let the dispatched response reach the account store. */
+export function createCloudAccountTransport(
+ host:CloudHostRequest,
+ check:()=>void,
+ options?:Parameters<typeof createCloudTransport>[2],
+):HttpTransport {
+ return {request(request){
+  let dispatched=false;
+  const guard={require(){if(!dispatched)check();}};
+  const accountHost:CloudHostRequest=(method,args)=>{
+   if(method==='http.download'){
+    check();
+    dispatched=true;
+   }
+   return host(method,args);
+  };
+  return createCloudTransport(accountHost,guard,options).request(request);
+ }};
+}

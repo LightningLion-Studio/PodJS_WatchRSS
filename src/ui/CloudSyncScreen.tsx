@@ -43,6 +43,7 @@ export function CloudSyncScreen(props: {
   width: number;
   height: number;
   active: () => boolean;
+  syncDisabledMessage?: string;
   progress?: SyncProgressPort;
   keepAwake?: (owner:string, active:boolean) => Promise<unknown>;
   load: () => Promise<AccountStatusSnapshot | null>;
@@ -120,7 +121,7 @@ export function CloudSyncScreen(props: {
   };
   const scope=()=>scopeOf(status());
   const pending=()=>{syncRevision();return !!recovering()||(props.sync.pendingFor?.(scope(),status()?.cloud?.accountRevision)??props.sync.pending);};
-  if(props.sync.subscribe)onCleanup(props.sync.subscribe(()=>setSyncRevision(value=>value+1)));
+  if(!props.syncDisabledMessage&&props.sync.subscribe)onCleanup(props.sync.subscribe(()=>setSyncRevision(value=>value+1)));
   const [revision, setRevision] = createSignal(0);
   const [loadFailed, setLoadFailed] = createSignal(false);
   const [approval,setApproval]=createSignal<WatchApprovalState>(props.approval?.state??{phase:'idle',message:''});
@@ -153,7 +154,7 @@ export function CloudSyncScreen(props: {
   let loadRevision=0,pageGeneration=0,disposed=false;
   const usable=()=>{
     const cloud=status()?.cloud;
-    return !!(cloud?.lastCompletedAt||cloud?.quotaBytes||cloud?.ownerChoiceRequired||cloud?.v2Failure||cloud?.v2Attention||v2());
+    return !props.syncDisabledMessage && !!(cloud?.lastCompletedAt||cloud?.quotaBytes||cloud?.ownerChoiceRequired||cloud?.v2Failure||cloud?.v2Attention||v2());
   };
   useCachedNetworkContent(usable);
   let accountScope:string|undefined, accountRevision:number|undefined;
@@ -179,6 +180,7 @@ export function CloudSyncScreen(props: {
     setStatus(value);
   });
   if(props.subscribe)onCleanup(props.subscribe(change=>batch(()=>{
+    if(change?.kind==='cloud'&&props.syncDisabledMessage)return;
     if(change?.kind==='cloud'&&props.readCloud){
       const cached=status();
       if(props.active()&&cached&&accountStatusIdentity(cached)){
@@ -223,7 +225,7 @@ export function CloudSyncScreen(props: {
       if(!settleLoad()||request!==loadRevision||!props.active()||status())return;
       ++loadRevision;
       setLoadFailed(true);
-      props.onError('云同步状态读取失败，请重试。');
+      props.onError(props.syncDisabledMessage ? '账号状态读取失败，请重试。' : '云同步状态读取失败，请重试。');
     };
     void props.load().then(value=>{
       if(!settleLoad()||request!==loadRevision||!props.active())return;
@@ -272,6 +274,7 @@ export function CloudSyncScreen(props: {
   const press = (action: CloudSyncAction) => {
     if (!props.active()) return;
     if (action === 'reload' && loadFailed()) { setLoadFailed(false); setRevision(value=>value+1); return; }
+    if (props.syncDisabledMessage) return;
     const current = currentView().button;
     if (!current?.enabled || current.action!==action) return;
     if (action === 'approval') requestApproval();
@@ -339,15 +342,36 @@ export function CloudSyncScreen(props: {
     },
   });
 
+  const appendLogout = (rows: ScrollEntry[], actions: CloudRemediationControl) => {
+    const confirming = armed() === 'logout';
+    rows.push(gap(20),pill(confirming?'再按一次确认退出':'退出账号',false,()=>arm('logout',()=>act(actions.logout())),!actions.busy,confirming),
+      gap(4),centred('退出后本机文章保留，可登录其他账号。',0,14,PHONE_PAGE.secondary,FACTS_WIDTH));
+  };
   const entries = createMemo<ScrollEntry[]>(() => {
     const align = headerAlignment();
-    const view: CloudSyncView = loadFailed() ? {title:'状态读取失败',detail:'请重新读取云同步状态',tone:'error',button:{label:'重新读取',action:'reload',enabled:true}} : currentView();
-    const liveProgress = view.title === '正在同步' && bound() && progressVisible();
     const rows: ScrollEntry[] = [
       // Narrow bounds let the round layout start the page higher instead of pushing a full-width row down.
       {height: 26, bounds: align.round ? centredBounds(inner(), Math.min(inner(), measure('云同步', 23) + 8), 0, 26) : undefined, render: () => <Text class={align.round ? "absolute inset-0 text-center" : "absolute inset-0 text-left"} style={{fontSlot: 23, lineHeight: 26, textColor: PHONE_PAGE.foreground}}>云同步</Text>},
       gap(10),
     ];
+    actionRevision();
+    const actions = props.actions;
+    if (props.syncDisabledMessage) {
+      rows.push(centred(props.syncDisabledMessage, 1, 17, PHONE_PAGE.secondary, Math.min(inner(), DETAIL_WIDTH)), gap(8));
+      const account = status();
+      if (loadFailed()) {
+        rows.push(centred('账号状态读取失败', 1, 17, TONE.error), gap(8), pill('重新读取', false, () => press('reload')));
+      } else {
+        rows.push(centred(account?.phoneLabel ?? (account === null ? '未绑定' : '正在读取账号状态'), 1, 17, PHONE_PAGE.foreground));
+      }
+      if (actions?.message) rows.push(gap(8),centred(actions.message,1,17,TONE.error));
+      if (account && actions) appendLogout(rows, actions);
+      rows.push(gap(24));
+      return rows;
+    }
+
+    const view: CloudSyncView = loadFailed() ? {title:'状态读取失败',detail:'请重新读取云同步状态',tone:'error',button:{label:'重新读取',action:'reload',enabled:true}} : currentView();
+    const liveProgress = view.title === '正在同步' && bound() && progressVisible();
     const headline = Math.min(inner(), 16 + measure(view.title, 22));
     rows.push({height: 21, bounds: centredBounds(inner(), headline, 0, 21), render: () =>
       <View class="absolute" accessibilityLabel={view.title} style={{insetL: (inner() - headline) / 2, insetT: 0, width: headline, height: 21}}>
@@ -398,8 +422,7 @@ export function CloudSyncScreen(props: {
       if (notice.open && props.onSyncV2) { const target = notice.open.target; rows.push(gap(8), pill(notice.open.label, notice.key === 'choice', () => props.onSyncV2!(target))); }
       else if (notice.retry && props.syncV2) rows.push(gap(8), pill(notice.retry, false, () => void props.syncV2!.syncNow().catch(() => {})));
     }
-    actionRevision();
-    const codeState=approval(),fix=cloudRemediationView(status(),codeState),actions=props.actions,busy=!!actions?.busy;
+    const codeState=approval(),fix=cloudRemediationView(status(),codeState),busy=!!actions?.busy;
     if(props.approval&&fix.approvalCode&&['code','committing'].includes(codeState.phase)){
       // Both screens show the same digits; keys are accepted only after "一致" here.
       const code=fix.approvalCode.length===8?`${fix.approvalCode.slice(0,4)} ${fix.approvalCode.slice(4)}`:fix.approvalCode;
@@ -424,10 +447,7 @@ export function CloudSyncScreen(props: {
       rows.push(bar(view.space.fraction), gap(6), centred(view.space.label, 0, 14, PHONE_PAGE.secondary, FACTS_WIDTH));
     }
     if (!fix.needsOwnerChoice && view.lastSynced) rows.push(gap(6), centred(view.lastSynced, 0, 14, PHONE_PAGE.secondary, FACTS_WIDTH));
-    if(props.actions&&fix.canLogout){
-      rows.push(gap(20),pill(armed()==='logout'?'再按一次确认退出':'退出账号',false,()=>arm('logout',()=>act(props.actions!.logout())),!busy,armed()==='logout'),
-        gap(4),centred('退出后本机文章保留，可登录其他账号。',0,14,PHONE_PAGE.secondary,FACTS_WIDTH));
-    }
+    if(actions&&fix.canLogout)appendLogout(rows,actions);
     rows.push(gap(24));
     return rows;
   });

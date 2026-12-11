@@ -14,6 +14,9 @@ import {SyncV3Http} from '../sync-v3/http';
 import type {CloudHostRequest} from './host-ports';
 import {utf8Encode,type HttpTransport} from './types';
 import {bindWrb3} from '../sync-v3/bluetooth-binding';
+import {teenModeEnabled} from '../settings/teen-mode.ts';
+import {TEEN_CLOUD_DISABLED} from '../settings/teen-mode-policy.ts';
+import {cloudModeLifecycle} from './teen-mode.ts';
 import {createSignal} from 'solid-js';
 import {withAccountLease} from '../account/lease';
 import {WatchTokenManager} from '../account/token';
@@ -47,7 +50,7 @@ import {createApproverCrypto} from './approver-crypto';
 import {connectCloudAccountStatus,notifyCloudAccountStatus} from './status';
 import {SYNC_V2_PRODUCT} from '../sync-v2/gate';
 import {watchSyncV2Product,leasedSyncV2Session} from '../sync-v2/product-start';
-import {createCloudTransport} from './transport';
+import {createCloudAccountTransport,createCloudTransport} from './transport';
 import {createV3HeadCache,requestAccountHead,requestHeadPollConfig,requestWatchFeature,WatchHeadPoll} from './head-poll';
 import {syncV2Origin} from '../sync-v2/http';
 import config from '../../pod.config.json';
@@ -66,6 +69,7 @@ function start(){
  const schedule=(ms:number,fn:()=>void)=>{const timer=delay(ms);void timer.result.then(fn).catch(()=>{});return()=>timer.cancel();};
  let headPoll:WatchHeadPoll|undefined;
  let v2Writers=0;
+ let drainV2=()=>Promise.resolve<unknown>(undefined);
  const progress=new SyncProgress(Date.now,schedule,value=>appLogger.i('CloudSyncRound',value));
  let stopProgress:(()=>void)|undefined;
  const observeProgress=()=>{
@@ -80,6 +84,7 @@ function start(){
  let disposed=false,initialized=false,accountReady=false,scheduler:WatchCloudScheduler|undefined,runtime:ReturnType<typeof createCloudRuntime>|undefined,approvals:CloudApprovalController|undefined,pageActive=approvalPageActive,polling=false,cancelPoll=()=>{};
  let approver:CloudApproverController|undefined,cancelApproverPoll=()=>{};
  let syncV2:ReturnType<typeof watchSyncV2Product<import('../ui/sync-v2-view.ts').SyncV2UiPort>>|undefined,syncV2Ready:Parameters<NonNullable<import('./service').CloudSyncPorts['keysReady']>>[0]|undefined;
+ const workerChanges=new Set<Promise<unknown>>();
  let invalidateReaderCache = () => {};
  const libraryChanged = () => {invalidateReaderCache();notifyLibraryChanged('remote');notifyNotesChanged();};
  const cleanups:(()=>void)[]=[onSqlChanged('watchrss-library',libraryChanged)];
@@ -97,7 +102,16 @@ function start(){
  const ready=(async()=>{
   if(!await initializeCloudHost()||disposed)return;
   const guard={require(){cloudGate.require();if(disposed)throw Error('Cloud runtime disposed');}};
-  const host=<T>(method:string,args:Record<string,unknown>)=>{if(method!=='cloud.release'&&method!=='secure.release'&&method!=='file.delete'&&method!=='file.closeText'&&method!=='crypto.closeSealedGzip')guard.require();return hostOperation<T>(method,args).result;};
+  const rawAccountHost=<T>(method:string,args:Record<string,unknown>)=>hostOperation<T>(method,args).result;
+  const host=<T>(method:string,args:Record<string,unknown>)=>{
+   if(method!=='cloud.release'&&method!=='secure.release'&&method!=='file.delete'&&method!=='file.closeText'&&method!=='crypto.closeSealedGzip'&&!(method==='cloud.localTransfer'&&args.active===false))guard.require();
+   const result=hostOperation<T>(method,args).result;
+   if(method==='cloud.schedule'||method==='cloud.cancel'||method==='cloud.enqueue'||method==='cloud.localTransfer'){
+    workerChanges.add(result);
+    void result.finally(()=>workerChanges.delete(result)).catch(()=>{});
+   }
+   return result;
+  };
   // 26.4 P6-10: off by default. Off => no keysReady hook, no v2 request, no UI port.
   let heldKeys=new Map<number,Uint8Array>(),v2Tail:Promise<unknown>=Promise.resolve(),v2Current:(()=>void)|undefined,v2Budget:CloudSyncBudget|undefined;
   const v2Guard={require(){guard.require();if(!v2Current)throw Error('feature_disabled');v2Current();}};
@@ -127,6 +141,7 @@ function start(){
     }
    }).finally(()=>{v2Writers--;headPoll?.update();});
    v2Tail=next.catch(()=>{});
+   drainV2=()=>v2Tail;
    return next;
   };
   const clearV2Keys=()=>{for(const key of heldKeys.values())key.fill(0);heldKeys.clear();};cleanups.push(clearV2Keys);
@@ -263,7 +278,7 @@ function start(){
    const ready=syncV2Ready,account=await summaryAccountStore.read();
    if(!ready||!account||account.userId!==ready.userId)throw Error('cloud_v2_start_unavailable');
    const {accountBoundCasHost}=await import('../sync-v2/product'),accountHost=accountBoundCasHost(v2Host,account,()=>summaryAccountStore.read());
-   const transport=createCloudTransport(accountHost,v2Guard,{progress:()=>v2Progress,callTimeoutMs:45_000,reuseInputName:true}),tokens=new WatchTokenManager(summaryAccountStore,{backendBaseUrl:account.backendBaseUrl,transport});
+   const transport=createCloudTransport(accountHost,v2Guard,{progress:()=>v2Progress,callTimeoutMs:45_000,reuseInputName:true}),tokens=new WatchTokenManager(summaryAccountStore,{backendBaseUrl:account.backendBaseUrl,transport:createCloudAccountTransport(rawAccountHost,()=>v2Guard.require(),{progress:()=>v2Progress,callTimeoutMs:45_000,reuseInputName:true})});
    let cachedSession:{account:Awaited<ReturnType<typeof tokens.freshAccount>>;at:number}|undefined;
    const offSession=summaryAccountStore.subscribe(()=>{cachedSession=undefined;});
    lifetime.onCancel(()=>{cachedSession=undefined;offSession();});
@@ -324,7 +339,7 @@ function start(){
    const key=heldKeys.get(version);
    if(key)return new Uint8Array(key);
   };
-  runtime=createCloudRuntime(host,getLibrarySyncRepository,guard,summaryAccountStore,libraryChanged,execution,{progress,v3Heads:createV3HeadCache(),v3HeadKey,onApprovalComplete:()=>scheduler?.approvalCompleted(),approver:(open,crypto)=>new CloudApproverController({open,crypto:createApproverCrypto(crypto)}),recordDiagnostic:value=>appLogger.i('CloudRecords',value),formatDiagnostic:value=>appLogger.i('CloudFormat',value),primaryV2:SYNC_V2_PRODUCT.syncV2,createSyncV3:createWatchSyncV3,keysReady,syncV2:syncV2Round});approvals=runtime.approvals;approver=runtime.approver;foreground();if(approver)cleanups.push(approver.subscribe(()=>{for(const fn of approverListeners)try{fn();}catch{}armApprover();}));cleanups.push(approvals.subscribe(()=>{notifyApproval();arm();}));
+  runtime=createCloudRuntime(host,getLibrarySyncRepository,guard,summaryAccountStore,libraryChanged,execution,{progress,v3Heads:createV3HeadCache(),v3HeadKey,onApprovalComplete:()=>scheduler?.approvalCompleted(),approver:(open,crypto)=>new CloudApproverController({open,crypto:createApproverCrypto(crypto)}),recordDiagnostic:value=>appLogger.i('CloudRecords',value),formatDiagnostic:value=>appLogger.i('CloudFormat',value),primaryV2:SYNC_V2_PRODUCT.syncV2,createSyncV3:createWatchSyncV3,tokenTransport:createCloudAccountTransport(rawAccountHost,()=>guard.require(),{progress:()=>progress}),keysReady,syncV2:syncV2Round});approvals=runtime.approvals;approver=runtime.approver;foreground();if(approver)cleanups.push(approver.subscribe(()=>{for(const fn of approverListeners)try{fn();}catch{}armApprover();}));cleanups.push(approvals.subscribe(()=>{notifyApproval();arm();}));
   const prefetchEligible = () => !disposed && accountReady && visibility.active &&
     !localTransferActivity.active && !playbackWork.active && runtime?.service.status.syncProtocol === 3 &&
     runtime.service.status.phase === 'complete' && runtime.service.status.member?.readable;
@@ -547,7 +562,8 @@ function start(){
  })();void ready.catch(()=>{});
  return {ready,progress,observeProgress,get approvalState(){return approvals?.state??idleApproval();},get approverState(){return approver?.state??idleApprover();},async pollApprover(){await ready;return !disposed&&!!approver&&approver.poll();},async acceptApprover(id:string){await ready;return !disposed&&!!approver&&approver.accept(id);},async confirmApprover(match:boolean){return !disposed&&!!approver&&approver.confirm(match);},async cancelApprover(){return !disposed&&!!approver&&approver.cancel();},setApprovalForeground(active:boolean){const opened=active&&!pageActive;pageActive=active;foreground();if(opened&&approver?.active)void approver.poll();},async requestApproval(){await ready;return !disposed&&!!approvals&&approvals.request();},async confirmApproval(matches:boolean){return !disposed&&!!approvals&&approvals.confirmMatches(matches);},async cancelApproval(){return !disposed&&!!approvals&&approvals.cancel();},resetApproval(){approvals?.reset();approver?.reset();},notifyKeyDelivered(){if(disposed)return;if(scheduler){approvals?.reset();scheduler.approvalCompleted();return;}void ready.then(()=>{if(disposed)return;approvals?.reset();scheduler?.approvalCompleted();}).catch(()=>{});},async reregister(confirmed:boolean){
   await ready;
-  if(disposed||!runtime)throw Error('client_upgrade_required');
+  if(disposed)throw Error('cloud_operation_superseded');
+  if(!runtime)throw Error('cloud_sync_unavailable');
   const scope=identity,generation=accountGeneration;
   v2Writers++;
   headPoll?.update();
@@ -585,11 +601,37 @@ function start(){
   if(retry)await handoff?.restore(true,options);
   else await handoff?.manual(mode,options);
   return result;
- },dispose(){handoff?.localTransferChanged(false);disposed=true;progress.reset();stopProgress?.();syncV2Ready=undefined;void syncV2?.stop().catch(()=>{});handoff?.dispose();cancelPoll();cancelApproverPoll();approvals?.reset();approver?.reset();scheduler?.dispose();for(const off of cleanups)off();}};
+ },dispose(){
+  handoff?.localTransferChanged(false);
+  disposed=true;
+  progress.reset();stopProgress?.();
+  syncV2Ready=undefined;
+  const stoppedV2=syncV2?.stop();
+  handoff?.dispose();cancelPoll();cancelApproverPoll();approvals?.reset();approver?.reset();scheduler?.dispose();
+  for(const off of cleanups)off();
+  return {
+   scheduling:Promise.allSettled(workerChanges),
+   drained:Promise.allSettled([headPoll?.drainRead(), stoppedV2, drainV2(), ready, scheduler?.drain()]),
+  };
+ }};
 }
-export function startApplicationCloudSync(){return owner??=start();}
-export function stopApplicationCloudSync(){owner?.dispose();owner=undefined;}
-export function manualCloudSync(mode:'all'|'recent128'='recent128',scope?:string,retry=false,generation?:number){cloudGate.require();return owner?.manual(mode,scope,retry,generation)??Promise.resolve(undefined);}
+const cloudMode = cloudModeLifecycle({
+ teenMode: teenModeEnabled,
+ start: () => { owner ??= start(); },
+ stop: () => {
+  const previous=owner;
+  owner=undefined;
+  return previous?.dispose()??{scheduling:Promise.resolve(),drained:Promise.resolve()};
+ },
+ cancelWorker: () => hostOperation<void>('cloud.cancel',{}).result,
+});
+export function startApplicationCloudSync(){cloudMode.start();return owner??{ready:Promise.resolve()};}
+export function stopApplicationCloudSync(){cloudMode.stop();}
+export function refreshApplicationCloudMode(){cloudMode.refresh();}
+export function manualCloudSync(mode:'all'|'recent128'='recent128',scope?:string,retry=false,generation?:number){
+ if(teenModeEnabled())return Promise.reject(Error(TEEN_CLOUD_DISABLED));
+ cloudGate.require();return owner?.manual(mode,scope,retry,generation)??Promise.resolve(undefined);
+}
 export function notifyCloudKeyDelivered(){if(!cloudGate.allowed)return;owner?.notifyKeyDelivered();}
 export const applicationCloudProgress:import('./sync-progress').SyncProgressPort={
  get snapshot(){return owner?.progress.snapshot;},
@@ -598,10 +640,15 @@ export const applicationCloudProgress:import('./sync-progress').SyncProgressPort
   return ()=>{progressListeners.delete(fn);owner?.observeProgress();};
  },
 };
-export const applicationCloudApproval={get state(){return owner?.approvalState??idleApproval();},subscribe(fn:()=>void){approvalListeners.add(fn);return()=>{approvalListeners.delete(fn);};},request(){return startApplicationCloudSync().requestApproval();},confirmMatches(matches:boolean){return owner?.confirmApproval(matches)??Promise.resolve(false);},cancel(){return owner?.cancelApproval()??Promise.resolve(false);},setForeground(active:boolean){approvalPageActive=active;owner?.setApprovalForeground(active);}};
-export const applicationCloudApprover={get state(){return owner?.approverState??idleApprover();},subscribe(fn:()=>void){approverListeners.add(fn);return()=>{approverListeners.delete(fn);};},poll(){return startApplicationCloudSync().pollApprover();},accept(requestId:string){return startApplicationCloudSync().acceptApprover(requestId);},confirm(match:boolean){return owner?.confirmApprover(match)??Promise.resolve(false);},cancel(){return owner?.cancelApprover()??Promise.resolve(false);},setForeground(active:boolean){applicationCloudApproval.setForeground(active);}};
+export const applicationCloudApproval={get state(){return owner?.approvalState??idleApproval();},subscribe(fn:()=>void){approvalListeners.add(fn);return()=>{approvalListeners.delete(fn);};},request(){return owner?.requestApproval()??Promise.resolve(false);},confirmMatches(matches:boolean){return owner?.confirmApproval(matches)??Promise.resolve(false);},cancel(){return owner?.cancelApproval()??Promise.resolve(false);},setForeground(active:boolean){approvalPageActive=active;owner?.setApprovalForeground(active);}};
+export const applicationCloudApprover={get state(){return owner?.approverState??idleApprover();},subscribe(fn:()=>void){approverListeners.add(fn);return()=>{approverListeners.delete(fn);};},poll(){return owner?.pollApprover()??Promise.resolve(false);},accept(requestId:string){return owner?.acceptApprover(requestId)??Promise.resolve(false);},confirm(match:boolean){return owner?.confirmApprover(match)??Promise.resolve(false);},cancel(){return owner?.cancelApprover()??Promise.resolve(false);},setForeground(active:boolean){applicationCloudApproval.setForeground(active);}};
 /** Local confirmation is mandatory; a clear action must supply the complete local-library cleanup. */
-export const applicationCloudActions={async logout(){owner?.resetApproval();await summaryAccountStore.clear();},async resolveOwner(choice:'clear'|'merge',confirmed:boolean,clearLocal?:()=>Promise<void>){if(!confirmed)throw Error('explicit_owner_choice_required');const account=await summaryAccountStore.read();if(!account)throw Error('account_missing');await summaryAccountStore.resolveLibraryOwner(account,choice,clearLocal,true);const scope=cloudAccountIdentity(account);await owner?.ownerResolved(scope);void owner?.manual('recent128',scope).catch(()=>{});},reregister(confirmed:boolean){if(!confirmed)return Promise.reject(Error('device_reregistration_requires_confirmation'));return startApplicationCloudSync().reregister(true);}};
+export const applicationCloudActions={async logout(){owner?.resetApproval();await summaryAccountStore.clear();},async resolveOwner(choice:'clear'|'merge',confirmed:boolean,clearLocal?:()=>Promise<void>){if(teenModeEnabled())throw Error(TEEN_CLOUD_DISABLED);if(!confirmed)throw Error('explicit_owner_choice_required');const account=await summaryAccountStore.read();if(!account)throw Error('account_missing');await summaryAccountStore.resolveLibraryOwner(account,choice,clearLocal,true);const scope=cloudAccountIdentity(account);await owner?.ownerResolved(scope);void owner?.manual('recent128',scope).catch(()=>{});},async reregister(confirmed:boolean){
+ if(!confirmed)throw Error('device_reregistration_requires_confirmation');
+ if(teenModeEnabled())throw Error(TEEN_CLOUD_DISABLED);
+ if(!owner)throw Error('cloud_sync_unavailable');
+ return owner.reregister(true);
+}};
 
 /** UI hook: OS scheduling is best effort; queued does not claim worker completion. */
 export const applicationCloudHandoff={subscribe(fn:()=>void){handoffListeners.add(fn);return()=>{handoffListeners.delete(fn);};},get state(){return owner?.handoffState??{phase:'idle' as const};},async workerState(){cloudGate.require();return hostOperation<{state:string}>('cloud.workState',{}).result;}};

@@ -1,3 +1,4 @@
+import {allowsRssSource, isRestrictedMediaUrl} from '../../settings/teen-mode-policy.ts';
 import { Show } from "solid-js";
 import { biliVideoTarget, douyinVideoTarget } from "../../reader/media.ts";
 import {
@@ -16,6 +17,7 @@ interface SavedRoutesProps {
   active: () => boolean;
   width: number;
   height: number;
+  teenMode: () => boolean;
   items: () => SavedDisplayItem[];
   articles: () => Article[];
   loading: () => boolean;
@@ -31,6 +33,15 @@ interface SavedRoutesProps {
 }
 
 export function SavedRoutes(props: SavedRoutesProps) {
+  const items = () => {
+    if(!props.teenMode())return props.items();
+    const articles=new Map(props.articles().map(article=>[article.id,article]));
+    return props.items().filter(item=>{
+      const article=articles.get(item.articleId??"");
+      return item.kind === "rss" && !!article?.channelUrl && allowsRssSource(true, article.channelUrl)
+        && !isRestrictedMediaUrl(article.link) && !isRestrictedMediaUrl(article.videoUrl);
+    });
+  };
   const openItem = (item: SavedDisplayItem) => {
     if (item.kind === "rss") {
       const article = props
@@ -64,13 +75,18 @@ export function SavedRoutes(props: SavedRoutesProps) {
         height={props.height}
         active={props.active()}
         type={props.page() === "saved" ? "favorite" : "watchLater"}
-        items={props.items()}
+        items={items()}
         loading={props.loading()}
         undoVisible={props.undoVisible()}
         onOpen={openItem}
         onRemove={(item) => void props.remove(item)}
         onUndo={() => void props.undo()}
-        onReorder={(items) => void props.reorder(items)}
+        onReorder={(ordered) => {
+          if(!props.teenMode()){void props.reorder(ordered);return;}
+          const visible=new Set(ordered.map(item=>item.key));
+          let index=0;
+          void props.reorder(props.items().map(item=>visible.has(item.key)?ordered[index++]!:item));
+        }}
         onError={props.setError}
         onSync={() => props.openExport(props.page() === "saved" ? "favorite" : "watchLater")}
         ref={(value) => (props.entry.list = value)}

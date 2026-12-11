@@ -5,6 +5,7 @@ import type {AccountCloudStatus} from '../src/account/status';
 import {WatchAccountStore} from '../src/account/store';
 import type {WatchAccountState} from '../src/account/types';
 import {MANUAL_INTENT_KEY} from '../src/cloud/manual-handoff';
+let teenMode=false,hostAvailable=true;
 let life='active',display={interactive:true,resumed:true};const lifecycleListeners=new Set<(state:string)=>void>(),displayListeners=new Set<(value:typeof display)=>void>();
 const stateSql=stateSqlFixture();const calls:{method:string;args:any}[]=[],secure=new Map<string,string>();let finish!:(success:boolean)=>void,assertRun!:()=>void;
 const modes:[boolean,string|undefined][]=[];
@@ -22,7 +23,7 @@ const store=new WatchAccountStore({
 let faultFor:string|undefined,faults=0;
 const libraryChanges:(string|undefined)[]=[];
 const manualCalls:{scope?:string;account:string|undefined;token:string|undefined}[]=[];
-mock.module('@podjs/framework/watch',()=>({lifecycle:()=>life,onLifecycleChange:(fn:any)=>{lifecycleListeners.add(fn);return()=>lifecycleListeners.delete(fn);}}));
+mock.module('@podjs/framework/watch',()=>({kv:{get:(key:string)=>key==='watchrss.settings'?{teenMode}:undefined},lifecycle:()=>life,onLifecycleChange:(fn:any)=>{lifecycleListeners.add(fn);return()=>lifecycleListeners.delete(fn);}}));
 mock.module('@podjs/framework/services',()=>({fileChunks:{readBytes:async()=>{throw Error('Unexpected archived book read');}},
  displayPower:{state:async()=>display,onChange:(fn:any)=>{displayListeners.add(fn);return()=>displayListeners.delete(fn);}},
  onSqlChanged:()=>()=>{},onNetworkChange:()=>()=>{},delay:()=>({result:new Promise(()=>{}),cancel(){}}),
@@ -33,7 +34,7 @@ mock.module('@podjs/framework/services',()=>({fileChunks:{readBytes:async()=>{th
   return {exists:secure.has(args.key),value:secure.get(args.key)};
  }if(method==='secure.set')secure.set(args.key,args.value);if(method==='secure.delete')secure.delete(args.key);if(method==='secure.compareAndSet'){if((secure.get(args.key)??null)!==args.expected)return {updated:false};if(args.value===null)secure.delete(args.key);else secure.set(args.key,args.value);return {updated:true};}if(method==='secure.update'){for(const [k,v]of Object.entries(args.expected??{}))if((secure.get(k)??null)!==v)return {updated:false};for(const [k,v]of Object.entries(args.values)){if(v===null)secure.delete(k);else secure.set(k,String(v));}return {updated:true};}return {};})(),cancel(){}}),
 }));
-mock.module('../src/cloud/host.ts',()=>({initializeCloudHost:async()=>true}));
+mock.module('../src/cloud/host.ts',()=>({initializeCloudHost:async()=>hostAvailable}));
 mock.module('../src/cloud/gate.ts',()=>({cloudGate:{allowed:true,require(){}}}));
 mock.module('../src/llm/runtime.ts',()=>({summaryAccountStore:store}));
 mock.module('../src/core/library-mutations.ts',()=>({subscribeLibraryMutations:()=>()=>{}}));
@@ -41,6 +42,7 @@ mock.module('../src/services.ts',()=>({getLibrarySyncRepository:async()=>({}),no
 let cloudStatus:()=>AccountCloudStatus|undefined=()=>undefined;
 mock.module('../src/cloud/status.ts',()=>({connectCloudAccountStatus:(read:typeof cloudStatus)=>{cloudStatus=read;return()=>{cloudStatus=()=>undefined;};},notifyCloudAccountStatus(){}}));
 mock.module('../src/cloud/runtime.ts',()=>({createCloudRuntime:(...args:any[])=>({
+ clearAdoptionScan(){},
  inspectOwner:async()=>true,
  approvals:{active:false,state:{phase:'idle'},subscribe:()=>()=>{},setForeground(){},reset(){}},
  service:{status:{phase:'idle'},reset(){},subscribe:()=>()=>{},syncNowResult:async(manual:boolean,mode?:string,scope?:string)=>{
@@ -52,7 +54,7 @@ mock.module('../src/cloud/runtime.ts',()=>({createCloudRuntime:(...args:any[])=>
   return {ok:await result};
  }},
 })}));
-const {startApplicationCloudSync,stopApplicationCloudSync,manualCloudSync,applicationCloudApproval,applicationCloudHandoff}=await import('../src/cloud/application');
+const {startApplicationCloudSync,stopApplicationCloudSync,manualCloudSync,applicationCloudApproval,applicationCloudHandoff,applicationCloudActions}=await import('../src/cloud/application');
 const {localTransferActivity}=await import('../src/sync/local-transfer');
 const flush=async()=>{await new Promise(resolve=>setTimeout(resolve,0));for(let i=0;i<80;i++)await Promise.resolve();};
 test('production application keeps manual work on page exit, hands HOME/lock to OS, and exports local BLE hold',async()=>{
@@ -129,4 +131,27 @@ test('account readiness invalidates the Home shelf without a completed sync',asy
   await store.clear();await flush();
   expect(libraryChanges).toContain('remote');
  }finally{stopApplicationCloudSync();await flush();}
+});
+
+test('reregistration reports the actual local availability before cloud startup',async()=>{
+ await expect(applicationCloudActions.reregister(false)).rejects.toThrow('device_reregistration_requires_confirmation');
+ await expect(applicationCloudActions.reregister(true)).rejects.toThrow('cloud_sync_unavailable');
+ hostAvailable=false;
+ try {
+  await startApplicationCloudSync().ready;
+  await expect(applicationCloudActions.reregister(true)).rejects.toThrow('cloud_sync_unavailable');
+ } finally {
+  stopApplicationCloudSync();
+  hostAvailable=true;
+ }
+ teenMode=true;
+ try {
+  await expect(applicationCloudActions.reregister(true)).rejects.toThrow('青少年模式已关闭云同步');
+  accounts.clear();
+  await store.save(account);
+  await applicationCloudActions.logout();
+  expect(await store.read()).toBeNull();
+ } finally {
+  teenMode=false;
+ }
 });

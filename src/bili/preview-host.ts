@@ -1,3 +1,5 @@
+import {teenModeEnabled} from '../settings/teen-mode.ts';
+import {TEEN_MEDIA_DISABLED} from '../settings/teen-mode-policy.ts';
 import { fileChunks, hostOperation, delay, bytesToBase64, base64ToBytes, stringToUtf8, type DownloadResult } from '@podjs/framework/services';
 import { kv } from '@podjs/framework/watch';
 import type { BiliClient } from './client.ts';
@@ -22,9 +24,10 @@ export function createHostBiliPreview(client: Pick<BiliClient, 'resolvePlayback'
       return { Referer: 'https://www.bilibili.com/', 'User-Agent': 'Mozilla/5.0',
         ...(session ? { Cookie: Object.entries(session.cookies).map(([key, value]) => `${key}=${value}`).join('; ') } : {}) };
     },
-    download: (url, path, headers, maxBytes) => hostOperation<DownloadResult>('http.download', {
-      url, path, headers, maxBytes, callTimeoutMs: 120000,
-    }),
+    download: (url, path, headers, maxBytes) => {
+      if(teenModeEnabled())throw Error(TEEN_MEDIA_DISABLED);
+      return hostOperation<DownloadResult>('http.download', {url, path, headers, maxBytes, callTimeoutMs: 120000});
+    },
     stat: fileChunks.stat, write: fileChunks.write, read: fileChunks.read, append: fileChunks.append,
     hash: fileChunks.hash, commit: fileChunks.commit, remove: fileChunks.remove, touch: fileChunks.touch, wait: delay,
   }, managedCache);

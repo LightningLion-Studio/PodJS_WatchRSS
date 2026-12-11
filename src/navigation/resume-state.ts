@@ -1,3 +1,4 @@
+import { teenModeBlocksRoute } from '../settings/teen-mode-policy.ts';
 import { douyinActionItem } from '../douyin/action-item.ts';
 const RESUME_KEY = "watchrss.resume-state.v1";
 
@@ -113,7 +114,8 @@ export function validateResumeTarget(value: unknown): ResumeTarget | null {
 
 const NATIVE_RESUMABLE_DOUYIN = new Set(["entry", "feed", "detail", "history"]);
 
-export function resumeTargetForStack(entries: readonly ResumeStackEntry[]): ResumeTarget {
+export function resumeTargetForStack(entries: readonly ResumeStackEntry[], teenMode = false): ResumeTarget {
+  if (teenMode && entries.some(teenModeBlocksRoute)) return { version: 1, kind: "home" };
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index]!;
     if (entry.page === "video" && entry.playback?.platform === "douyin") {
@@ -145,8 +147,9 @@ export function resumeTargetForStack(entries: readonly ResumeStackEntry[]): Resu
 export async function resolveResumeTarget<TArticle>(
   target: ResumeTarget | null,
   resolver: { hasChannel(id: string): boolean | Promise<boolean>; getArticle(id: string): Promise<TArticle | null> },
+  teenMode = false,
 ): Promise<ResolvedResumeTarget<TArticle>> {
-  if (!target || target.kind === "home") return { version: 1, kind: "home" };
+  if (!target || target.kind === "home" || (teenMode && teenModeBlocksRoute({page: target.kind}))) return { version: 1, kind: "home" };
   if (target.kind === "articles") {
     return await resolver.hasChannel(target.channelId) ? target : { version: 1, kind: "home" };
   }

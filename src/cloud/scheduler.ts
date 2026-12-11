@@ -230,5 +230,6 @@ export class WatchCloudScheduler {
  fenceAccount(){this.guard.require();this.accountRevision++;this.ports.headPoll?.resetAccount();this.approvalPending=undefined;this.pendingNote=undefined;this.noteDue=undefined;this.lastNoteStart=-Infinity;this.localChangeDue=undefined;this.lastLocalChangeStart=-Infinity;this.retryOnWake=undefined;}
  accountChanged(){this.fenceAccount();this.scheduleAccount();}
  scheduleAccount(){this.guard.require();this.scheduleRevision++;this.pendingManual=undefined;void this.setUpgradeRequired(false).catch(()=>{});this.cancelTimer?.();this.cancelTimer=undefined;this.last=-Infinity;this.retryAt=undefined;this.trigger("account");}
+ drain(){return this.running?.catch(()=>{});}
  dispose(){this.disposed=true;this.ports.headPoll?.update();this.cancelTimer?.();this.cancelTimer=undefined;}
 }

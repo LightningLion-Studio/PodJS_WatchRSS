@@ -224,3 +224,61 @@ for(const hasCache of [true,false])test(`offline single-channel pull refresh ${h
   expect(state().at(-1)).toBe('reader');
  }
 });
+
+test('the settings switch hides home and recommendation entries until disabled again',async()=>{
+ kv.set(INITIAL_DISCLOSURE_KEY,JSON.stringify(true));
+ const source={id:'official',title:'Official feed',url:'https://sspai.com/feed'};
+ const custom={id:'custom',title:'Custom feed',url:'https://example.invalid/feed'};
+ const appServices={...services,listChannels:async()=>[channel('bili'),channel('douyin'),source,custom]};
+ await mount(undefined,[{page:'home'},{page:'settings'}],appServices);
+ expect(text()).toContain('从手机输入');
+ confirm('青少年模式');
+ await settle();
+ expect(watch.kv.get<{teenMode:boolean}>('watchrss.settings')?.teenMode).toBe(true);
+ expect(text()).not.toContain('从手机输入');
+ expect(text()).toContain('Official feed');
+ expect(text()).not.toContain('Custom feed');
+ expect(button('bili，')).toBeUndefined();
+ expect(button('douyin，')).toBeUndefined();
+ stop!();stop=undefined;
+ await mount(undefined,[{page:'home'},{page:'recommendations'}],appServices);
+ expect(text()).toContain('少数派');
+ expect(text()).toContain('36氪');
+ expect(text()).not.toContain('哔哩哔哩');
+ expect(text()).not.toContain('抖音');
+ stop!();stop=undefined;
+ await mount(undefined,[{page:'home'},{page:'settings'}],appServices);
+ confirm('青少年模式');
+ await settle();
+ expect(watch.kv.get<{teenMode:boolean}>('watchrss.settings')?.teenMode).toBe(false);
+ expect(text()).toContain('Custom feed');
+ expect(button('bili，')).toBeDefined();
+ expect(button('douyin，')).toBeDefined();
+});
+
+test('teen mode renders the cloud notice without a sync action and keeps account and phone entries',async()=>{
+ watch.kv.set(INITIAL_DISCLOSURE_KEY,true);
+ watch.kv.set('watchrss.settings',{teenMode:true});
+ await mount(undefined,[{page:'home'},{page:'profile'},{page:'cloud-sync'}]);
+ expect(state()).toEqual(['home','profile','cloud-sync']);
+ expect(text()).toContain('青少年模式已关闭云同步');
+ expect(text()).toContain('账号');
+ expect(text()).toContain('连接手机');
+ expect(button('立即同步')).toBeUndefined();
+});
+
+test('teen mode adds an official recommendation without mounting custom input',async()=>{
+ watch.kv.set(INITIAL_DISCLOSURE_KEY,true);
+ watch.kv.set('watchrss.settings',{teenMode:true});
+ const source={id:'official',title:'Official feed',url:'https://sspai.com/feed'};
+ const added:string[]=[];
+ const appServices={...services,listChannels:async()=>added.length?[source]:[],
+  addChannel:async(url:string)=>{added.push(url);return source;},input:()=>{throw Error('custom input mounted');}};
+ await mount(undefined,[{page:'home'},{page:'recommendations'}],appServices);
+ confirm('少数派');
+ await settle();
+ confirm('添加 RSS 地址');
+ await settle();
+ expect(added).toEqual([source.url]);
+ expect(state()).toEqual(['home','recommendations','recommendations','articles']);
+});

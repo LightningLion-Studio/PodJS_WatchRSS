@@ -1,6 +1,7 @@
 import {initializeMemoSchema} from '../notes/schema';
 import {createWatchSyncV3} from '../sync-v3/watch-runtime';
 import {SyncV3Error} from '../sync-v3/http';
+import {backgroundCloudRequest,backgroundTeenMode,isCloudTeenModeError} from './teen-mode';
 /** P6 headless control + v2 business + independent bodies. Never opens a
  * legacy business snapshot/records service. Selected at build time. */
 import type {BackgroundContext,BackgroundOutcome} from '@podjs/framework/background-handler';
@@ -51,7 +52,7 @@ export async function runSyncV2Background(context:BackgroundContext):Promise<Bac
  if(!context.request)return 'failure';
  const gate=new CloudGate(),window=new WorkWindow({deadlineMs:context.deadlineMs,reserveMillis:10000,expired:()=>new CloudSyncDeadlineError()});
  const raw:CloudHostRequest=async<T>(method:string,args:Record<string,unknown>)=>{try{return await context.request!('cloud.host',{method,args:secureCallsite(method,args)}) as T;}catch(error){throw cloudHostFailure(error,method);}};
- const bounded=windowedHost(raw,window),guard={require(){gate.require();if(context.isCancelled())throw Error('cloud_sync_suspended');}};
+ const bounded=windowedHost(backgroundCloudRequest(context,raw),window),guard={require(){gate.require();if(context.isCancelled())throw Error('cloud_sync_suspended');}};
  const host:CloudHostRequest=async<T>(method:string,args:Record<string,unknown>)=>{
   if(['cloud.release','secure.release','file.delete','file.closeText','crypto.closeSealedGzip'].includes(method))return window.cleanup(()=>raw<T>(method,args));
   guard.require();return bounded<T>(method,args);
@@ -60,6 +61,7 @@ export async function runSyncV2Background(context:BackgroundContext):Promise<Bac
  const complete=async()=>{if(intent)await completeManualIntent(host,intent);};
  const progress=new SyncProgress(Date.now,()=>()=>{},line=>{summary=line;},'background');
  try{
+  if(await backgroundTeenMode(context))return 'success';
   if(!await gate.initialize(()=>raw('app.buildInfo',{})))return 'failure';
   const consent=await context.request('kv.get',{key:ONBOARDING_KEY}) as {exists:boolean;value?:unknown};
   if(startupDestination(new OnboardingStore({get:()=>consent.exists?consent.value:undefined,set:()=>{throw Error('consent_required');}}).load())!=='content')return 'success';
@@ -120,6 +122,7 @@ export async function runSyncV2Background(context:BackgroundContext):Promise<Bac
    const opened=await openApplicationSyncV2Core({singleRound:true,prepareLibrary:initialize,progress:()=>progress,remainingMillis:()=>window.remainingMillis(),host,cleanupHost:cleanup,transport,account,legacyDeviceId:deviceId,repository:library,session,keys:keys,bootstrap:async()=>{await session();return {accountId:accountIdFromUserId(account.userId),syncV2:bootstrap.syncV2,devices:bootstrap.devices,libraryEpoch:bootstrap.libraryEpoch,contentGeneration:bootstrap.contentGeneration};},allowBodies:async()=>!!intent||network.wifi&&network.metered===false});
    try{
     const result=opened?.initialResult??{completionError:'cloud_v2_repo_missing'};
+    if(result.completionError&&await backgroundTeenMode(context))return 'success';
     if(result.completionError&&!result.chunked)diagnostic.report(recordFailureDiagnostic(Error(result.completionError)));
     const outcome=await finishSyncV2Background(result,complete);
     if(outcome==='success')progress.finish('complete');
@@ -127,6 +130,7 @@ export async function runSyncV2Background(context:BackgroundContext):Promise<Bac
    }finally{await opened?.close();}
   });
  }catch(error){
+  if(isCloudTeenModeError(error))return 'success';
   if(error instanceof CloudSyncDeadlineError||error instanceof SyncV3Error&&(error.status===429||error.status>=500||error.code==='library_changed'))return 'retry';
   diagnostic.report(recordFailureDiagnostic(error));
   if(retryableV2Background(error))return 'retry';
