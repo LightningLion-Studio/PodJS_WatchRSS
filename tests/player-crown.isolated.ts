@@ -20,15 +20,17 @@ let pendingReply: Promise<void> | undefined;
 const writes: [number, number][] = [];
 const timers: {ms: number; fire(): void; cancelled: boolean}[] = [];
 const realNow = Date.now;
-const snapshot = () => ({ok:true, state:'playing', positionMs:100, durationMs:10000, width:540, height:960,
+let observation=0;
+const snapshot = () => ({audioSequence:++observation,ok:true, state:'playing', positionMs:100, durationMs:10000, width:540, height:960,
  volume:index/16, volumeMax:16, volumeIndex:index, muted, silenced, hasRenderedFirstFrame:true, sourceGeneration:7, presented:true});
+let lastReply: ReturnType<typeof snapshot>;
 const port:any = {
  prepare: () => ({result:Promise.resolve(snapshot()),cancel(){}}),
  setVolume: async (target:number, direction:number) => {
    writes.push([target*16,direction]);
    index = Math.round(target*16);
    if (direction > 0 && index > 0) muted = silenced = false;
-   const reply = snapshot();
+   const reply = lastReply = snapshot();
    await pendingReply;
    return reply;
  },
@@ -153,4 +155,50 @@ test('overlay uses one deadline and audio changes leave player state subscribers
  expect(samples).toBe(publications);
  stateChanged(snapshot());await flush();
  expect(samples).toBeGreaterThan(publications);
+});
+
+test('a delayed audio event or state cannot undo a newer system readback', async () => {
+ const f=await mount();
+ f.rotate(45_000); await flush();
+ const old=lastReply;
+ f.rotate(45_000); await flush();
+ expect(f.text()).toContain('63%');
+ audioChanged(old);
+ expect(f.text()).toContain('63%');
+ stateChanged(old);
+ expect(f.text()).toContain('63%');
+ f.rotate(45_000); await flush();
+ expect(writes).toEqual([[9,1],[10,1],[11,1]]);
+ // A genuine external adjustment to the same old index must still win.
+ index=9; audioChanged(snapshot());
+ expect(f.text()).toContain('56%');
+});
+
+test('a deferred frame carrying an old audio observation cannot cancel queued rotation', async () => {
+ const f=await mount();
+ f.rotate(45_000); await flush();
+ const old=lastReply;
+ f.rotate(45_000); await flush();
+ let release!:()=>void;
+ pendingReply=new Promise(resolve=>release=resolve);
+ f.rotate(45_000); f.rotate(45_000);
+ audioChanged(old);
+ release(); await flush();
+ expect(writes).toEqual([[9,1],[10,1],[11,1],[12,1]]);
+ expect(f.text()).toContain('75%');
+});
+
+for (const direction of [1,-1]) test(`same-source delayed echoes preserve every low-volume step (${direction})`, async () => {
+ index=direction===1?0:3;
+ const f=await mount();
+ const display:number[]=[];
+ let prior:ReturnType<typeof snapshot>|undefined;
+ for(let n=0;n<3;n++){
+   for(let tick=0;tick<3;tick++) { now+=20; f.rotate(direction*15_000); await flush(); }
+   if(prior)audioChanged(prior);
+   prior=lastReply;
+   display.push(Number(f.text().split('%')[0]));
+ }
+ expect(display).toEqual(direction===1?[6,13,19]:[13,6,0]);
+ expect(writes.map(([target])=>target)).toEqual(direction===1?[1,2,3]:[2,1,0]);
 });

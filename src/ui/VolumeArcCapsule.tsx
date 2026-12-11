@@ -1,7 +1,6 @@
 import { Show } from "solid-js";
 import { Image, Text, View } from "@pocketjs/framework/components";
-import { StrokeArc } from "@podjs/framework/stroke-arc";
-import { volumeArcExtent, volumeArcFill, volumeArcLayout, volumeArcStyle } from "./volume-arc.ts";
+import { volumeArcExtent, volumeArcFill, volumeArcLayout, volumeArcPoint } from "./volume-arc.ts";
 
 /** Shared 233-unit canvas; callers scale it to the screen like the player controls. */
 export const VOLUME_ARC = volumeArcLayout(233);
@@ -24,14 +23,20 @@ export function VolumeArcCapsule(props: { width: number; height: number; percent
   const place = () => canvasPlacement(props.width, props.height);
   const fill = () => {
     const level = volumeArcFill(L, props.percent);
-    return level && volumeArcStyle(L, L.tickRadius, L.tickWidth, level.fromDeg, level.toDeg);
+    return level && volumeArcPoint(L, level.fromDeg, L.tickRadius);
   };
   return <View debugName="VolumeArcCapsule" accessibilityLabel={`音量 ${props.percent}%`} class="absolute" style={{ insetL: place().left, insetT: place().top, width: 233, height: 233, scale: place().scale, originX: 0, originY: 0 }}>
     <View class="absolute overflow-hidden" style={{insetL: 155, insetT: 18, width: 70, height: 80}}>
       <Image accessibilityHidden src="../assets/icons/volume-capsule.svg" class="absolute" style={{insetL: -27, insetT: -18, width: 128, height: 128}}/>
     </View>
-    <Show when={fill()}>{level => <StrokeArc cx={L.cx} cy={L.cy} radius={L.tickRadius} strokeWidth={L.tickWidth}
-      start={level().arcStart} sweep={level().arcSweep} color={0xff6026ff} scale={place().scale}/>}</Show>
+    {/* The tick rises monotonically. Reveal the baked track from the bottom
+        and round its moving end without rasterizing a texture per index. */}
+    <Show when={fill()}>{tip => <>
+      <View class="absolute overflow-hidden" style={{insetL: 176, insetT: tip().y, width: 64, height: 84 - tip().y}}>
+        <Image accessibilityHidden src="../assets/icons/volume-level.svg" class="absolute left-[0]" style={{insetT: 20 - tip().y, width: 64, height: 64}}/>
+      </View>
+      <View accessibilityHidden class="absolute rounded-[1] bg-[#ff6026]" style={{insetL: tip().x - L.tickWidth / 2, insetT: tip().y - L.tickWidth / 2, width: L.tickWidth, height: L.tickWidth}}/>
+    </>}</Show>
     <Show when={props.muted || props.percent <= 0} fallback={<Image src="../assets/icons/speech-volume-overlay.svg" class="absolute" style={{ insetL: L.icon.x - ICON / 2, insetT: L.icon.y - ICON / 2, width: ICON, height: ICON, rotate: L.icon.rotate }} />}>
       <Image src="../assets/icons/speech-volume-off-overlay.svg" class="absolute" style={{ insetL: L.icon.x - ICON / 2, insetT: L.icon.y - ICON / 2, width: ICON, height: ICON, rotate: L.icon.rotate }} />
     </Show>

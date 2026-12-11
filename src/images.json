@@ -10,6 +10,9 @@
     "linear": true,
     "psm": 2
   },
+  "../assets/icons/volume-level.svg": {
+    "linear": true
+  },
   "../assets/icons/volume-capsule.svg": {
     "linear": true
   },

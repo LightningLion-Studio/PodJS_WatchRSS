@@ -7,7 +7,7 @@ const icon = (name: string) => readFileSync(new URL("../assets/icons/" + name, i
 
 test("rotated player artwork and the volume capsule use linear filtering", () => {
   const images = JSON.parse(readFileSync(new URL("../src/images.json", import.meta.url), "utf8"));
-  for (const name of ["player-loading", "video-loading-ring", "video-loading-arc", "volume-capsule", "speech-volume-overlay", "speech-volume-off-overlay"]) {
+  for (const name of ["player-loading", "video-loading-ring", "video-loading-arc", "volume-capsule", "volume-level", "speech-volume-overlay", "speech-volume-off-overlay"]) {
     expect(images["../assets/icons/" + name + ".svg"]?.linear).toBe(true);
   }
 });
@@ -64,4 +64,25 @@ test("baked volume artwork matches the round-capped outline and keeps physical e
   expect(exterior).toBeGreaterThan(1000);
   expect(interior).toBeGreaterThan(1000);
   expect(levels.size).toBeGreaterThanOrEqual(12);
+});
+
+test("the volume indicator reveals the baked track without dynamic texture uploads", () => {
+  const run = Bun.spawnSync([process.execPath, "--conditions=browser", "test", "./tests/volume-arc-render.isolated.ts"], {cwd: process.cwd()});
+  expect(run.exitCode, run.stderr.toString()).toBe(0);
+});
+
+test("the active track follows the capsule at both display densities", () => {
+  const l = volumeArcLayout();
+  for (const density of [1, 2]) {
+    const {width, height, rgba} = bakeSvg(icon("volume-level.svg"), density);
+    expect([width, height]).toEqual([64 * density, 64 * density]);
+    for (let i = 0; i <= 100; i++) {
+      const theta = (l.tickStartDeg + (l.tickEndDeg - l.tickStartDeg) * i / 100) * Math.PI / 180;
+      const x = Math.floor((l.cx + l.tickRadius * Math.cos(theta) - 176) * density);
+      const y = Math.floor((l.cy + l.tickRadius * Math.sin(theta) - 20) * density);
+      const offset = 4 * (y * width + x);
+      expect([...rgba.slice(offset, offset + 3)]).toEqual([255, 96, 38]);
+      expect(rgba[offset + 3]).toBeGreaterThan(0);
+    }
+  }
 });

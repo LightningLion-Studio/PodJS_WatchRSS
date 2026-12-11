@@ -274,8 +274,12 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     setVolumePercent(systemVolumePercent(index, max));
     setVolumeMuted(muted);
   };
+  // Service replies run between frames. A frame can still contain an older
+  // audio event or playback snapshot for this same active session.
+  const staleAudio = (value: VideoState) => value.audioSequence !== undefined &&
+    observedAudio?.audioSequence !== undefined && value.audioSequence < observedAudio.audioSequence;
   function observeVolume(value: VideoState, source: "state" | "event" | "reply" = "state") {
-    if (!Number.isFinite(value.volumeIndex ?? value.volume)) return;
+    if (staleAudio(value) || !Number.isFinite(value.volumeIndex ?? value.volume)) return;
     const index = audioIndex(value), max = audioMax(value), previous = observedAudio;
     const moved = !previous || index !== audioIndex(previous) || max !== audioMax(previous);
     const pending = volumeInFlight?.generation === generation ? volumeInFlight : undefined;
@@ -1485,7 +1489,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
       volumeInFlight = command;
       try {
         const next = await media.setVolume(command.index / command.max, command.direction);
-        if (isCurrent() && command.revision === audioRevision) {
+        if (isCurrent() && command.revision === audioRevision && !staleAudio(next)) {
           observeVolume(next, "reply");
           if (!volumeDirty && (audioIndex(next) !== command.index || audioMax(next) !== command.max)) {
             crownPosition = audioIndex(next) * crownUnitsPerStep;
