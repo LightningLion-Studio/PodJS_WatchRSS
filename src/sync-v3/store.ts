@@ -19,7 +19,7 @@ const P = 'sync3_watch_';
 const T_ADOPTED = P + 'adopted', T_ADOPTION = P + 'adoption', T_RECEIPTS = P + 'receipts',
   T_CAS = P + 'cas', T_CURSOR = P + 'cursor', T_ENTITIES = P + 'entities', T_OUTBOX = P + 'outbox',
   T_QUARANTINE = P + 'quarantine', T_OUTBOX_QUARANTINE = P + 'outbox_quarantine', T_HLC = P + 'hlc',
-  T_META = P + 'meta', T_DEFERRED = P + 'deferred';
+  T_META = P + 'meta', T_DEFERRED = P + 'deferred', T_NOTE_OPS = P + 'note_ops';
 const isQuotaExemptIntent = (intent: Intent) => planes[intent.entityType] === 'state' || intent.payload.deleted === true;
 const REV = 'business_sync_revision', CT = 'CREATE TABLE IF NOT EXISTS ' + P;
 const WS = ' WHERE scope=?', WK = WS + ' AND kind=? AND id=?';
@@ -28,6 +28,7 @@ const NT = ' TEXT NOT NULL', SC = 'scope' + NT;
 const baseShelveBackoffMs = 60_000;
 const maxShelveBackoffMs = 24 * 60 * 60 * 1000;
 const schema = [
+  CT + `note_ops (${SC},id${NT},op_id${NT},value${NT},PRIMARY KEY(scope,id,op_id))`,
   CT + 'adopted (scope TEXT PRIMARY KEY)',
   CT + `adoption (scope TEXT PRIMARY KEY,library_id${NT},epoch${NT},revision${NT})`,
   CT + `receipts (${SC},library_id${NT},kind${NT},id${NT},seq${NT},PRIMARY KEY(scope,kind,id))`,
@@ -177,6 +178,7 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
   async commitBusiness(libraryId: string, basis: BusinessRevision, row: StoredProjection, statements: Statement[], complete: boolean) {
     const {entityType: kind, entityId: id, lastSeq: seq} = row.envelope;
     await writeBusiness(this.d, basis, [...await businessProgram(this.d, this.c, this.s, statements), adoptionStmt(this.s, libraryId),
+      ...(kind === 'note' && statements.length ? [{sql: DEL + T_NOTE_OPS + WS + ' AND id=?', params:[this.s,id]}] : []),
       ...(complete ? [{sql: `${INS}${T_RECEIPTS} VALUES (?,?,?,?,?)`, params: [this.s, libraryId, kind, id, seq]}] : [])]);
   }
   async *businessRows(kind: EntityType) {
@@ -402,13 +404,33 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
       params: [stamp, this.s, intent.entityType, intent.entityId],
     })));
   }
+  async isOwnNoteCommit(intent: Intent, latest: Entity, hash: string) {
+    const {entityId:id,opId} = latest;
+    const [row] = await this.d.query(SEL + 'value FROM ' + T_NOTE_OPS + WS + ' AND id=? AND op_id=?',[this.s,id,opId]);
+    if (!row) return false;
+    const proof = await this.c.open(aad(this.s,'note-op',id,opId),String(row.value)) as
+      {contentHash:string; baseVersion:string; ancestor:string};
+    return proof.contentHash === hash && String(BigInt(proof.baseVersion)+1n) === latest.revision &&
+      proof.ancestor === (intent.baseContentHash ?? '') &&
+      (proof.baseVersion === intent.expectedVersion || intent.expectedVersion === '0');
+  }
   async prepare(intent: Intent, seal: () => Promise<Op>) {
     const row = await exact(this.d, this.s, this.c, intent);
     if (!row) throw Error('client_intent_superseded');
     if (typeof row.op === 'string') return JSON.parse(row.op) as Op;
     const {entityType: kind, entityId: id} = intent;
-    const op = canonical(await seal());
-    await this.d.transaction([{sql: `UPDATE ${T_OUTBOX} SET op=?${WK} AND value=? AND op IS NULL`, params: [op, this.s, kind, id, row.value]}]);
+    const sealed = await seal(), op = canonical(sealed);
+    const statements: Statement[] = [{sql: `UPDATE ${T_OUTBOX} SET op=?${WK} AND value=? AND op IS NULL`, params: [op, this.s, kind, id, row.value]}];
+    // Retain proof across outbox replacement and lost responses until projection.
+    if (kind === 'note' && !sealed.deleted && intent.payload.contentSha256) {
+      const proof = await this.c.seal(aad(this.s,'note-op',id,sealed.opId),{
+        contentHash:intent.payload.contentSha256,baseVersion:sealed.expectedVersion,ancestor:intent.baseContentHash ?? '',
+      });
+      statements.push({sql:`${INS}${T_NOTE_OPS} ${SEL}?,?,?,? WHERE changes()=1`,params:[this.s,id,sealed.opId,proof]},
+        {sql:`${DEL}${T_NOTE_OPS} WHERE rowid IN (${SEL}rowid FROM ${T_NOTE_OPS}${WS} AND id=? ORDER BY rowid DESC LIMIT -1 OFFSET 4)`,
+          params:[this.s,id]});
+    }
+    await this.d.transaction(statements);
     const next = await exact(this.d, this.s, this.c, intent);
     if (typeof next?.op !== 'string') throw Error('client_intent_superseded');
     return JSON.parse(next.op) as Op;
@@ -445,15 +467,19 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
       for (const row of rows) {
         const intent = await readIntent(this.s, this.c, row);
         const {legacyCarrierIds, ...next} = intent;
-        if (legacyCarrierIds?.length) {
+        // A replacement library can reuse a revision for a different note body.
+        const resetNote = intent.entityType === 'note' && intent.expectedVersion !== '0';
+        if (legacyCarrierIds?.length || resetNote) {
+          if (resetNote) next.expectedVersion = '0';
           const value = await this.c.seal(aad(this.s, 'intent', intent.entityType, intent.entityId), {...next, legacyCarrierIds: []});
-          await this.d.transaction([{sql: `UPDATE ${T_OUTBOX} SET value=?,op=NULL,legacy_blocked=1${WS} AND rowid=? AND value=?`,
+          const block = legacyCarrierIds?.length ? ',legacy_blocked=1' : '';
+          await this.d.transaction([{sql: `UPDATE ${T_OUTBOX} SET value=?,op=NULL${block}${WS} AND rowid=? AND value=?`,
             params: [value, this.s, row.rowid, row.value]}]);
         }
       }
       after = Number(rows.at(-1)!.rowid);
     }
-    await this.d.transaction([T_ENTITIES, T_CURSOR, T_ADOPTION, T_RECEIPTS, T_QUARANTINE, T_DEFERRED].map(t => ({sql: DEL + t + WS, params: [this.s]})));
+    await this.d.transaction([T_ENTITIES, T_CURSOR, T_ADOPTION, T_RECEIPTS, T_QUARANTINE, T_DEFERRED, T_NOTE_OPS].map(t => ({sql: DEL + t + WS, params: [this.s]})));
   }
   async deferEntity(phase: 'capture' | 'project', libraryId: string, kind: EntityType, id: string, versionKey: string, reason: string, nowMs: number = Date.now()) {
     await this.initialize();

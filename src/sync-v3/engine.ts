@@ -9,6 +9,8 @@ export type Payload = Record<string, unknown>;
 export type Intent = {
   entityType: EntityType; entityId: string; hlc: string; payload: Payload; expectedVersion: string;
   referencedCids?: string[]; legacyCarrierIds?: string[];
+  /** Local-only ancestor. Never include it in the encrypted wire payload. */
+  baseContentHash?: string;
   localProgress?: {payload: Payload; hlc: string};
 };
 export type Projection = {envelope: Entity; payload: Payload};
@@ -249,7 +251,7 @@ export interface ConflictOptions {
   /** Rebuild the complete reference list from the merged payload, including manifests and segments. */
   references(intent: Intent): Promise<Pick<Intent, 'referencedCids' | 'legacyCarrierIds'>>;
 }
-export async function resolveConflictIntents(ctx: Context, local: Intent, remote: Conflict, options: ConflictOptions): Promise<Intent[]> {
+export async function resolveConflictIntents(ctx: Context, local: Intent, remote: Conflict, options: ConflictOptions, outbox?: Pick<Outbox, 'isOwnNoteCommit'>): Promise<Intent[]> {
   const latest = remote.latestEntity;
   if (!latest) {
     if (remote.currentVersion !== '0') throw Error('invalid_conflict');
@@ -288,19 +290,25 @@ export async function resolveConflictIntents(ctx: Context, local: Intent, remote
         current as unknown as Parameters<typeof mergeBookProgress>[0]) as unknown as Payload;
       break;
     case 'note': {
-      const localDeleted = !!local.payload.deleted, remoteDeleted = !!current.deleted;
-      const needsCopy = localDeleted !== remoteDeleted ||
-        (!localDeleted && !remoteDeleted && local.payload.contentSha256 !== current.contentSha256);
-      const copyId = needsCopy ? await options.copyId() : local.entityId;
+      const {baseContentHash, ...intent} = local;
+      // The previous write may have succeeded just before transport failure
+      // or a concurrent edit. Only the authenticated original op proves this.
+      const hash = current.contentSha256;
+      if (!latest.deleted && !local.payload.deleted && typeof hash === 'string' &&
+          await outbox?.isOwnNoteCommit?.(local,latest,hash)) {
+        return [await finalize(overlayUnknown({...local,expectedVersion:latest.revision,
+          baseContentHash:hash,hlc:mergedHlc},current))];
+      }
       const {original, copy} = mergeNote(
         local.payload as typeof current & Parameters<typeof mergeNote>[0],
         current as typeof current & Parameters<typeof mergeNote>[0],
-        local.hlc, latest.hlc, copyId,
+        local.hlc, latest.hlc, local.entityId, baseContentHash,
       );
       const out: Intent[] = [];
       if (copy) {
+        const noteId = await options.copyId();
         out.push(await finalize(overlayUnknown({
-          ...local, entityId: copy.noteId, payload: copy, expectedVersion: '0', hlc: mergedHlc,
+          ...intent, entityId: noteId, payload: {...copy,noteId}, expectedVersion: '0', hlc: mergedHlc,
         }, current, local.payload)));
       }
       const origIntent = overlayUnknown({
@@ -338,6 +346,7 @@ export async function resolveConflict(ctx: Context, local: Intent, remote: Confl
 
 type WriteApi = Pick<SyncV3Http, 'ops' | 'checkBlobs' | 'putBlob'> & Partial<Pick<SyncV3Http, 'uploadBlobs' | 'setBlobTransport'>>;
 export interface Outbox {
+  isOwnNoteCommit?(intent: Intent, latest: Entity, hash: string): Promise<boolean>;
   pending(nowMs?: number): Promise<Intent[]>;
   pendingQuotaExempt?(nowMs?: number): Promise<Intent[]>;
   deferQuotaRejected?(intents: readonly Intent[], nowMs?: number): Promise<void>;
@@ -558,7 +567,7 @@ export async function flushOps(ctx: Context, http: WriteApi, outbox: Outbox, sta
           if (result.latestEntity) await outbox.observeHlc?.(result.latestEntity.hlc);
           let resolved: Intent[];
           try {
-            resolved = await resolveConflictIntents(ctx, intent, result, options);
+            resolved = await resolveConflictIntents(ctx, intent, result, options, outbox);
           } catch (error) {
             if (classifyPublishError(error) === 'poison') {
               await quarantine(intent, error);

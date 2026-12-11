@@ -289,8 +289,16 @@ export function mergeChannelCursor(local: ChannelCursor, remote: ChannelCursor, 
     extraReadItemIds: extraReadItemIds.sort(), itemStamps};
 }
 
-export type Note = {noteId: string; contentSha256?: string; deleted?: boolean; conflictOfNoteId?: string};
-export function mergeNote<T extends Note>(local: T, remote: T, localHlc: string, remoteHlc: string, copyId: string) {
+export type Note = {noteId: string; contentSha256?: string; baseContentHash?: string; deleted?: boolean; conflictOfNoteId?: string};
+// Keep body references, inline representation, excerpt and attachments together.
+export function noteWithMetadata<T extends Record<string, unknown>>(body: T, metadata: Record<string, unknown>): T {
+  const result: Record<string, unknown> = {...body};
+  for (const key of ['title','folderId','pinned','tags','linkedBookId','linkedBookmarkId','linkedChapterOrdinal'])
+    if (Object.hasOwn(metadata,key)) result[key] = metadata[key];
+  return result as T;
+}
+export function mergeNote<T extends Note>(local: T, remote: T, localHlc: string, remoteHlc: string, copyId: string,
+  baseContentHash = local.baseContentHash) {
   const localDeleted = !!local.deleted, remoteDeleted = !!remote.deleted;
   if (localDeleted && remoteDeleted) {
     return {original: lww(local, remote, localHlc, remoteHlc), copy: null};
@@ -306,6 +314,8 @@ export function mergeNote<T extends Note>(local: T, remote: T, localHlc: string,
   if (local.contentSha256 === remote.contentSha256) {
     return {original: lww(local, remote, localHlc, remoteHlc), copy: null};
   }
+  if (baseContentHash && remote.contentSha256 === baseContentHash)
+    return {original: noteWithMetadata(local,remote), copy: null};
   return {original: remote, copy: {...local, noteId: copyId, conflictOfNoteId: remote.noteId}};
 }
 type Metadata = {deleted?: boolean};

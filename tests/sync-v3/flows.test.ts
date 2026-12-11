@@ -1,3 +1,4 @@
+import {MemoRepository} from '../../src/notes/repository';
 import {SyncV3ReaderHttp} from '../../src/sync-v3/reader-http';
 import {initializeSchema} from '../../src/core/schema';
 import {initializeMemoSchema} from '../../src/notes/schema';
@@ -931,3 +932,185 @@ test('read-only adoption preserves local edits, then writable adoption projects 
     expect(await store.pending()).toEqual([]);
   } finally { sql.close(); }
 });
+
+async function noteSyncFixture(run: (f: Awaited<ReturnType<typeof noteSyncState>>) => Promise<void>) {
+  const sql = new Database();
+  try { await run(await noteSyncState(sql)); } finally { sql.close(); }
+}
+
+async function noteSyncState(sql: Database) {
+  const base = database(sql);
+  const db = {...base, execute: async (sql:string, params?:readonly unknown[]) => base.transaction([{sql,params}])};
+  await initializeSchema(db,{seedBuiltinChannels:false});
+  await initializeMemoSchema(db);
+  await installBusinessRevision(db);
+  const noteId = 'memo', device = 'watch';
+  let clock = 100;
+  const notes = new MemoRepository(db,device,()=>noteId,()=>clock++);
+  const save = (markdown:string) => notes.save({noteId,markdown});
+  const a = await notes.save({markdown:'A',title:'initial'});
+  const objects = new Map<string,Uint8Array>(), rows = new Map<string,Entity>(), sent: Op[] = [];
+  let seq = 0, lose = false;
+  async function peer(markdown:string, meta: Intent['payload'] = {}) {
+    const route = await randomOp(ctx,{entityType:'note',entityId:noteId,hlc:watchHlc(500+seq,'phone'),keyVersion:1});
+    const op = await sealOp(ctx,route,{noteId,title:'initial',folderId:null,pinned:false,deleted:false,markdown,
+      contentSha256:hex(await crypto.sha256(utf8(markdown))),...meta});
+    rows.set(noteId,{...op,revision:String(++seq),lastSeq:String(seq),deleted:false});
+  }
+  await peer('A');
+  const api = {
+    async checkBlobs(_:string, cids:string[]) { return {missing:cids.filter(c=>!objects.has(c))}; },
+    async putBlob(_:string, key:string, bytes:Uint8Array) { objects.set(key,bytes); },
+    async blob(key:string) { return objects.get(key)!; },
+    async ops(_:string, ops:Op[]) {
+      sent.push(...ops);
+      const results = ops.map(op=>{
+        const current = rows.get(op.entityId);
+        if (op.expectedVersion !== (current?.revision ?? '0')) return {opId:op.opId,status:'conflict',
+          currentVersion:current!.revision,currentSeq:current!.lastSeq,latestEntity:current};
+        const revision = String(Number(op.expectedVersion)+1);
+        rows.set(op.entityId,{...op,revision,lastSeq:String(++seq)});
+        return {opId:op.opId,status:'applied',newVersion:revision,seq:String(seq)};
+      });
+      if (lose) { lose = false; throw Error('lost ack'); }
+      return {results,headSeq:String(seq)};
+    },
+  } as unknown as SyncV3Http;
+  function open() {
+    const store = new WatchSyncV3Store(db,'memo-sync',cipher,async()=>{throw Error('unexpected blob');});
+    const business = new WatchV3Business(db,store,ctx,api,{cloudRestoreMetadata:async()=>({articles:[],next:undefined})},status,device);
+    const pull = async () => store.apply(id,String(seq),await Promise.all([...rows.values()].map(async envelope =>
+      ({envelope,payload:await openOp<Intent['payload']>(ctx,envelope)}))));
+    const flush = () => flushOps(ctx,api,store,status,business.conflicts);
+    const sync = async () => {
+      await pull();
+      const basis = await business.capture();
+      await flush();
+      await pull();
+      await business.project(basis);
+    };
+    return {store,business,pull,flush,sync};
+  }
+  return {a,db,notes,save,open,peer,sent,rows,loseAck:()=>{lose=true;},...open()};
+}
+
+test('first v3 adoption uses the cloud version for a unilateral offline edit', () => noteSyncFixture(async f=>{
+  await f.notes.save({noteId:'memo',markdown:'B',title:'offline title'});
+  await f.sync();
+  expect(f.sent.map(op=>[op.entityId,op.expectedVersion])).toEqual([['memo','1']]);
+  expect(await f.notes.list()).toMatchObject([{markdown:'B',baseMarkdown:'B',title:'offline title'}]);
+}));
+
+test('lost ack A → B → C across restart retries C against the exact B commit', () => noteSyncFixture(async f=>{
+  await f.sync();
+  await f.save('B');
+  f.loseAck();
+  await expect(f.sync()).rejects.toThrow('lost ack');
+  await f.save('C');
+  await f.open().sync();
+  expect(await f.notes.list()).toMatchObject([{markdown:'C',baseMarkdown:'C'}]);
+  expect(f.sent.at(-1)).toMatchObject({entityId:'memo',expectedVersion:'2'});
+  expect(await f.store.pending()).toEqual([]);
+}));
+
+test('metadata-only conflict keeps the staged local body and remote metadata', () => noteSyncFixture(async f=>{
+  await f.sync();
+  await f.save('B');
+  const basis = await f.business.capture();
+  await f.peer('A',{title:'phone',folderId:'f',pinned:true,tags:['tag']});
+  await f.flush();
+  await f.pull();
+  await f.business.project(basis);
+  expect(await f.notes.list()).toMatchObject([{markdown:'B',title:'phone',folderId:'f',pinned:true}]);
+  const payload = await openOp<Intent['payload']>(ctx,f.rows.get('memo')!);
+  expect(payload.tags).toEqual(['tag']);
+  expect(payload).not.toHaveProperty('baseContentHash');
+  expect(payload).not.toHaveProperty('markdown');
+}));
+
+test('another device editing after a lost ack still preserves both bodies', () => noteSyncFixture(async f=>{
+  await f.sync();
+  await f.save('B');
+  f.loseAck();
+  await expect(f.sync()).rejects.toThrow('lost ack');
+  await f.save('C');
+  await f.peer('D');
+  await f.open().sync();
+  expect((await f.notes.list()).map(n=>n.markdown).sort()).toEqual(['C','D']);
+  expect((await f.notes.get('memo'))?.markdown).toBe('D');
+}));
+
+test('legacy echo after v3 base advancement is harmless, a stale genuine fork is durable', () => noteSyncFixture(async f=>{
+  await f.sync();
+  await f.save('B');
+  await f.sync();
+  expect((await f.notes.get('memo'))?.baseMarkdown).toBe('B');
+  const repo = new MemoRepository(f.db,'watch');
+  expect(await repo.applyRemote({...f.a,modifiedBy:'peer'},undefined,'echo')).toBe(0);
+  expect(await repo.noteTransferReceipt('echo')).toBe(0);
+  expect(await f.db.query('SELECT * FROM note_merge_conflicts')).toEqual([]);
+  const fork = {...f.a,markdown:'D',plainText:'D',contentHash:hex(await crypto.sha256(utf8('D'))),modifiedBy:'peer'};
+  expect(await repo.applyRemote(fork)).toBe(1);
+  expect(await f.db.query('SELECT local_markdown,remote_markdown FROM note_merge_conflicts'))
+    .toEqual([{local_markdown:'B',remote_markdown:'D'}]);
+}));
+
+test('an edit between acknowledgement and projection survives restart', () => noteSyncFixture(async f=>{
+  await f.sync();
+  await f.save('B');
+  const basis = await f.business.capture();
+  await f.flush();
+  await f.save('C');
+  await f.pull();
+  await expect(f.business.project(basis)).rejects.toThrow('choice_stale');
+  await f.open().sync();
+  expect(await f.notes.list()).toMatchObject([{markdown:'C',baseMarkdown:'C'}]);
+  expect(await f.db.query('SELECT 1 FROM sync3_watch_note_ops')).toEqual([]);
+}));
+
+test('already pulled metadata-only edits survive capture with a local body edit', () => noteSyncFixture(async f=>{
+  await f.sync();
+  await f.save('B');
+  await f.peer('A',{title:'phone',pinned:true});
+  await f.sync();
+  expect(await f.notes.list()).toMatchObject([{markdown:'B',title:'phone',pinned:true}]);
+  expect(f.sent.map(op=>op.expectedVersion)).toEqual(['2']);
+}));
+
+test('a different op with the same body as the lost write is not a self acknowledgement', () => noteSyncFixture(async f=>{
+  await f.sync();
+  await f.save('B');
+  f.loseAck();
+  await expect(f.sync()).rejects.toThrow('lost ack');
+  await f.save('C');
+  await f.peer('B',{modifiedBy:'watch'});
+  await f.open().sync();
+  expect((await f.notes.list()).map(n=>n.markdown).sort()).toEqual(['B','C']);
+}));
+
+test('a later intentional legacy revert to an old body is not a stale echo', () => noteSyncFixture(async f=>{
+  await f.sync();
+  await f.save('B');
+  await f.sync();
+  const b = (await f.notes.get('memo'))!;
+  await f.save('C');
+  await f.sync();
+  const c = (await f.notes.get('memo'))!;
+  expect(await f.notes.applyRemote({...f.a,modifiedBy:'peer'})).toBe(0);
+  expect(await f.notes.applyRemote({...b,updatedAt:c.updatedAt+1,modifiedBy:'peer'})).toBe(1);
+  expect(await f.db.query('SELECT local_markdown,remote_markdown FROM note_merge_conflicts'))
+    .toEqual([{local_markdown:'C',remote_markdown:'B'}]);
+}));
+
+test('a replaced library reusing a pending revision cannot overwrite another body', () => noteSyncFixture(async f=>{
+  await f.sync();
+  await f.save('B');
+  await f.business.capture();
+  await f.store.invalidateLegacy();
+  expect((await f.store.intent('note','memo'))?.expectedVersion).toBe('0');
+  await f.save('C');
+  await f.peer('D');
+  f.rows.get('memo')!.revision = '1';
+  await f.open().sync();
+  expect((await f.notes.list()).map(n=>n.markdown).sort()).toEqual(['C','D']);
+}));

@@ -17,7 +17,7 @@ import {businessIntents, compactTombstone, overlayUnknown, maxHlc, parseHlcMs, t
 import {canonical, naturalId, randomOp, utf8, type Context, type EntityType} from './crypto';
 import {classifyPublishError, type ConflictOptions, type Intent, type Payload} from './engine';
 import {SyncV3Error, type Status, type SyncV3Http} from './http';
-import {isBookProgressOrdinalRead, mergeBookProgress, mergeChannelCursor, type BookProgress, type ChannelCursor} from './merge';
+import {noteWithMetadata, isBookProgressOrdinalRead, mergeBookProgress, mergeChannelCursor, type BookProgress, type ChannelCursor} from './merge';
 import {readNoteBlob, readNoteBody, stageNoteBlob, stageNoteBody} from './note-body';
 import {openManifest, type BlobKind} from './wrc3';
 import type {WatchSyncV3Store} from './store';
@@ -276,7 +276,10 @@ export class WatchV3Business {
     const remote = await this.st.project(kind,id), pending = await this.st.intent(kind,id);
     const prior = pending?.payload ?? remote?.payload, p = local.payload;
     const changed = dirty.has(id) || dirty.has(channelUrl(p));
-    if (pending ? pending.hlc >= hlc : await this.st.hasIntent(kind,id)) return;
+    // A queued HLC includes clock calibration and can be ahead of a newer editor save.
+    const edited = kind === 'note' && changed && pending && !pending.payload.deleted &&
+      num(p.updatedAt) > num(pending.payload.updatedAt);
+    if (pending ? !edited && pending.hlc >= hlc : await this.st.hasIntent(kind,id)) return;
     if (p.deleted && !prior) return;
     let next: Intent = {...local, expectedVersion: pending?.expectedVersion ?? remote?.envelope.revision ?? '0'};
     switch (kind) {
@@ -286,9 +289,11 @@ export class WatchV3Business {
         if (prior && sameContent && ['title','folderId','pinned','deleted'].every(key => prior[key] === p[key])) return;
         const differsFromBase = p.baseContentHash !== p.contentHash;
         if (prior && remote && !remote.envelope.deleted && !changed && !differsFromBase && hlc <= remote.envelope.hlc) return;
-        if (remote && !remote.envelope.deleted && !sameContent && !p.deleted &&
-            ((adopting && (changed || differsFromBase)) || (p.baseContentHash !== remote.payload.contentSha256)))
-          next.expectedVersion = '0';
+        const base = pending?.baseContentHash || str(p.baseContentHash);
+        if (base && !p.deleted) next.baseContentHash = base;
+        const pulled = remote && !remote.envelope.deleted && !p.deleted && !sameContent;
+        if (pulled && next.expectedVersion === remote.envelope.revision &&
+            (!base || base !== remote.payload.contentSha256)) next.expectedVersion = '0';
         const known = Array.isArray(prior?.attachments) ? prior.attachments as Payload[] : [];
         const attachments: Payload[] = [], attachmentRefs: string[] = [];
         for (const key of p.deleted ? [] : noteAssetKeys(str(p.markdown))) {
@@ -311,6 +316,8 @@ export class WatchV3Business {
         if (p.deleted) break;
         next = await stageNoteBody(this.cx,this.ap,this.l,this.ss.activeKeyVersion,{...next,
           payload:{...prior,...p,createdAtMs:num(p.createdAt),updatedAtMs:num(p.updatedAt),deletedAtMs:num(p.deletedAt),attachments}});
+        if (!adopting && pulled && base && base === remote.payload.contentSha256 && !await this.st.businessApplied(this.l,remote))
+          next.payload = noteWithMetadata(next.payload,remote.payload);
         next = {...next,...await this.rf(next,[...(next.referencedCids ?? []),...attachmentRefs])};
         break;
       }
@@ -433,10 +440,15 @@ export class WatchV3Business {
         if (typeof asset.manifestCid !== 'string' || !noteAssetKeys(markdown).has(str(asset.assetId))) continue;
         await this.md.mergeCloudNoteAsset(str(asset.assetId),await readNoteBlob(this.cx,this.ap,this.l,asset.manifestCid,'attachment',asset.bytes));
       }
-      yield noteUpsert({noteId:id,folderId:p.folderId ?? null,title:str(p.title),markdown,plainText:phoneNotePlainText(markdown),
-        contentHash,baseContentHash:contentHash,baseMarkdown:markdown,pinned:!!p.pinned,
-        createdAt:num(p.createdAtMs ?? p.createdAt) || at,updatedAt:at,modifiedBy:str(p.modifiedBy || this.dv),
-        deleted,deletedAt:deleted ? num(p.deletedAtMs ?? p.deletedAt) || at : 0});
+      // Record the outgoing base in the same guarded transaction as its replacement.
+      yield [
+        {sql:`INSERT OR REPLACE INTO note_confirmed_bases SELECT note_id,base_content_hash,updated_at
+          FROM memo_notes WHERE note_id=? AND deleted=0 AND base_content_hash<>?`,params:[id,contentHash]},
+        ...noteUpsert({noteId:id,folderId:p.folderId ?? null,title:str(p.title),markdown,plainText:phoneNotePlainText(markdown),
+          contentHash,baseContentHash:contentHash,baseMarkdown:markdown,pinned:!!p.pinned,
+          createdAt:num(p.createdAtMs ?? p.createdAt) || at,updatedAt:at,modifiedBy:str(p.modifiedBy || this.dv),
+          deleted,deletedAt:deleted ? num(p.deletedAtMs ?? p.deletedAt) || at : 0}),
+      ];
     } else if (kind === 'folder') {
       if (deleted && !p.name) {
         yield [{sql:'UPDATE memo_folders SET deleted=1,deleted_at=?,updated_at=? WHERE folder_id=?',

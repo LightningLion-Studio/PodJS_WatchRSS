@@ -192,6 +192,13 @@ export class MemoRepository {
     let value=remote,conflict=false;
     if(local){
       if(JSON.stringify(local)===JSON.stringify(remote))return finish([],0);
+      // A clean peer can still be on a former cloud base. A new edit,
+      // tombstone or later revert must continue through normal conflict handling.
+      if(!local.deleted&&!remote.deleted&&remote.updatedAt<local.updatedAt&&
+        remote.markdown!==local.markdown&&remote.markdown===remote.baseMarkdown&&
+        remote.contentHash===remote.baseContentHash&&remote.contentHash===sha256(remote.markdown)&&
+        (await this.db.query('SELECT 1 FROM note_confirmed_bases WHERE note_id=? AND hash=? AND through_ms>=?',
+          [remote.noteId,remote.contentHash,remote.updatedAt])).length)return finish([],0);
       const keys=(n:MemoNote):Array<number|string|boolean>=>[Math.max(n.updatedAt,n.deletedAt),n.modifiedBy,n.deleted,n.title,n.folderId!==null,n.folderId??'',n.pinned,n.createdAt,n.baseContentHash,n.baseMarkdown];
       const a=keys(remote),b=keys(local);let order=0;for(let i=0;i<a.length;i++)if(a[i]!==b[i]){order=a[i]!>b[i]!?1:-1;break;}
       const meta=order>0?remote:local;
