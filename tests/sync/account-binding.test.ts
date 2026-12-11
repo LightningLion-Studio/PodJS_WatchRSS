@@ -49,3 +49,74 @@ test('no readable account port keeps legacy probe and ping shape, invalid digest
  expect(handler.accountBinding).toBeUndefined();expect(await handler({action:'ping',nonce:'n'})).toEqual({success:true,action:'pong',nonce:'n'});
  await expect(watchAccountBinding({read:async()=>account},()=>account.watchDeviceToken)).rejects.toThrow('账号摘要校验失败');
 });
+
+for(const action of ['syncLibrary','syncBooks','syncNotes','syncNoteAsset','pullSavedItems','clearLibrary','syncDomains','syncLibraryBinary','syncLibraryResume','syncObjectsV2.open']){
+ test('W4 returns a wire rejection before opening '+action+' with a retained owner',async()=>{
+  const {store}=await fixture();await store.save(account);await store.clear();
+  const handler=createApplicationActionHandler({accountStore:store,notes:{} as never,
+   deviceId:async()=>'watch',notesChanged(){},clearLibrary:unexpected,readSavedLinks:unexpected});
+  const frames:JsonObject[]=[{action,phase:'manifest',version:14}],sent:JsonObject[]=[];
+  await new LibrarySyncSession({readFrame:async()=>frames.shift()!,writeFrame:async f=>{sent.push(f);},close:async()=>{}},
+   repository,{handleAction:handler}).run();
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toMatchObject({success:false,action,errorCode:'library_owner_mismatch'});
+  expect(JSON.stringify(sent)).not.toMatch(/user-1|private-/);
+ });
+}
+
+for(const userId of [account.userId,'other-user']){
+ test('W4 retained library opens only after matching syncAccount grant: '+userId,async()=>{
+  const {store}=await fixture();await store.save(account);await store.expire(account);
+  const reads:string[]=[];
+  const handler=createApplicationActionHandler({accountStore:store,accountBindingHash:sha256,notes:{} as never,
+   deviceId:async()=>'watch',notesChanged(){},readSavedLinks:async type=>{reads.push(type);return ['item'];},
+   accountUriParse:async()=>({valid:true,scheme:'https',host:'private.invalid'})});
+  const ack={action:'ack',success:true,applied:true};
+  const frames:JsonObject[]=[{action:'syncLibrary',phase:'probe',version:14,supportsPersistentSession:true,
+   requestPersistentSession:true,supportsDomainFastPathV2:true,deviceId:'peer'},ack,
+   {action:'syncAccount',account:{...account,userId}},ack,{action:'pullSavedItems',type:'favorite'},ack,
+   {action:'syncSession',phase:'complete'},ack];
+  const sent:JsonObject[]=[];
+  await new LibrarySyncSession({readFrame:async()=>frames.shift()!,writeFrame:async f=>{sent.push(f);},close:async()=>{}},
+   repository,{handleAction:handler}).run();
+  expect(sent[0]).toMatchObject({account:{bound:false},supportsDomainFastPathV2:false});
+  expect(sent[1]).toMatchObject({success:true,boundUserId:userId});
+  if(userId===account.userId){expect(sent[2]?.success).toBe(true);expect(reads.length).toBeGreaterThan(0);}
+  else {expect(sent[2]?.errorCode).toBe('library_owner_mismatch');expect(reads).toEqual([]);}
+ });
+}
+
+test('W4 an unbound connection cannot inherit another connection’s rebind after probe',async()=>{
+ const {store}=await fixture();await store.save(account);await store.clear();
+ const handler=createApplicationActionHandler({accountStore:store,accountBindingHash:sha256,notes:{} as never,
+  deviceId:async()=>'watch',notesChanged(){},readSavedLinks:unexpected});
+ const frames:JsonObject[]=[{action:'syncLibrary',phase:'probe',version:14,supportsPersistentSession:true,requestPersistentSession:true},
+  {action:'ack',success:true,applied:true},{action:'pullSavedItems',type:'favorite'}];
+ const sent:JsonObject[]=[];
+ await new LibrarySyncSession({readFrame:async()=>frames.shift()!,writeFrame:async f=>{
+  sent.push(f);if(f.phase==='probe')await store.save(account);
+ },close:async()=>{}},repository,{handleAction:handler}).run();
+ expect(sent[0]?.account).toEqual({bound:false});
+ expect(sent[1]?.errorCode).toBe('library_owner_mismatch');
+});
+
+for(const when of ['after probe','during export'])test('W4 rechecks the connection owner '+when,async()=>{
+ const {store}=await fixture();await store.save(account);
+ const replace=async()=>{
+  await store.clear();
+  const other={...account,userId:'other-user'};
+  await store.save(other);
+  await store.resolveLibraryOwner(other,'merge');
+ };
+ const handler=createApplicationActionHandler({accountStore:store,accountBindingHash:sha256,notes:{} as never,
+  deviceId:async()=>'watch',notesChanged(){},readSavedLinks:async()=>{if(when==='during export')await replace();return ['private-result'];}});
+ const ack={action:'ack',success:true,applied:true};
+ const frames:JsonObject[]=[{action:'syncLibrary',phase:'probe',version:14,supportsPersistentSession:true,requestPersistentSession:true},
+  ack,{action:'pullSavedItems',type:'favorite'},ack,{action:'syncSession',phase:'complete'},ack];
+ const sent:JsonObject[]=[];
+ await new LibrarySyncSession({readFrame:async()=>frames.shift()!,writeFrame:async frame=>{
+  sent.push(frame);if(when==='after probe'&&frame.phase==='probe')await replace();
+ },close:async()=>{}},repository,{handleAction:handler}).run();
+ expect(sent[1]?.errorCode).toBe('library_owner_mismatch');
+ expect(JSON.stringify(sent)).not.toContain('private-result');
+});

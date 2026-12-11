@@ -424,7 +424,7 @@ export function CloudSyncScreen(props: {
       rows.push(bar(view.space.fraction), gap(6), centred(view.space.label, 0, 14, PHONE_PAGE.secondary, FACTS_WIDTH));
     }
     if (!fix.needsOwnerChoice && view.lastSynced) rows.push(gap(6), centred(view.lastSynced, 0, 14, PHONE_PAGE.secondary, FACTS_WIDTH));
-    if(props.actions&&fix.canLogout&&!fix.needsOwnerChoice){
+    if(props.actions&&fix.canLogout){
       rows.push(gap(20),pill(armed()==='logout'?'再按一次确认退出':'退出账号',false,()=>arm('logout',()=>act(props.actions!.logout())),!busy,armed()==='logout'),
         gap(4),centred('退出后本机文章保留，可登录其他账号。',0,14,PHONE_PAGE.secondary,FACTS_WIDTH));
     }

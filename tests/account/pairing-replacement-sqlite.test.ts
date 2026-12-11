@@ -45,3 +45,17 @@ for(const cancel of [false,true])test('pairing replacement clears actual SQLite+
   if(!cancel)expect(f.values.get('watchrss.library.owner')).toBe(JSON.stringify(['https://sly-data-plane.watchrss.cn',target.userId]));
  }finally{await f.close();}
 });
+
+test('W3 re-pairing the library owner preserves committed SQLite rows and private files after restart',async()=>{
+ const f=await fixture(),operation=new LibraryClearOperation(timer);
+ const target={backendBaseUrl:'https://fixture.invalid',userId:vectors.context.userId};
+ try{
+  f.values.set('watchrss.library.owner',JSON.stringify([target.backendBaseUrl,target.userId]));
+  await f.store.resolveLibraryOwner(target,'clear',()=>operation.run(true,{},control=>f.repository().clearLibrary({privateData:true,control})));
+  f.reopen();
+  expect(await f.db.query('SELECT title FROM articles')).toEqual([{title:'private'}]);
+  expect(await f.db.query('SELECT book_id FROM sync_books')).toEqual([{book_id:'book'}]);
+  expect(await f.db.query('SELECT * FROM library_clear_journal')).toEqual([]);
+  for(const path of ['article_content/body.txt','books/book.jsonl','notes/assets/note.bin',cachePath])expect(await f.files.stat(path)).toEqual({exists:true});
+ }finally{await f.close();}
+});

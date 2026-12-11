@@ -1,6 +1,6 @@
 import {phoneNotice} from './phone-notice';
 import { WatchAccountStore } from './store';
-import type { WatchAccountState, AccountClientOptions } from './types';
+import { WatchLoginExpiredError, type WatchAccountState, type AccountClientOptions } from './types';
 import {httpFailedBeforeSend} from '../cloud/transport';
 import { utf8Encode, utf8Decode } from '../cloud/types';
 
@@ -10,7 +10,7 @@ const REFRESH_CALL_TIMEOUT_MS=10_000;
 // Let a connect timeout surface before the host's unclassified call deadline.
 const REFRESH_CONNECT_TIMEOUT_MS=8_000;
 const WATCH_RELOGIN_MESSAGE='需要重新登录，请用手机重新同步账号';
-export class WatchLoginExpiredError extends Error { constructor(message='登录已过期，请用手机重新同步账号'){super(message);} }
+export {WatchLoginExpiredError};
 class WatchTokenRefreshError extends Error {
   constructor(readonly status:number){super(`手表令牌刷新失败：HTTP ${status}`);}
 }

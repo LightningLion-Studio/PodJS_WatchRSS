@@ -51,8 +51,8 @@ const noProtection:LocalTransferWrite=async()=>{};
 const accountFence=(account:WatchAccountIdentity|null)=>canonical(account?[account.backendBaseUrl,account.userId]:null);
 export function watchLegacyTransferIntake(accountStore:LibraryAccountStore,deviceId:()=>Promise<string>,intake:LocalTransferIntake):BoundLocalTransferIntake{
  const bind=(account:WatchAccountIdentity|null):BoundLocalTransferIntake=>apply=>
-  accountStore.withLibraryAccount(account,async()=>account?intake(account,await deviceId(),apply):apply(noProtection));
- const run:BoundLocalTransferIntake=async apply=>SYNC_V2_PRODUCT.syncV2?bind(await accountStore.read())(apply):apply(noProtection);
+  accountStore.withLibraryAccount(account,async()=>account&&SYNC_V2_PRODUCT.syncV2?intake(account,await deviceId(),apply):apply(noProtection));
+ const run:BoundLocalTransferIntake=async apply=>bind(await accountStore.read())(apply);
  if(SYNC_V2_PRODUCT.syncV2)run.capture=async requireAccount=>{
   const epoch=accountStore.librarySessionGeneration?.(),account=await accountStore.read();
   if(requireAccount&&!account)throw Error('AUTH_REVOKED');
@@ -78,7 +78,10 @@ export function watchBookSyncAction(
  const sessions=new WeakMap<object,{account:string;projection:string|null}>();
  return async(request:JsonObject,session?:object,afterAck?:AfterReadingAck,cancel?:SqlCancellationCheck,streamLegacyBook=false)=>{
   const repository=await getRepository();cancel?.();
-  if(!SYNC_V2_PRODUCT.syncV2||request.phase==='pull')return repository.syncBooks(request,session,afterAck,undefined,cancel);
+  if(!SYNC_V2_PRODUCT.syncV2||request.phase==='pull'){
+   const account=await accountStore.read();
+   return accountStore.withLibraryAccount(account,()=>repository.syncBooks(request,session,afterAck,undefined,cancel));
+  }
   const epoch=accountStore.librarySessionGeneration?.(),account=await accountStore.read();
   const run=<T>(apply:(protect:LocalTransferWrite)=>Promise<T>):Promise<T>=>accountStore.withLibraryAccount(account,async()=>{
    if(accountStore.librarySessionGeneration?.()!==epoch)throw Error('AUTH_REVOKED');

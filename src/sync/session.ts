@@ -1,3 +1,4 @@
+import {isLibraryOwnerMismatch,LibraryOwnerMismatchError,LIBRARY_OWNER_MISMATCH} from '../account/store';
 import {NOTE_PART_PHASES, NOTE_PARTS_FEATURE} from './note-parts';
 import {bluetoothCapability} from '../sync-v3/bluetooth';
 import {BOOK_STATE_ACTION} from './library-binary/book-state';
@@ -94,7 +95,7 @@ export interface LibrarySessionOptions {
  readBleFeatures?:()=>WatchBleFeatures;
  capabilities?:ProbeCapabilities;
  watchCapabilities?:JsonObject;
- handleAction?:((request:JsonObject,diagnostic?:SyncEventLog,context?:SyncActionContext)=>Promise<JsonObject>) & {capabilities?:ProbeCapabilities;accountBinding?:(noteContext?:SyncActionContext)=>Promise<JsonObject>;confirmNoteAccount?:(context:SyncActionContext)=>Promise<unknown>;domainVectors?:DomainVectorProvider;legacyIntake?:BoundLocalTransferIntake;closeSession?:(session:object)=>Promise<void>|undefined};
+ handleAction?:((request:JsonObject,diagnostic?:SyncEventLog,context?:SyncActionContext)=>Promise<JsonObject>) & {checkTransferOwner?:(expectedUserId?:string)=>Promise<string>;capabilities?:ProbeCapabilities;accountBinding?:(noteContext?:SyncActionContext)=>Promise<JsonObject>;confirmNoteAccount?:(context:SyncActionContext)=>Promise<unknown>;domainVectors?:DomainVectorProvider;legacyIntake?:BoundLocalTransferIntake;closeSession?:(session:object)=>Promise<void>|undefined};
  offerIpEndpoint?:(descriptor:JsonObject,operationId?:string)=>Promise<boolean>;
  initialOperationId?:string;
  initialRequestTimeoutMs?:number;
@@ -174,7 +175,10 @@ export class LibrarySyncSession {
  private status(status:SyncSessionStatus):void {if(this.operationId){if(this.transferAction==='syncLibrary'&&status.phase!=='error'&&status.phase!=='request')this.transfer(status.phase,0,Math.max(0,(status.receivedArticles??0)+(status.sentArticles??0)-this.transferItems));}else this.options.onStatus?.(status);}
  private close(transfer=false):Promise<void>{if(this.closeJob)return this.closeJob;this.closed=true;return this.closeJob=(async()=>{try{await this.options.localObjects?.close();await this.connection.close(transfer?'transfer':undefined);}catch(error){if(this.aborting)this.log.event("server.exchange.abort.close.failed",{},"W");throw error;}finally{await this.options.handleAction?.closeSession?.(this.actionContext.session);}})();}
  private async read(timeout:number):Promise<JsonObject>{this.check();try{const f=await this.connection.readFrame(timeout);this.check();if(this.options.history){this.diagnosticRequest=withoutChunkData(f);if(f.action==='syncBooks'&&Array.isArray(f.books))for(const raw of f.books.slice(0,257)){if(raw&&typeof raw==='object'){const row=raw as JsonObject,title=rejectionTitle(row.title);if(title&&typeof row.bookId==='string'&&(this.diagnosticTitles.has(row.bookId)||this.diagnosticTitles.size<256))this.diagnosticTitles.set(row.bookId,title);}}}if(this.options.history&&!this.trace&&['syncDomains','syncLibrary','syncBooks','syncNotes','syncNoteAsset','syncLibraryResume'].includes(String(f.action))&&f.phase!=='probe'){this.trace=this.options.history?.begin(this.options.diagnosticChannel??'RFCOMM',this.now,this.monotonic,{at:this.diagnosticStartedAt,tick:this.diagnosticTick,reconnects:this.options.diagnosticReconnects??0});this.trace?.bytes(this.diagnosticBytes);}return f;}catch(error){this.log.event("frame.read.failed",{message:"<redacted>"},"E");throw error;}}
- private async write(frame:JsonObject):Promise<void>{this.check();try{await this.connection.writeFrame(frame);this.check();await this.diagnosticResponse(frame);}catch(error){this.log.event("frame.write.failed",{message:"<redacted>"},"E");throw error;}}
+ private async write(frame:JsonObject):Promise<void>{
+  this.check();
+  if(this.ownerRequest&&frame.success!==false&&this.options.handleAction?.checkTransferOwner)await this.verifyTransferOwner();
+  try{await this.connection.writeFrame(frame);this.check();await this.diagnosticResponse(frame);}catch(error){this.log.event("frame.write.failed",{message:"<redacted>"},"E");throw error;}}
  private async diagnosticResponse(frame:JsonObject){
   if(frame.success===false){this.diagnosticFailed=true;for(const item of iterateRequestItems(this.diagnosticRequest)){let title:unknown=item.title??(item.id?this.diagnosticTitles.get(item.id):null);if(item.kind==='book'&&item.id&&this.options.diagnosticBookTitle){try{title=rejectionTitle(await this.options.diagnosticBookTitle(item.id))??title;}catch{/* Diagnostic reads never change the outcome. */}}this.trace?.item({...item,title,reason:frame.reason,reasonCode:this.diagnosticRequest.phase==='manifest'&&this.diagnosticRequest.action==='syncBooks'?'book_batch_rejected':frame.errorCode??(this.diagnosticRequest.action==='syncBooks'?'book_request_invalid':'peer_rejected'),result:'rejected'});}}
  }
@@ -187,6 +191,40 @@ export class LibrarySyncSession {
   this.log.event(ack?'ack.read.success':'ack.read.missing',ack?{ackApplicationSucceeded:ack.success&&ack.applied}:{},ack?'I':'W');
   return ack;
  }
+ private requiresAccountSync=false;
+ private transferOwner?:string;
+ private ownerRequest?:JsonObject;
+ private async confirmTransferOwner(userId:string){
+  try{
+   this.transferOwner=await this.options.handleAction?.checkTransferOwner?.(userId);
+   this.requiresAccountSync=false;
+  }catch(error){
+   if(!isLibraryOwnerMismatch(error))throw error;
+   this.requiresAccountSync=true;
+  }
+ }
+ private ownerFailure(action:unknown){return {success:false,action,errorCode:LIBRARY_OWNER_MISMATCH,message:'本机资料属于其他账号',fatalSession:true};}
+ private async verifyTransferOwner(){
+  const owner=await this.options.handleAction?.checkTransferOwner?.();
+  if(this.requiresAccountSync||this.transferOwner!==undefined&&owner!==this.transferOwner)throw new LibraryOwnerMismatchError();
+  this.transferOwner=owner;
+ }
+ private async ownerRejection(request:JsonObject):Promise<JsonObject|undefined>{
+  this.ownerRequest=undefined;
+  const action=String(request.action);
+  if(!['syncLibrary','syncLibraryBinary','syncLibraryResume','syncDomains',BOOK_STATE_ACTION,'syncNotes',
+       'syncNoteAsset','syncBooks','clearLibrary','pullSavedItems','syncReader','syncLlmTokenUsage'].includes(action)
+     &&!action.startsWith('syncObjectsV2.'))return;
+  if(!(action==='syncLibrary'&&request.phase==='probe'))this.ownerRequest=request;
+  try{
+   await this.verifyTransferOwner();
+   return;
+  }catch(error){
+   if(!isLibraryOwnerMismatch(error))throw error;
+   this.requiresAccountSync=true;
+  }
+  return this.ownerFailure(action);
+ }
  async run():Promise<SessionActionResult[]> {
   if(this.used)throw new Error('Sync session already started');this.used=true;
   const results:SessionActionResult[]=[];let releaseSession:(()=>void)|undefined,persistent=false,timeout=this.options.initialRequestTimeoutMs??120000;
@@ -194,6 +232,13 @@ export class LibrarySyncSession {
    const localId=await this.repository.deviceId();this.check();
    while(true){
     this.status({phase:'request'});let request=await this.read(timeout);releaseSession??=this.options.acquireSession?.();
+    const blocked=this.options.handleAction?.checkTransferOwner&&await this.ownerRejection(request);
+    const probe=request.action===ACTION_SYNC_LIBRARY&&request.phase==='probe';
+    if(blocked&&!probe){
+     await this.write(blocked);
+     results.push({request,response:blocked,ack:null,libraryApplied:false});
+     return results;
+    }
     if(['syncLibraryBinary','syncLibraryResume','syncLibrary','syncBooks','syncNotes','syncReader','syncNoteAsset'].includes(String(request.action))&&request.phase!=='probe'){
      this.transferAction=String(request.action);this.transfer(String(request.phase??'receiving'));
     }
@@ -252,7 +297,7 @@ export class LibrarySyncSession {
     const unsupported=()=>string(request.action)===ACTION_SYNC_LIBRARY&&optLong(request.version)<MIN_SUPPORTED_PHONE_PROTOCOL_VERSION;
     if(!rejection&&!unsupported()&&string(request.action)===ACTION_SYNC_LIBRARY&&string(request.phase)==='cursor'){
      this.capabilities(request);this.checkpointRequested=request[LIBRARY_CHECKPOINT_FEATURE]===true;this.status({phase:'cursor'});const peer=trim(string(request.deviceId))||'phone';const response={...this.extensionCapabilities(),...buildCursorResponse(localId,await this.timed('library.cursor.prepared',()=>persistent&&this.peerCapabilities.supportsDomainFastPathV2===true&&this.extensionCapabilities().supportsDomainFastPathV2===true&&this.repository.exchangeCursor?this.repository.exchangeCursor(peer):this.repository.cursor(peer,()=>this.check())),this.now)};
-     this.log.event("library.cursor.exchanged",{remoteDeviceId:peer});await this.write({...response,...(this.checkpointRequested?{[LIBRARY_CHECKPOINT_FEATURE]:true}:{}),...(accepted?persistentFields:{})});request=await this.read(timeout);rejection=this.options.filterRequest?.(request);
+     this.log.event("library.cursor.exchanged",{remoteDeviceId:peer});await this.write({...response,...(this.checkpointRequested?{[LIBRARY_CHECKPOINT_FEATURE]:true}:{}),...(accepted?persistentFields:{})});request=await this.read(timeout);rejection=this.options.filterRequest?.(request)??await this.ownerRejection(request);
      if(!rejection&&request.action==='syncBooks'&&(!this.peerCapabilities.supportsBookSyncV1||this.extensionCapabilities().supportsBookSyncV1!==true))rejection={success:false,action:'syncBooks',version:1,errorCode:'book_sync_not_negotiated'};
      if(!rejection&&request.action==='syncBooks'&&['readingSummary','readingDelta','readingCommit'].includes(String(request.phase))&&(!this.peerCapabilities.supportsBookReadingDeltaV1||this.extensionCapabilities().supportsBookReadingDeltaV1!==true))rejection={success:false,action:'syncBooks',version:1,errorCode:'book_reading_delta_not_negotiated'};
     }
@@ -266,7 +311,7 @@ export class LibrarySyncSession {
       this.log.event('library.manifest.handle.start');this.status({phase:'manifest'});const count=manifestBatchCount(request);if(count>512)throw new Error('Manifest batch limit exceeded');const frames=[request];for(let i=1;i<count;i++)frames.push(await this.read(180000));request=combineManifestFrames(frames);
       const exchange=await this.exchange(request,localId,accepted,capture);response=exchange.response;pending=exchange.pending;ackIntake=exchange.ackIntake;legacySubset=exchange.legacySubset;
      }catch(error){
-      this.check();const busy=error instanceof LibrarySnapshotBusyError;this.log.event('library.manifest.handle.failed',{message:'<redacted>',retryable:busy},busy?'W':'E');response={success:false,action:ACTION_SYNC_LIBRARY,version:PROTOCOL_VERSION,message:error instanceof Error?error.message:String(error),errorCode:(error as Error).message==='BUSINESS_REJECTED'?'BUSINESS_REJECTED':busy?'library_busy':'library_exchange_failed',fatalSession:!busy,...(busy?{retryable:true,retryAfterMillis:error.retryAfterMillis}:{})};
+      this.check();const busy=error instanceof LibrarySnapshotBusyError;this.log.event('library.manifest.handle.failed',{message:'<redacted>',retryable:busy},busy?'W':'E');response={success:false,action:ACTION_SYNC_LIBRARY,version:PROTOCOL_VERSION,message:error instanceof Error?error.message:String(error),errorCode:isLibraryOwnerMismatch(error)?LIBRARY_OWNER_MISMATCH:(error as Error).message==='BUSINESS_REJECTED'?'BUSINESS_REJECTED':busy?'library_busy':'library_exchange_failed',fatalSession:!busy,...(busy?{retryable:true,retryAfterMillis:error.retryAfterMillis}:{})};
       if(this.operationId)this.transfer(busy?'handoff':'failed',0,0,!busy);
       try{await this.write(response);}catch{this.log.event('library.errorResponse.write.failed',{},'W');}this.aborting=true;this.log.event("server.exchange.aborted",{persistentSession:persistent,completedActions:results.length,elapsedMs:this.log.elapsed()});this.status({phase:'error',message:String(response.message)});
       results.push({request,response,ack:null,libraryApplied:false,...(this.operationId?{sessionId:this.transferSession,persistent}:{})});return results;
@@ -284,14 +329,25 @@ export class LibrarySyncSession {
       this.capabilities(request,true);let ipUpgradeAccepted=false;
       if(operation&&this.bleFeatures?.syncOperation!==false&&(!this.operationId||operation===this.operationId)){this.operationId=operation;this.transferAction='syncLibrary';this.transfer('probe');}const descriptor=wireFields.object(request.ipEndpointDescriptor);
       const offered=wireFields.object(request.syncV3);
-      if(offered?.version===3&&offered.framing==='WRB3'&&offered.maxChunkWireBytes===bluetoothCapability.maxChunkWireBytes&&this.connection.detachStream)
+      if(!blocked&&offered?.version===3&&offered.framing==='WRB3'&&offered.maxChunkWireBytes===bluetoothCapability.maxChunkWireBytes&&this.connection.detachStream)
        wrb3=await this.options.wrb3?.();
       strictWrb3=!!this.operationId&&wireFields.object(request.syncV3)?.maxControlBytes===4096;
-      if(!wrb3&&descriptor&&this.options.offerIpEndpoint)try{ipUpgradeAccepted=await this.options.offerIpEndpoint(descriptor,this.operationId);}catch{}
+      if(!blocked&&!wrb3&&descriptor&&this.options.offerIpEndpoint)try{ipUpgradeAccepted=await this.options.offerIpEndpoint(descriptor,this.operationId);}catch{}
       this.log.event("request.syncLibrary.probe",{remoteDeviceId:request.deviceId,ipUpgradeAccepted});
-      const noteContext=this.extensionCapabilities()[NOTE_PARTS_FEATURE]===true?this.actionContext:undefined;
+      const noteContext=!blocked&&this.extensionCapabilities()[NOTE_PARTS_FEATURE]===true?this.actionContext:undefined;
       const account=await this.options.handleAction?.accountBinding?.(noteContext);this.check();
-      response={...buildProbeResponse(localId,{...this.options.handleAction?.capabilities,...this.options.capabilities,supportsNotePartsV1:this.extensionCapabilities().supportsNotePartsV1,supportsLegacyChunkResumeV1:this.extensionCapabilities().supportsLegacyChunkResumeV1,supportsManifestBatches:true,supportsPersistentSession:true,supportsTransferByteProgress:true},this.options.watchCapabilities),...await this.options.localObjects?.probe(request),...await this.options.resume?.probe(request,this.actionContext),...await this.options.binary?.probe(request,this.actionContext),...(account?{account}:{}),sentAt:this.now(),ipUpgradeAccepted,...(this.operationId?{supportsSyncOperationV1:true}:{}),...(wrb3?{syncV3:strictWrb3?{...bluetoothCapability,maxControlBytes:4096}:bluetoothCapability}:{})};
+      const extensions=blocked?{}:{
+       ...await this.options.localObjects?.probe(request),
+       ...await this.options.resume?.probe(request,this.actionContext),
+       ...await this.options.binary?.probe(request,this.actionContext),
+      };
+      const advertised={...this.options.handleAction?.capabilities,...this.options.capabilities,
+       supportsNotePartsV1:!blocked&&this.extensionCapabilities().supportsNotePartsV1,
+       supportsLegacyChunkResumeV1:this.extensionCapabilities().supportsLegacyChunkResumeV1,
+       supportsManifestBatches:true,supportsPersistentSession:true,supportsTransferByteProgress:true,
+       ...(blocked?{supportsDomainFastPathV2:false}:{}),
+      };
+      response={...buildProbeResponse(localId,advertised,this.options.watchCapabilities),...extensions,...(account?{account}:{}),sentAt:this.now(),ipUpgradeAccepted,...(this.operationId?{supportsSyncOperationV1:true}:{}),...(wrb3?{syncV3:strictWrb3?{...bluetoothCapability,maxControlBytes:4096}:bluetoothCapability}:{})};
      }
      else if(request.action===BOOK_STATE_ACTION&&persistent&&this.options.binary?.bookState)response=await this.options.binary.bookState(request,this.actionContext);
      else if(request.action==='syncDomains')response=await this.domainAction(request,persistent,localId);
@@ -329,7 +385,7 @@ export class LibrarySyncSession {
     }
     else if(pending)this.log.event("library.peerState.mark.skipped",{ackSuccess:ack?.success??null,ackApplied:ack?.applied??null,localSeqMax:pending.localSeqToInclusive,remoteSeqPendingAck:pending.remoteSeqToInclusive},"W");
     if(request.action===BOOK_STATE_ACTION&&(!ack?.success||!ack.applied))throw Error('AUTH_REVOKED');
-    if(response.success===true&&ack?.success&&ack.applied){if(request.action==='syncAccount'){if(this.extensionCapabilities()[NOTE_PARTS_FEATURE]===true)await this.options.handleAction?.confirmNoteAccount?.(this.actionContext);await this.options.resume?.accountConfirmed(request,this.actionContext);await this.options.binary?.accountConfirmed(request,this.actionContext);}if(!legacySubset)this.domainCompleted(request,response,libraryApplied);for(const commit of this.appliedAckJobs){this.check();await commit();this.check();}}
+    if(response.success===true&&ack?.success&&ack.applied){if(request.action==='syncAccount'){await this.confirmTransferOwner(String(response.boundUserId));if(!this.requiresAccountSync&&this.extensionCapabilities()[NOTE_PARTS_FEATURE]===true)await this.options.handleAction?.confirmNoteAccount?.(this.actionContext);await this.options.resume?.accountConfirmed(request,this.actionContext);await this.options.binary?.accountConfirmed(request,this.actionContext);}if(!legacySubset)this.domainCompleted(request,response,libraryApplied);for(const commit of this.appliedAckJobs){this.check();await commit();this.check();}}
     this.appliedAckJobs=[];
     this.log.event("server.exchange.complete",{persistentSession:persistent,completedActions:results.length+1,elapsedMs:this.log.elapsed()});
     if(!ack?.success||!ack.applied){this.diagnosticFailed=true;for(const item of iterateRequestItems(request))this.trace?.item({...item,reasonCode:'ack_missing',result:'rejected'});}
@@ -365,7 +421,13 @@ export class LibrarySyncSession {
     }
     if(!persistent)return results;
    }
-  }catch(error){this.diagnosticFailed=true;this.status({phase:'error',message:error instanceof Error?error.message:String(error)});const failure=this.options.binary?.failed?.(error,this.actionContext)??error;
+  }catch(error){
+   if(this.ownerRequest&&isLibraryOwnerMismatch(error)){
+    const request=this.ownerRequest,response=this.ownerFailure(request.action);
+    this.diagnosticFailed=true;await this.write(response);
+    results.push({request,response,ack:null,libraryApplied:false});return results;
+   }
+   this.diagnosticFailed=true;this.status({phase:'error',message:error instanceof Error?error.message:String(error)});const failure=this.options.binary?.failed?.(error,this.actionContext)??error;
    if(this.operationId&&(failure as {routeHandoff?:boolean})?.routeHandoff===true)this.transfer('handoff');
    throw failure;}
   finally{try{this.domainVector?.abort();await this.close();this.options.onSessionClosed?.(results);}finally{this.trace?.finish(!this.diagnosticFailed);releaseSession?.();}}

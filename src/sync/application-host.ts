@@ -133,8 +133,10 @@ export function startApplicationForegroundSync(){
  const diagnosticBookTitle=async(id:string)=>{const row=(await db.query('SELECT state_json FROM sync_books WHERE book_id=?',[id]))[0];return row?JSON.parse(String(row.state_json)).title:null;};
  const watchCapabilities=buildWatchMediaCapabilities(getDisplayMetrics());
  diagnostics.state('bluetooth','starting');
- const stopLifecycle=onLifecycleChange(state=>{if(state==='active')void refreshWatchClientFeatures();setPairingRequestForeground(!disposed&&state==='active');ip?.setActive(state==='active');});
- const stopNetwork=hasCapability('net.discovery')?onNetworkChange(()=>ip?.refresh(),()=>appLogger.w('WatchRSS_IpSync','默认网络监听注册失败')):()=>{};
+ const retryLogout=()=>{void summaryAccountStore.retryPendingLogout().catch(()=>{});};
+ retryLogout();
+ const stopLifecycle=onLifecycleChange(state=>{if(state==='active'){retryLogout();void refreshWatchClientFeatures();}setPairingRequestForeground(!disposed&&state==='active');ip?.setActive(state==='active');});
+ const stopNetwork=hasCapability('net.discovery')?onNetworkChange(()=>{retryLogout();ip?.refresh();},()=>appLogger.w('WatchRSS_IpSync','默认网络监听注册失败')):()=>{};
  const ipReady=getLibrarySyncRepository().then(repository=>{
   if(disposed||!hasCapability('net.websocket'))return;
   ip=new IpSyncController({repository,canOffer:hasCapability('net.discovery')?async descriptor=>canOfferIpRoutes(descriptor,await discovery.networkSnapshot()):undefined,acquireDescriptor:hasCapability('net.discovery')?()=>acquireIpDescriptor(discovery,delay):undefined,discover:hasCapability('net.discovery')?port=>{
