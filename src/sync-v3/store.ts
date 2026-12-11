@@ -175,11 +175,13 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
     await writeBusiness(this.d, basis, [adoptionStmt(this.s, libraryId),
       {sql: `INSERT OR IGNORE INTO ${T_ADOPTED} VALUES (?)`, params: [this.s]}]);
   }
+  businessCommits = 0;
   async commitBusiness(libraryId: string, basis: BusinessRevision, row: StoredProjection, statements: Statement[], complete: boolean) {
     const {entityType: kind, entityId: id, lastSeq: seq} = row.envelope;
     await writeBusiness(this.d, basis, [...await businessProgram(this.d, this.c, this.s, statements), adoptionStmt(this.s, libraryId),
-      ...(kind === 'note' && statements.length ? [{sql: DEL + T_NOTE_OPS + WS + ' AND id=?', params:[this.s,id]}] : []),
+      ...(kind === 'note' && complete ? [{sql: DEL + T_NOTE_OPS + WS + ' AND id=?', params:[this.s,id]}] : []),
       ...(complete ? [{sql: `${INS}${T_RECEIPTS} VALUES (?,?,?,?,?)`, params: [this.s, libraryId, kind, id, seq]}] : [])]);
+    if (statements.length) this.businessCommits++;
   }
   async *businessRows(kind: EntityType) {
     await this.initialize();
@@ -491,7 +493,8 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
   async isEntityDeferred(phase: 'capture' | 'project', libraryId: string, kind: EntityType, id: string, versionKey: string) {
     await this.initialize();
     return !!(await this.d.query(
-      `${SEL}1 FROM ${T_DEFERRED}${WS} AND phase=? AND library_id=? AND kind=? AND id=? AND version_key=? LIMIT 1`,
+      `${SEL}1 FROM ${T_DEFERRED}${WS} AND phase=? AND library_id=? AND kind=? AND id=? AND version_key=?
+       AND NOT (phase='project' AND kind='note' AND reason IN ('blob_missing','not_found','transport_error')) LIMIT 1`,
       [this.s, phase, libraryId, kind, id, versionKey],
     )).length;
   }

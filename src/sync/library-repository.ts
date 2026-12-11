@@ -49,7 +49,7 @@ let snapshotScope=0;
 const libraryProjectionScope=(canonical:boolean,books:boolean)=>(canonical?':canonical':'')+(books?':books-v1':'');
 /** One shared instance serializes session operations. UI writes remain concurrent
  * and are detected by revision guards before advertising a sequence boundary. */
-export class SqlLibraryCloudRepository extends SqlLibraryBodyRepository implements LibrarySessionRepository {
+export class SqlLibraryCloudRepository extends SqlLibraryBodyRepository<LocalArticleManifestStore> implements LibrarySessionRepository {
  /** Read-only C export: no RSS merge, cursor repair, reading migration or cache
   * publication. Each body's exact encoding is checked and discarded after its
   * bounded descriptor is captured; source reads later revalidate the version.
@@ -141,7 +141,7 @@ export class SqlLibraryCloudRepository extends SqlLibraryBodyRepository implemen
  private readonly definitions:SqlDomainDefinitions;private projectionGeneration?:string;
  private snapshotCache:{canonical:boolean;bookMode:boolean;revision:number;projectionSeq:number;articles:readonly PreparedArticle[];sources:readonly SyncedSource[];manifests:readonly ArticleManifest[]}|undefined;
  constructor(db:SqlDatabase,ports:SqlLibraryRepositoryPorts){
-  super(db,ports);db=this.db;ports=this.ports;
+  super(db,ports,LocalArticleManifestStore);db=this.db;ports=this.ports;
   this.projection=new LibraryProjectionCache(db,()=>ports.text.yieldTurn?.()??db.query('SELECT 1'),f=>this.report(f));this.definitions=new SqlDomainDefinitions(db,ports.codec,undefined,undefined,f=>this.report(f));
   this.echo=new PeerEchoStore(db,ports.codec);
   this.receiver=new SyncArticleReceiver(db,ports.codec,ports.files,ports.migrateReading,this.now,(a,target)=>this.local.resolveIncomingBody(a,target),()=>this.projectionGeneration,(stage,ms)=>this.perf.add(stage,ms));

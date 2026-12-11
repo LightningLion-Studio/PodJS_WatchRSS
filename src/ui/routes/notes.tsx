@@ -44,6 +44,7 @@ export function NotesRoutes(props: NotesRoutesProps) {
           width={props.width}
           height={props.height}
           repository={memoRepository}
+          refreshKey={props.refreshKey()}
           onBrowseReady={ready=>{props.entry.browseReady=ready;}}
           onOpenNote={(noteId) => props.setPage("note-detail", { noteId })}
           onCreateNote={() => props.setPage("note-detail")}

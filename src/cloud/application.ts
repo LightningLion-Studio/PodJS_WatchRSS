@@ -568,7 +568,7 @@ function start(){
   cleanups.push(summaryAccountStore.subscribe(state=>{void account(state).catch(()=>{});}),subscribeLibraryMutations(kind=>{
    if(kind==='local-memo'&&accountId)scheduler?.noteSaved();
    else scheduler?.trigger('library');
-  }),services.subscribeChannel(e=>{if(e.kind!=='notes'&&e.origin!=='remote')scheduler?.trigger('channel');}),onNetworkChange(()=>{void refreshPollNetwork();scheduler?.trigger("network");}),onLifecycleChange(state=>{foreground();if(state==='active'){invalidateReaderCache();notifyLibraryChanged('remote');}}));
+  }),services.subscribeChannel(e=>{if(e.kind!=='notes'&&e.origin!=='remote')scheduler?.trigger('channel');}),onNetworkChange(()=>{void refreshPollNetwork();scheduler?.trigger("network");}),onLifecycleChange(state=>{foreground();if(state==='active')libraryChanged();}));
   let displayRevision=0;cleanups.push(displayPower.onChange(state=>{displayRevision++;visibility.display(state);updateVisibility();}));
   const revision=displayRevision,display=await displayPower.state();if(disposed)return;if(revision===displayRevision){visibility.display(display);updateVisibility();}
   await account().catch(()=>{});if(disposed)return;void refreshPollNetwork();initialized=true;scheduler.foreground(visibility.active);if(pageActive&&approver?.active)void approver.poll();await scheduler.start(true);

@@ -95,41 +95,208 @@ interface PrefetchedBody {
  contentInline?:boolean;content?:string|null;descriptionInline?:boolean;description?:string|null;
  bodyChunks?:string|null;originalChunks?:string|null;
 }
+/** Metadata and single-body reads stay independent of peer transfer and snapshot export. */
+export class LocalArticleBodyStore {
+ private readonly identityHash=memoizeSmallDigest((bytes:Uint8Array)=>this.codec.sha256(bytes));
+ protected encodingGeneration?:string;
+ protected prefetchedBodies?:Map<number,PrefetchedBody>;
+ protected rowSelect(){return this.encodingGeneration?ROW_SELECT.replace(' FROM articles a JOIN channels ch',', (SELECT generation FROM sync_fast_encoded_cache g WHERE g.item_id=a.id AND g.body_hash=c.body_hash) AS body_generation FROM articles a JOIN channels ch'):ROW_SELECT;}
+ protected reencodedBodies=new Map<number,ReencodedBody>();
+ protected readonly stableIds=new Map<string,string>();protected stableReady?:Promise<void>;private stablePending=0;private stableLast='';
+ protected preparationRevision?:number;private preparationTail:Promise<unknown>=Promise.resolve();
+ protected commitPreparation(unit:string){const next=this.preparationTail.then(()=>this.cloudProgress?.(unit));this.preparationTail=next.catch(()=>{});return next;}
+ private async stableIndex(){if(!this.cloudProgress)return;return this.stableReady??=(async()=>{await this.db.execute('CREATE TABLE IF NOT EXISTS sync_stable_article_ids(definition TEXT NOT NULL,url TEXT NOT NULL,article_id TEXT NOT NULL,proof TEXT NOT NULL,PRIMARY KEY(definition,url))');const key=`stable-v1:${PROTOCOL_VERSION}:${DOMAIN_ENCODERS.library}`;for(const r of await querySyncPages(this.db,'SELECT url,article_id,proof FROM sync_stable_article_ids WHERE definition=? ORDER BY url',[key])){const id=str(r.article_id);if(/^[a-f0-9]{64}$/.test(id)&&str(r.proof)===await this.identityHash(utf8Encode(JSON.stringify([key,str(r.url),id])))){if(this.stableIds.size>=8192)this.stableIds.delete(this.stableIds.keys().next().value!);this.stableIds.set(str(r.url),id);}}})().catch(e=>{this.stableReady=undefined;throw e;});}
+ protected async flushStableProgress(){if(!this.stablePending)return;const unit=this.stableLast;this.stablePending=0;await this.commitPreparation(unit);}
+
+ constructor(protected db:SqlDatabase,protected codec:SyncBodyCodec,protected text:SyncTextPort,
+  protected readonly files:ArticleReceiveFiles,protected readonly migrateReading:(id:number)=>Promise<void>,protected readonly migrateReadingMany?:(ids:readonly number[])=>Promise<void>,private readonly diagnostic?:(fields:Record<string,string|number>)=>void,protected readonly reencodeStored?: (ids:readonly number[])=>Promise<readonly ReencodedBody[]>,protected cloudProgress?:(unit:string)=>Promise<void>){ }
+ setCloudProgress(sink?:(unit:string)=>Promise<void>){this.cloudProgress=sink;}
+ protected report(fields:Record<string,string|number>){try{this.diagnostic?.(fields);}catch{/* Diagnostics never change the snapshot. */}}
+ protected async stableId(value:string):Promise<string>{
+  await this.stableIndex();const cached=this.stableIds.get(value);if(cached)return cached;
+  const id=await stableArticleId(value,this.text.parseUri,this.codec);
+  if(this.stableIds.size>=8192)this.stableIds.delete(this.stableIds.keys().next().value!);
+  this.stableIds.set(value,id);if(this.cloudProgress){const definition=`stable-v1:${PROTOCOL_VERSION}:${DOMAIN_ENCODERS.library}`;await this.db.execute('INSERT OR REPLACE INTO sync_stable_article_ids VALUES(?,?,?,?)',[definition,value,id,await this.identityHash(utf8Encode(JSON.stringify([definition,value,id])))]);this.stablePending++;this.stableLast='identity:'+definition+':'+await this.identityHash(utf8Encode(value));if(this.stablePending>=16)await this.flushStableProgress();}return id;
+ }
+ /** The v2 recipe describes logical text, independent of v14 gzip bytes. */
+ async cloudArticlePlain(item:number,requireReadable=false):Promise<{contentHtml:string|null;contentText:string}|undefined>{
+  const revision=await libraryRevision(this.db);
+  const row=(await this.db.query(`SELECT id,content_inline,description_inline,content,description,has_body_chunks,has_original_chunks,
+    encoded_body_hash,local_encoded_body_hash,body_bytes,chunk_size,chunk_hashes,cache_inline_html,cache_html,cache_text
+    FROM (${ROW_SELECT} WHERE a.id=?)`,[item]))[0];
+  if(!row)return;
+  let body=await this.readCachedBody(row,true);
+  if(!body){
+   await this.hydrateRow(row);
+   if(!blank(nullable(row.actual_content))||!blank(nullable(row.original_content))){
+    const {available,contentHtml,contentText}=await this.bodyFromRow(row);
+    if(!available&&requireReadable)throw Error('closure_incomplete');
+    if(available)body={contentHtml,contentText};
+   }
+  }
+  if(await libraryRevision(this.db)!==revision)throw Error('body_revision_changed');
+  return body??undefined;
+ }
+ /** P6: read one native article, including ordinary unsaved RSS entries that
+  * are intentionally absent from the v1 private-body export inventory. */
+ async cloudArticleBody(article:ExportedArticle):Promise<PreparedArticle|undefined>{
+  const item=article.cloudReadingItemId;if(item===undefined||!Number.isSafeInteger(item)||item<=0)throw Error('source_identity_missing');
+  const revision=await libraryRevision(this.db),row=(await this.db.query(this.rowSelect()+' WHERE a.id=?',[item]))[0];if(!row)return;
+  const cached=this.cachedBody(row,true),body=await this.bodyForReencode(row);if(!body.available)return;
+  const prepared=await prepareArticle({...article,contentHtml:body.contentHtml,contentText:body.contentText},this.codecForRow(row),true),m=prepared.manifest;
+  if(cached&&(m.bodyHash!==cached.bodyHash||m.bodyByteCount!==cached.bodyByteCount||m.chunkSize!==cached.chunkSize||JSON.stringify(m.chunkHashes)!==JSON.stringify(cached.chunkHashes)))throw Error('body_revision_changed');
+  if(await libraryRevision(this.db)!==revision)throw Error('body_revision_changed');return prepared;
+ }
+ /** Cloud identities remain separate from native-wire bindings. Pool IDs are authoritative. */
+ protected async cloudIdentity(r:Row,metadataOnly=false,requireBounded=false):Promise<CloudRssIdentity|undefined>{
+  try{
+  if(isImportedContentUrl(str(r.channel_url))||isLocalOnlyRssSource(str(r.channel_url)))return;
+  const pool=nullable(r.cloud_rss_id);
+  const legacyMaterialized=!!r.bound_id&&r.guid===r.bound_id&&r.dedup_key===r.bound_id&&!pool,guid=legacyMaterialized?null:nullable(r.guid);
+  let contentHash:string|undefined;
+  if(!pool&&!str(guid).trim()){let web=false;try{canonicalRssUrl(str(r.link),false);web=true;}catch{}if(!web){if(metadataOnly)return;if(requireBounded)throw Error('BUSINESS_REJECTED');const full=r.content_inline===undefined?(await this.db.query(this.rowSelect()+' WHERE a.id=?',[r.id]))[0]:r;if(!full)return;await this.hydrateRow(full);const body=await this.bodyFromRow(full);if(!body.available)return;if(body.contentHtml||body.contentText)contentHash=await this.identityHash(utf8Encode(body.contentHtml??body.contentText));}}
+  const articleId=await tryRssArticleId({dedupKey:pool??undefined,link:nullable(r.link),guid,title:str(r.title),contentHash},this.identityHash);if(!articleId)return;
+  const url=str(r.link)||str(r.guid)||str(r.dedup_key);
+  // A transport binding can be retained even when its URL normalization predates R41.
+  let nativeArticleId:string;try{nativeArticleId=metadataOnly?(str(r.bound_id)||articleId):await this.stableId(r.link==null?str(r.dedup_key):str(r.link));}catch{return;}const localArticleId=str(r.bound_id)||articleId;
+  return {itemId:num(r.id),articleId,localArticleId,nativeArticleId,legacyMaterialized,canonicalBinding:!!pool,url,sourceUrl:str(r.channel_url)};
+  }catch(error){if(requireBounded&&error instanceof Error&&error.message==='BUSINESS_REJECTED')throw error;return undefined;}
+ }
+ /** Durable identity-only lookup; invalidation compares source columns, never a body witness. */
+ private lookupReady?:Promise<void>;
+ protected readingLookupRevision?:number;
+ private initReadingLookup(){return this.lookupReady??=this.db.transaction([{sql:`CREATE TABLE IF NOT EXISTS cloud_reading_lookup(item_id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,link TEXT,guid TEXT,dedup TEXT,title TEXT,source TEXT,pool TEXT,bound TEXT,article_id TEXT NOT NULL,article_hash TEXT NOT NULL,url_hash TEXT NOT NULL,legacy_hash TEXT NOT NULL,bound_hash TEXT NOT NULL,opaque_revision INTEGER NOT NULL)`},...['article_hash','url_hash','legacy_hash','bound_hash'].map(column=>({sql:'CREATE INDEX IF NOT EXISTS cloud_reading_lookup_'+column+' ON cloud_reading_lookup('+column+')'}))]).catch(e=>{this.lookupReady=undefined;throw e;});}
+ async cloudReadingItemIds(hashes?:readonly string[],check?:()=>void){idleHit(34);
+  await this.initReadingLookup();
+  const initialRevision=await libraryRevision(this.db);
+  if(this.readingLookupRevision!==initialRevision){
+   for(;;){idleHit(35);check?.();const revision=await libraryRevision(this.db),rows=await this.db.query(IDENTITY_SELECT+` LEFT JOIN cloud_reading_lookup k ON k.item_id=a.id WHERE (ch.url LIKE 'http://%' OR ch.url LIKE 'https://%') AND ch.url NOT LIKE 'https://watchrss.local/import-%' AND NOT EXISTS(SELECT 1 FROM sync_book_aliases b JOIN sync_books s ON s.book_id=b.book_id WHERE b.item_id=a.id AND s.registration_complete=1) AND NOT (k.item_id IS NOT NULL AND k.link IS a.link AND k.guid IS a.guid AND k.dedup IS a.dedup_key AND k.title IS a.title AND k.source IS ch.url AND k.pool IS i.article_id AND k.bound IS m.article_id AND (k.opaque_revision<0 OR k.opaque_revision=${revision})) ORDER BY a.id LIMIT 100`);
+    if(!rows.length){this.readingLookupRevision=revision;break;}const statements:{sql:string;params:SqlParams}[]=[];for(const row of rows){check?.();const fast=await this.cloudIdentity(row,true),identity=fast??await this.cloudIdentity(row),id=identity?.articleId??'';let urlId='',legacyId='';try{urlId=await tryRssArticleId(str(row.link),this.identityHash)??'';legacyId=await legacyWebArticleId(str(row.link),this.identityHash);}catch{}const digest=(v:string)=>v?this.identityHash(utf8Encode(v)):Promise.resolve('');statements.push({sql:'INSERT OR REPLACE INTO cloud_reading_lookup VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',params:[num(row.id),nullable(row.link),nullable(row.guid),nullable(row.dedup_key),nullable(row.title),nullable(row.channel_url),nullable(row.cloud_rss_id),nullable(row.bound_id),id,await digest(id),await digest(urlId),await digest(legacyId),await digest(str(row.bound_id)),fast?-1:revision ]});}
+    for(let at=0;at<statements.length;at+=10){check?.();const part=statements.slice(at,at+10);await this.db.transaction(part);await this.cloudProgress?.('reading-index:'+await this.identityHash(utf8Encode(JSON.stringify(part.map(s=>s.params)))));check?.();}
+   }
+  }
+  if(hashes?.length===0)return [];const out=new Set<number>(),groups=hashes?[...new Set(hashes)]:undefined;
+  if(groups)for(let at=0;at<groups.length;at+=100){const part=groups.slice(at,at+100);for(const row of await querySyncPages(this.db,'SELECT k.item_id FROM cloud_reading_lookup k JOIN articles a ON a.id=k.item_id WHERE k.article_hash IN ('+part.map(()=>'?').join(',')+') OR k.url_hash IN ('+part.map(()=>'?').join(',')+') OR k.legacy_hash IN ('+part.map(()=>'?').join(',')+') OR k.bound_hash IN ('+part.map(()=>'?').join(',')+') ORDER BY k.item_id',[...part,...part,...part,...part]))out.add(num(row.item_id));}
+  else for(const row of await querySyncPages(this.db,"SELECT k.item_id FROM cloud_reading_lookup k JOIN articles a ON a.id=k.item_id WHERE k.article_id<>'' ORDER BY k.item_id"))out.add(num(row.item_id));
+  return [...out];
+ }
+ private async restoreArticleIdentity(row:Row,readOnly:boolean){
+  const publicRow=/^https?:\/\//i.test(str(row.channel_url))&&!isImportedContentUrl(str(row.channel_url));
+  const cached=str(row.cached_public_id),bound=str(row.bound_id);
+  const identity=publicRow?(cached?{articleId:cached,localArticleId:bound||cached,nativeArticleId:bound||cached}:await this.cloudIdentity(row,true)):undefined;
+  if(publicRow&&!identity)return;
+  const url=str(row.link)||str(row.guid)||str(row.dedup_key);
+  const id=identity?.articleId||bound||(readOnly?await stableArticleId(url,this.text.parseUri,this.codec):await this.stableId(url));
+  return {id,identity,url};
+ }
+ /** Resolve the same native and legacy aliases without loading unrelated metadata. */
+ async cloudArticleLocators(id:string,itemIds?:readonly number[]){
+  const matches=[articleBindings('?')],params:(string|number)[]=[id,id,id,id];
+  if(itemIds?.length){matches.push('a.id IN ('+itemIds.map(()=>'?').join(',')+')');params.push(...itemIds);}
+  const select=itemIds?IDENTITY_SELECT.replace('SELECT a.id,','SELECT a.id,k.article_id AS cached_public_id,')+readingLookupJoin:IDENTITY_SELECT;
+  const rows=await this.db.query(select+' WHERE '+matches.join(' OR ')+' ORDER BY a.id LIMIT 100',params);
+  const articles:Pick<ExportedArticle,'articleId'|'cloudLegacyArticleIds'|'cloudReadingItemId'>[]=[];
+  for(const row of rows){
+   const found=await this.restoreArticleIdentity(row,!itemIds);if(!found)continue;
+   const {id:articleId,identity}=found;
+   articles.push({articleId,cloudReadingItemId:num(row.id),...(identity?{cloudLegacyArticleIds:[identity.localArticleId,identity.nativeArticleId].filter(alias=>alias!==articleId)}:{})});
+  }
+  return articles;
+ }
+ /** Body-free metadata page. Never initializes encoders, projections or domain definitions. */
+ async cloudRestoreMetadata(request:{ids?:readonly string[];urls?:readonly string[];itemIds?:readonly number[];after?:number;limit?:number}={},check?:()=>void,readOnlyProjection=false){
+  const after=request.after??0,limit=request.limit??100;if(!Number.isSafeInteger(after)||after<0||!Number.isSafeInteger(limit)||limit<1||limit>100)throw Error('cloud_metadata_page_invalid');
+  const ids=[...new Set(request.ids??[])],urls=[...new Set(request.urls??[])];if(ids.length>100||urls.length>100)throw Error('cloud_metadata_page_invalid');
+  if(request.ids&&!ids.length&&!urls.length&&!request.itemIds?.length)return {articles:[] as ExportedArticle[],next:undefined};
+  const marks=ids.map(()=>'?').join(','),urlMarks=urls.map(()=>'?').join(','),filters:string[]=[],params:(string|number|null)[]=[];
+  if(ids.length){filters.push(articleBindings(marks));params.push(...ids,...ids,...ids,...ids);}
+  if(request.itemIds?.length){if(request.itemIds.length>100)throw Error('cloud_metadata_page_invalid');filters.push('a.id IN ('+request.itemIds.map(()=>'?').join(',')+')');params.push(...request.itemIds);}
+  if(urls.length){filters.push(`a.link IN (${urlMarks}) OR a.dedup_key IN (${urlMarks})`);params.push(...urls,...urls);}
+  if(!readOnlyProjection)await this.initReadingLookup();
+  const select=readOnlyProjection?READING_SELECT.replace('SELECT a.id,','SELECT a.id,a.is_saved,NULL AS cached_public_id,'):READING_SELECT.replace('SELECT a.id,','SELECT a.id,a.is_saved,k.article_id AS cached_public_id,')+readingLookupJoin;
+  const rows=await this.db.query(select+' WHERE '+(filters.length?'('+filters.join(' OR ')+') AND ':'')+'a.id>? ORDER BY a.id LIMIT ?',[...params,after,limit]);check?.();
+  if(!rows.length)return {articles:[] as ExportedArticle[],next:undefined};
+  const itemIds=rows.map(r=>num(r.id)),slots=itemIds.map(()=>'?').join(','),saved=await querySyncPages(this.db,`SELECT s.article_id item_id,s.save_type,s.saved,CASE WHEN s.saved=1 THEN COALESCE(t.created_at,s.changed_at) ELSE s.changed_at END changed_at,CASE WHEN s.saved=1 THEN COALESCE(t.created_at,s.changed_at) ELSE s.changed_at END sort_order FROM article_saved_states s LEFT JOIN article_saved_entry_times t ON t.article_id=s.article_id AND t.save_type=s.save_type WHERE s.article_id IN (${slots}) UNION ALL SELECT item_id,save_type,saved,changed_at,sort_order FROM sync_saved_states WHERE item_id IN (${slots}) ORDER BY item_id,save_type,changed_at`,[...itemIds,...itemIds]);
+  const states=new Map<string,Row>();for(const row of saved){const key=row.item_id+':'+row.save_type,old=states.get(key);if(!old||num(row.changed_at)>=num(old.changed_at))states.set(key,row);}
+  const keys=rows.flatMap(r=>[str(r.bound_id),str(r.cloud_rss_id)]).filter(Boolean),meta=new Map<string,Row>();if(keys.length&&(!readOnlyProjection||(await this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_article_state'")).length))for(const r of await this.db.query('SELECT * FROM cloud_article_state WHERE article_id IN ('+keys.map(()=>'?').join(',')+')',keys))meta.set(str(r.article_id),r);
+  const device=str((await this.db.query('SELECT device_id FROM sync_local_identity WHERE id=1'))[0]?.device_id),articles:ExportedArticle[]=[];
+  for(const r of rows){check?.();const found=await this.restoreArticleIdentity(r,readOnlyProjection);if(!found)continue;
+   const {id,identity,url}=found,m=meta.get(id)??meta.get(str(r.bound_id)),hash=str(r.cached_body_hash),favorite=states.get(r.id+':favorite'),later=states.get(r.id+':watchLater'),clock=num(r.position_changed_at);
+   articles.push({cloudReadingItemId:num(r.id),articleId:id,...(identity?{cloudRssArticleId:id,cloudLegacyArticleIds:[identity.localArticleId,identity.nativeArticleId].filter(x=>x!==id)}:{}),sourceDeviceId:str(r.native_reading_source)||(m&&str(m.reading_source)&&clock===num(m.reading_clock)?str(m.reading_source):device),url,title:str(r.title)||url,siteName:str(r.channel_title),excerpt:str(r.summary),contentHtml:null,contentText:'',imageUrl:nullable(r.preview_image)??nullable(r.image_url),contentHash:m&&hash&&hash===str(m.body_hash)?str(m.content_hash):hash||await hashJavaText(url,this.codec),importedAt:num(r.fetched_at),updatedAt:num(r.fetched_at),rssSourceUrl:str(r.channel_url)==='watchrss://phone-imports'?null:str(r.channel_url),rssSourceTitle:str(r.channel_url)==='watchrss://phone-imports'?null:str(r.channel_title),independentSaved:str(r.channel_url)==='watchrss://phone-imports',independentChangedAt:str(r.channel_url)==='watchrss://phone-imports'?num(r.fetched_at):0,independentSortOrder:0,favoriteSaved:!!num(favorite?.saved),favoriteChangedAt:num(favorite?.changed_at),favoriteSortOrder:num(favorite?.sort_order),watchLaterSaved:!!num(later?.saved),watchLaterChangedAt:num(later?.changed_at),watchLaterSortOrder:num(later?.sort_order),deleted:false,deletedAt:0,readingProgress:Math.fround(num(r.progress??r.reading_progress)),readingPositionBytes:num(r.position_bytes),readingPositionContentHash:str(r.position_hash),readingPositionChangedAt:clock,isRead:!!num(r.is_read)});
+  }return {articles,next:rows.length===limit?num(rows.at(-1)!.id):undefined};
+ }
+ protected async readCachedBody(row:Row,allowOlderEncoding=false):Promise<{contentHtml:string|null;contentText:string}|null>{
+  if(!this.cachedBody(row,allowOlderEncoding))return null;
+  const p=this.prefetchedBodies?.get(num(row.id));
+  const html=num(row.cache_inline_html)===1?nullable(row.cache_html):p?.cacheInlineHtml?p.cacheHtml??null:await readSyncSqlText(this.db,'SELECT content_html AS value FROM article_sync_content WHERE item_id=?',[row.id as number]);
+  const text=typeof row.cache_text==='string'?row.cache_text:typeof p?.cacheText==='string'?p.cacheText:await readSyncSqlText(this.db,'SELECT content_text AS value FROM article_sync_content WHERE item_id=?',[row.id as number]);
+  if(text===null)return null;
+  return {contentHtml:html===null?null:await this.files.hydrate(html),contentText:await this.files.hydrate(text)};
+ }
+ protected cachedBody(row:Row,allowOlderEncoding=false):CachedBodyManifest|null{
+  if(!allowOlderEncoding&&this.reencodedBodies.has(num(row.id)))return this.reencodedBodies.get(num(row.id))!;
+  if(!allowOlderEncoding&&this.encodingGeneration&&row.body_generation!==this.encodingGeneration)return null;
+  const bodyHash=str(row.encoded_body_hash),bodyByteCount=num(row.body_bytes),chunkSize=num(row.chunk_size);
+  if(!bodyHash||str(row.local_encoded_body_hash)!==bodyHash)return null;
+  if(!/^[0-9a-f]{64}$/.test(bodyHash)||!Number.isSafeInteger(bodyByteCount)||bodyByteCount<=0||chunkSize!==128*1024)return null;
+  try{const chunkHashes=JSON.parse(str(row.chunk_hashes));
+   if(Array.isArray(chunkHashes)&&chunkHashes.length===Math.max(1,Math.ceil(bodyByteCount/chunkSize))&&chunkHashes.every(hash=>typeof hash==='string'&&/^[0-9a-f]{64}$/.test(hash)))return {bodyHash,bodyByteCount,chunkSize,chunkHashes};
+  }catch{}
+  return null;
+ }
+ protected async hydrateRow(r:Row):Promise<void>{
+  if(r.body_hydrated)return;
+  const p=this.prefetchedBodies?.get(num(r.id));
+  r.content=num(r.content_inline)===1?nullable(r.content):p?.contentInline?p.content??null:await readSyncSqlText(this.db,'SELECT content AS value FROM articles WHERE id=?',[r.id]);
+  r.description=num(r.description_inline)===1?nullable(r.description):p?.descriptionInline?p.description??null:await readSyncSqlText(this.db,'SELECT description AS value FROM articles WHERE id=?',[r.id]);
+  const chunks=async(table:'article_body_chunks'|'article_original_chunks')=>{
+   const indexes=await querySyncPages(this.db,`SELECT chunk_index FROM ${table} WHERE article_id=? ORDER BY chunk_index`,[r.id]);
+   if(!indexes.length)return null;const parts:string[]=[];
+   for(const index of indexes){const value=await readSyncSqlText(this.db,`SELECT body AS value FROM ${table} WHERE article_id=? AND chunk_index=?`,[r.id,index.chunk_index]);if(value===null)throw new Error('Sync body chunk disappeared');parts.push(value);}
+   return parts.join('');
+  };
+  r.actual_content=r.content??(p?.bodyChunks!==undefined?p.bodyChunks:(r.has_body_chunks===undefined||num(r.has_body_chunks))?await chunks('article_body_chunks'):null);
+  r.original_content=num(r.has_original_chunks)?(p?.originalChunks!==undefined?p.originalChunks:await chunks('article_original_chunks')):null;
+  r.body_hydrated=true;
+ }
+
+ /** Rebuild the current encoder from owned logical wire content. Body edits
+  * invalidate article_sync_content through source triggers; a generation change
+  * invalidates only its encoded projection, not the accepted original. */
+ protected async bodyForReencode(row:Row){
+  const accepted=await this.readCachedBody(row,true);
+  if(accepted)return {available:true,...accepted};
+  await this.hydrateRow(row);return this.bodyFromRow(row);
+ }
+ protected codecForRow(row:Row):SyncBodyCodec {
+  const expected=this.cachedBody(row,true)?.bodyHash;
+  return !expected?this.codec:{...this.codec,encode:async body=>{const bytes=await this.codec.encode(body);return await matchGzipHash(bytes,expected,this.codec.sha256)??bytes;}};
+ }
+ protected async bodyFromRow(r:Row){
+  let available=true,content=nullable(r.actual_content),original=nullable(r.original_content);
+  const hydrated=new Map<string,string>();for(const value of [content,original])if(value!==null&&!hydrated.has(value)){try{hydrated.set(value,await this.files.hydrate(value));}catch{available=false;}}
+  if(content!==null)content=hydrated.get(content)??content;if(original!==null)original=hydrated.get(original)??original;
+  const body=!blank(original)?original!:!blank(content)?content!:!blank(nullable(r.description))?str(r.description):'';
+  const html=/<\s*\/?\s*(html|head|body|article|section|main|div|p|br|h[1-6]|ul|ol|li|span|table|blockquote|pre|code)\b/i.test(body.slice(0,4096));
+  const contentHtml=available&&html?body:null,contentText=!available?'':html?await this.text.htmlText(body):body;
+  return {available,contentHtml,contentText};
+ }
+}
+
 /** Reads actual bodies and checks all source rows again after asynchronous work.
  * A changed snapshot fails instead of advertising mixed metadata generations. */
-export class LocalArticleManifestStore {
- private readonly identityHash=memoizeSmallDigest((bytes:Uint8Array)=>this.codec.sha256(bytes));
- private encodingGeneration?:string;
- private prefetchedBodies?:Map<number,PrefetchedBody>;
+export class LocalArticleManifestStore extends LocalArticleBodyStore {
  private retainBodies=true;
  setEncodingGeneration(value:string){if(this.encodingGeneration===value)return;this.encodingGeneration=value;this.rowCache.clear();this.rowCacheBytes=0;this.stableIds.clear();this.stableReady=undefined;this.readingLookupRevision=undefined;this.reusableBodies.clear();this.bodySourceIds.clear();}
- private rowSelect(){return this.encodingGeneration?ROW_SELECT.replace(' FROM articles a JOIN channels ch',', (SELECT generation FROM sync_fast_encoded_cache g WHERE g.item_id=a.id AND g.body_hash=c.body_hash) AS body_generation FROM articles a JOIN channels ch'):ROW_SELECT;}
  private bodySourceIds=new Map<string,number>();
  private legacyCoverage=false;
  hasLegacyCoverage(){return this.legacyCoverage;}
  private reusableBodies=new Map<number,PreparedArticle>();
  private completeReusable:((p:PreparedArticle)=>Promise<PreparedArticle>)|undefined;
  private async reusableMetadata(id:number){const p=this.reusableBodies.get(id);if(!p)return;const full=await this.completeReusable?.(p)??p;this.reusableBodies.set(id,full);return full;}
- private reencodedBodies=new Map<number,ReencodedBody>();
  private cacheRows=true;
  private rowCache=new Map<string,{stamp:string;prepared:PreparedArticle;bytes:number}>();
  private rowCacheBytes=0;
- private readonly stableIds=new Map<string,string>();private stableReady?:Promise<void>;private stablePending=0;private stableLast='';
- private preparationRevision?:number;private preparationTail:Promise<unknown>=Promise.resolve();
- private commitPreparation(unit:string){const next=this.preparationTail.then(()=>this.cloudProgress?.(unit));this.preparationTail=next.catch(()=>{});return next;}
- private async stableIndex(){if(!this.cloudProgress)return;return this.stableReady??=(async()=>{await this.db.execute('CREATE TABLE IF NOT EXISTS sync_stable_article_ids(definition TEXT NOT NULL,url TEXT NOT NULL,article_id TEXT NOT NULL,proof TEXT NOT NULL,PRIMARY KEY(definition,url))');const key=`stable-v1:${PROTOCOL_VERSION}:${DOMAIN_ENCODERS.library}`;for(const r of await querySyncPages(this.db,'SELECT url,article_id,proof FROM sync_stable_article_ids WHERE definition=? ORDER BY url',[key])){const id=str(r.article_id);if(/^[a-f0-9]{64}$/.test(id)&&str(r.proof)===await this.identityHash(utf8Encode(JSON.stringify([key,str(r.url),id])))){if(this.stableIds.size>=8192)this.stableIds.delete(this.stableIds.keys().next().value!);this.stableIds.set(str(r.url),id);}}})().catch(e=>{this.stableReady=undefined;throw e;});}
- private async flushStableProgress(){if(!this.stablePending)return;const unit=this.stableLast;this.stablePending=0;await this.commitPreparation(unit);}
-
- constructor(private db:SqlDatabase,private codec:SyncBodyCodec,private text:SyncTextPort,
-  private readonly files:ArticleReceiveFiles,private readonly migrateReading:(id:number)=>Promise<void>,private readonly migrateReadingMany?:(ids:readonly number[])=>Promise<void>,private readonly diagnostic?:(fields:Record<string,string|number>)=>void,private readonly reencodeStored?: (ids:readonly number[])=>Promise<readonly ReencodedBody[]>,private cloudProgress?:(unit:string)=>Promise<void>){ }
- setCloudProgress(sink?:(unit:string)=>Promise<void>){this.cloudProgress=sink;}
- private report(fields:Record<string,string|number>){try{this.diagnostic?.(fields);}catch{/* Diagnostics never change the snapshot. */}}
- private async stableId(value:string):Promise<string>{
-  await this.stableIndex();const cached=this.stableIds.get(value);if(cached)return cached;
-  const id=await stableArticleId(value,this.text.parseUri,this.codec);
-  if(this.stableIds.size>=8192)this.stableIds.delete(this.stableIds.keys().next().value!);
-  this.stableIds.set(value,id);if(this.cloudProgress){const definition=`stable-v1:${PROTOCOL_VERSION}:${DOMAIN_ENCODERS.library}`;await this.db.execute('INSERT OR REPLACE INTO sync_stable_article_ids VALUES(?,?,?,?)',[definition,value,id,await this.identityHash(utf8Encode(JSON.stringify([definition,value,id])))]);this.stablePending++;this.stableLast='identity:'+definition+':'+await this.identityHash(utf8Encode(value));if(this.stablePending>=16)await this.flushStableProgress();}return id;
- }
  /** Resolve the same binding without loading the article body. */
  async resolveIncomingItem(article:IncomingArticle,targetItemId?:number):Promise<{itemId:number}|null>{
   const target=targetItemId?(await this.db.query('SELECT id FROM articles WHERE id=?',[targetItemId]))[0]:undefined;
@@ -215,35 +382,6 @@ export class LocalArticleManifestStore {
   if(await libraryRevision(this.db)!==revision)throw new Error("Local library changed during body lookup");
   return out;
  }
- /** The v2 recipe describes logical text, independent of v14 gzip bytes. */
- async cloudArticlePlain(item:number,requireReadable=false):Promise<{contentHtml:string|null;contentText:string}|undefined>{
-  const revision=await libraryRevision(this.db);
-  const row=(await this.db.query(`SELECT id,content_inline,description_inline,content,description,has_body_chunks,has_original_chunks,
-    encoded_body_hash,local_encoded_body_hash,body_bytes,chunk_size,chunk_hashes,cache_inline_html,cache_html,cache_text
-    FROM (${ROW_SELECT} WHERE a.id=?)`,[item]))[0];
-  if(!row)return;
-  let body=await this.readCachedBody(row,true);
-  if(!body){
-   await this.hydrateRow(row);
-   if(!blank(nullable(row.actual_content))||!blank(nullable(row.original_content))){
-    const {available,contentHtml,contentText}=await this.bodyFromRow(row);
-    if(!available&&requireReadable)throw Error('closure_incomplete');
-    if(available)body={contentHtml,contentText};
-   }
-  }
-  if(await libraryRevision(this.db)!==revision)throw Error('body_revision_changed');
-  return body??undefined;
- }
- /** P6: read one native article, including ordinary unsaved RSS entries that
-  * are intentionally absent from the v1 private-body export inventory. */
- async cloudArticleBody(article:ExportedArticle):Promise<PreparedArticle|undefined>{
-  const item=article.cloudReadingItemId;if(item===undefined||!Number.isSafeInteger(item)||item<=0)throw Error('source_identity_missing');
-  const revision=await libraryRevision(this.db),row=(await this.db.query(this.rowSelect()+' WHERE a.id=?',[item]))[0];if(!row)return;
-  const cached=this.cachedBody(row,true),body=await this.bodyForReencode(row);if(!body.available)return;
-  const prepared=await prepareArticle({...article,contentHtml:body.contentHtml,contentText:body.contentText},this.codecForRow(row),true),m=prepared.manifest;
-  if(cached&&(m.bodyHash!==cached.bodyHash||m.bodyByteCount!==cached.bodyByteCount||m.chunkSize!==cached.chunkSize||JSON.stringify(m.chunkHashes)!==JSON.stringify(cached.chunkHashes)))throw Error('body_revision_changed');
-  if(await libraryRevision(this.db)!==revision)throw Error('body_revision_changed');return prepared;
- }
  async prepareReadingForSnapshot(urls?:readonly string[]):Promise<void> {
   if(urls?.length===0)return;
   const readingCandidates=await querySyncPages(this.db,`SELECT a.id,c.url AS channel_url,
@@ -259,21 +397,6 @@ export class LocalArticleManifestStore {
  /** Native hash/cache hits can settle synchronously. Budget the whole caller,
   * rather than assuming an await necessarily gives Android's looper a turn. */
  private workCheckpoint(check?:()=>void){let work=0,slice=Date.now();return async(weight=1)=>{check?.();work+=weight;if(work>=32||Date.now()-slice>=8){await playbackWork.wait(check);await (this.text.yieldTurn?.()??this.db.query('SELECT 1'));check?.();work=0;slice=Date.now();}};}
- /** Cloud identities remain separate from native-wire bindings. Pool IDs are authoritative. */
- private async cloudIdentity(r:Row,metadataOnly=false,requireBounded=false):Promise<CloudRssIdentity|undefined>{
-  try{
-  if(isImportedContentUrl(str(r.channel_url))||isLocalOnlyRssSource(str(r.channel_url)))return;
-  const pool=nullable(r.cloud_rss_id);
-  const legacyMaterialized=!!r.bound_id&&r.guid===r.bound_id&&r.dedup_key===r.bound_id&&!pool,guid=legacyMaterialized?null:nullable(r.guid);
-  let contentHash:string|undefined;
-  if(!pool&&!str(guid).trim()){let web=false;try{canonicalRssUrl(str(r.link),false);web=true;}catch{}if(!web){if(metadataOnly)return;if(requireBounded)throw Error('BUSINESS_REJECTED');const full=r.content_inline===undefined?(await this.db.query(this.rowSelect()+' WHERE a.id=?',[r.id]))[0]:r;if(!full)return;await this.hydrateRow(full);const body=await this.bodyFromRow(full);if(!body.available)return;if(body.contentHtml||body.contentText)contentHash=await this.identityHash(utf8Encode(body.contentHtml??body.contentText));}}
-  const articleId=await tryRssArticleId({dedupKey:pool??undefined,link:nullable(r.link),guid,title:str(r.title),contentHash},this.identityHash);if(!articleId)return;
-  const url=str(r.link)||str(r.guid)||str(r.dedup_key);
-  // A transport binding can be retained even when its URL normalization predates R41.
-  let nativeArticleId:string;try{nativeArticleId=metadataOnly?(str(r.bound_id)||articleId):await this.stableId(r.link==null?str(r.dedup_key):str(r.link));}catch{return;}const localArticleId=str(r.bound_id)||articleId;
-  return {itemId:num(r.id),articleId,localArticleId,nativeArticleId,legacyMaterialized,canonicalBinding:!!pool,url,sourceUrl:str(r.channel_url)};
-  }catch(error){if(requireBounded&&error instanceof Error&&error.message==='BUSINESS_REJECTED')throw error;return undefined;}
- }
  /** Independent read-only identity work shares four host requests. Ordered
   * collection preserves alias precedence; cancellation drains the current group. */
  private cloudIdentityBatches(rows:readonly Row[],check?:()=>void,requireBounded=false){return cpuWorkAsyncIterable('alias-match','items',rows.length,()=>this.cloudIdentityBatchSteps(rows,check,requireBounded));}
@@ -391,70 +514,7 @@ export class LocalArticleManifestStore {
    out.push({articleId,cloudRssArticleId:articleId,sourceDeviceId:str(r.native_reading_source)||device,url,title:str(r.title)||url,siteName:str(r.channel_title),excerpt:str(r.summary),contentHtml:null,contentText:'',imageUrl:nullable(r.preview_image)??nullable(r.image_url),contentHash:str(r.cached_body_hash)||await hashJavaText(url,this.codec),importedAt:num(r.fetched_at),updatedAt:num(r.fetched_at),rssSourceUrl:str(r.channel_url),rssSourceTitle:str(r.channel_title),independentSaved:false,independentChangedAt:0,independentSortOrder:0,favoriteSaved:false,favoriteChangedAt:0,favoriteSortOrder:0,watchLaterSaved:false,watchLaterChangedAt:0,watchLaterSortOrder:0,deleted:false,deletedAt:0,readingProgress:num(r.progress??r.reading_progress),readingPositionBytes:num(r.position_bytes),readingPositionContentHash:str(r.position_hash),readingPositionChangedAt:num(r.position_changed_at),isRead:!!num(r.is_read)});
   }return out;
  }
- /** Durable identity-only lookup; invalidation compares source columns, never a body witness. */
- private lookupReady?:Promise<void>;
- private readingLookupRevision?:number;
- private initReadingLookup(){return this.lookupReady??=this.db.transaction([{sql:`CREATE TABLE IF NOT EXISTS cloud_reading_lookup(item_id INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,link TEXT,guid TEXT,dedup TEXT,title TEXT,source TEXT,pool TEXT,bound TEXT,article_id TEXT NOT NULL,article_hash TEXT NOT NULL,url_hash TEXT NOT NULL,legacy_hash TEXT NOT NULL,bound_hash TEXT NOT NULL,opaque_revision INTEGER NOT NULL)`},...['article_hash','url_hash','legacy_hash','bound_hash'].map(column=>({sql:'CREATE INDEX IF NOT EXISTS cloud_reading_lookup_'+column+' ON cloud_reading_lookup('+column+')'}))]).catch(e=>{this.lookupReady=undefined;throw e;});}
- async cloudReadingItemIds(hashes?:readonly string[],check?:()=>void){idleHit(34);
-  await this.initReadingLookup();
-  const initialRevision=await libraryRevision(this.db);
-  if(this.readingLookupRevision!==initialRevision){
-   for(;;){idleHit(35);check?.();const revision=await libraryRevision(this.db),rows=await this.db.query(IDENTITY_SELECT+` LEFT JOIN cloud_reading_lookup k ON k.item_id=a.id WHERE (ch.url LIKE 'http://%' OR ch.url LIKE 'https://%') AND ch.url NOT LIKE 'https://watchrss.local/import-%' AND NOT EXISTS(SELECT 1 FROM sync_book_aliases b JOIN sync_books s ON s.book_id=b.book_id WHERE b.item_id=a.id AND s.registration_complete=1) AND NOT (k.item_id IS NOT NULL AND k.link IS a.link AND k.guid IS a.guid AND k.dedup IS a.dedup_key AND k.title IS a.title AND k.source IS ch.url AND k.pool IS i.article_id AND k.bound IS m.article_id AND (k.opaque_revision<0 OR k.opaque_revision=${revision})) ORDER BY a.id LIMIT 100`);
-    if(!rows.length){this.readingLookupRevision=revision;break;}const statements:{sql:string;params:SqlParams}[]=[];for(const row of rows){check?.();const fast=await this.cloudIdentity(row,true),identity=fast??await this.cloudIdentity(row),id=identity?.articleId??'';let urlId='',legacyId='';try{urlId=await tryRssArticleId(str(row.link),this.identityHash)??'';legacyId=await legacyWebArticleId(str(row.link),this.identityHash);}catch{}const digest=(v:string)=>v?this.identityHash(utf8Encode(v)):Promise.resolve('');statements.push({sql:'INSERT OR REPLACE INTO cloud_reading_lookup VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',params:[num(row.id),nullable(row.link),nullable(row.guid),nullable(row.dedup_key),nullable(row.title),nullable(row.channel_url),nullable(row.cloud_rss_id),nullable(row.bound_id),id,await digest(id),await digest(urlId),await digest(legacyId),await digest(str(row.bound_id)),fast?-1:revision ]});}
-    for(let at=0;at<statements.length;at+=10){check?.();const part=statements.slice(at,at+10);await this.db.transaction(part);await this.cloudProgress?.('reading-index:'+await this.identityHash(utf8Encode(JSON.stringify(part.map(s=>s.params)))));check?.();}
-   }
-  }
-  if(hashes?.length===0)return [];const out=new Set<number>(),groups=hashes?[...new Set(hashes)]:undefined;
-  if(groups)for(let at=0;at<groups.length;at+=100){const part=groups.slice(at,at+100);for(const row of await querySyncPages(this.db,'SELECT k.item_id FROM cloud_reading_lookup k JOIN articles a ON a.id=k.item_id WHERE k.article_hash IN ('+part.map(()=>'?').join(',')+') OR k.url_hash IN ('+part.map(()=>'?').join(',')+') OR k.legacy_hash IN ('+part.map(()=>'?').join(',')+') OR k.bound_hash IN ('+part.map(()=>'?').join(',')+') ORDER BY k.item_id',[...part,...part,...part,...part]))out.add(num(row.item_id));}
-  else for(const row of await querySyncPages(this.db,"SELECT k.item_id FROM cloud_reading_lookup k JOIN articles a ON a.id=k.item_id WHERE k.article_id<>'' ORDER BY k.item_id"))out.add(num(row.item_id));
-  return [...out];
- }
  async cloudReadingIndex(check?:()=>void){await this.cloudReadingItemIds(undefined,check);return querySyncPages(this.db,`SELECT k.item_id,k.article_hash,k.url_hash,k.legacy_hash,k.bound_hash FROM cloud_reading_lookup k JOIN articles a ON a.id=k.item_id WHERE k.article_id<>'' AND NOT EXISTS(SELECT 1 FROM sync_book_aliases b JOIN sync_books s ON s.book_id=b.book_id WHERE b.item_id=a.id AND s.registration_complete=1) AND NOT EXISTS(SELECT 1 FROM article_register_state p WHERE p.item_id=a.id) ORDER BY k.item_id`);}
- private async restoreArticleIdentity(row:Row,readOnly:boolean){
-  const publicRow=/^https?:\/\//i.test(str(row.channel_url))&&!isImportedContentUrl(str(row.channel_url));
-  const cached=str(row.cached_public_id),bound=str(row.bound_id);
-  const identity=publicRow?(cached?{articleId:cached,localArticleId:bound||cached,nativeArticleId:bound||cached}:await this.cloudIdentity(row,true)):undefined;
-  if(publicRow&&!identity)return;
-  const url=str(row.link)||str(row.guid)||str(row.dedup_key);
-  const id=identity?.articleId||bound||(readOnly?await stableArticleId(url,this.text.parseUri,this.codec):await this.stableId(url));
-  return {id,identity,url};
- }
- /** Resolve the same native and legacy aliases without loading unrelated metadata. */
- async cloudArticleLocators(id:string,itemIds?:readonly number[]){
-  const matches=[articleBindings('?')],params:(string|number)[]=[id,id,id,id];
-  if(itemIds?.length){matches.push('a.id IN ('+itemIds.map(()=>'?').join(',')+')');params.push(...itemIds);}
-  const select=itemIds?IDENTITY_SELECT.replace('SELECT a.id,','SELECT a.id,k.article_id AS cached_public_id,')+readingLookupJoin:IDENTITY_SELECT;
-  const rows=await this.db.query(select+' WHERE '+matches.join(' OR ')+' ORDER BY a.id LIMIT 100',params);
-  const articles:Pick<ExportedArticle,'articleId'|'cloudLegacyArticleIds'|'cloudReadingItemId'>[]=[];
-  for(const row of rows){
-   const found=await this.restoreArticleIdentity(row,!itemIds);if(!found)continue;
-   const {id:articleId,identity}=found;
-   articles.push({articleId,cloudReadingItemId:num(row.id),...(identity?{cloudLegacyArticleIds:[identity.localArticleId,identity.nativeArticleId].filter(alias=>alias!==articleId)}:{})});
-  }
-  return articles;
- }
- /** Body-free metadata page. Never initializes encoders, projections or domain definitions. */
- async cloudRestoreMetadata(request:{ids?:readonly string[];urls?:readonly string[];itemIds?:readonly number[];after?:number;limit?:number}={},check?:()=>void,readOnlyProjection=false){
-  const after=request.after??0,limit=request.limit??100;if(!Number.isSafeInteger(after)||after<0||!Number.isSafeInteger(limit)||limit<1||limit>100)throw Error('cloud_metadata_page_invalid');
-  const ids=[...new Set(request.ids??[])],urls=[...new Set(request.urls??[])];if(ids.length>100||urls.length>100)throw Error('cloud_metadata_page_invalid');
-  if(request.ids&&!ids.length&&!urls.length&&!request.itemIds?.length)return {articles:[] as ExportedArticle[],next:undefined};
-  const marks=ids.map(()=>'?').join(','),urlMarks=urls.map(()=>'?').join(','),filters:string[]=[],params:(string|number|null)[]=[];
-  if(ids.length){filters.push(articleBindings(marks));params.push(...ids,...ids,...ids,...ids);}
-  if(request.itemIds?.length){if(request.itemIds.length>100)throw Error('cloud_metadata_page_invalid');filters.push('a.id IN ('+request.itemIds.map(()=>'?').join(',')+')');params.push(...request.itemIds);}
-  if(urls.length){filters.push(`a.link IN (${urlMarks}) OR a.dedup_key IN (${urlMarks})`);params.push(...urls,...urls);}
-  if(!readOnlyProjection)await this.initReadingLookup();
-  const select=readOnlyProjection?READING_SELECT.replace('SELECT a.id,','SELECT a.id,a.is_saved,NULL AS cached_public_id,'):READING_SELECT.replace('SELECT a.id,','SELECT a.id,a.is_saved,k.article_id AS cached_public_id,')+readingLookupJoin;
-  const rows=await this.db.query(select+' WHERE '+(filters.length?'('+filters.join(' OR ')+') AND ':'')+'a.id>? ORDER BY a.id LIMIT ?',[...params,after,limit]);check?.();
-  if(!rows.length)return {articles:[] as ExportedArticle[],next:undefined};
-  const itemIds=rows.map(r=>num(r.id)),slots=itemIds.map(()=>'?').join(','),saved=await querySyncPages(this.db,`SELECT s.article_id item_id,s.save_type,s.saved,CASE WHEN s.saved=1 THEN COALESCE(t.created_at,s.changed_at) ELSE s.changed_at END changed_at,CASE WHEN s.saved=1 THEN COALESCE(t.created_at,s.changed_at) ELSE s.changed_at END sort_order FROM article_saved_states s LEFT JOIN article_saved_entry_times t ON t.article_id=s.article_id AND t.save_type=s.save_type WHERE s.article_id IN (${slots}) UNION ALL SELECT item_id,save_type,saved,changed_at,sort_order FROM sync_saved_states WHERE item_id IN (${slots}) ORDER BY item_id,save_type,changed_at`,[...itemIds,...itemIds]);
-  const states=new Map<string,Row>();for(const row of saved){const key=row.item_id+':'+row.save_type,old=states.get(key);if(!old||num(row.changed_at)>=num(old.changed_at))states.set(key,row);}
-  const keys=rows.flatMap(r=>[str(r.bound_id),str(r.cloud_rss_id)]).filter(Boolean),meta=new Map<string,Row>();if(keys.length&&(!readOnlyProjection||(await this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_article_state'")).length))for(const r of await this.db.query('SELECT * FROM cloud_article_state WHERE article_id IN ('+keys.map(()=>'?').join(',')+')',keys))meta.set(str(r.article_id),r);
-  const device=str((await this.db.query('SELECT device_id FROM sync_local_identity WHERE id=1'))[0]?.device_id),articles:ExportedArticle[]=[];
-  for(const r of rows){check?.();const found=await this.restoreArticleIdentity(r,readOnlyProjection);if(!found)continue;
-   const {id,identity,url}=found,m=meta.get(id)??meta.get(str(r.bound_id)),hash=str(r.cached_body_hash),favorite=states.get(r.id+':favorite'),later=states.get(r.id+':watchLater'),clock=num(r.position_changed_at);
-   articles.push({cloudReadingItemId:num(r.id),articleId:id,...(identity?{cloudRssArticleId:id,cloudLegacyArticleIds:[identity.localArticleId,identity.nativeArticleId].filter(x=>x!==id)}:{}),sourceDeviceId:str(r.native_reading_source)||(m&&str(m.reading_source)&&clock===num(m.reading_clock)?str(m.reading_source):device),url,title:str(r.title)||url,siteName:str(r.channel_title),excerpt:str(r.summary),contentHtml:null,contentText:'',imageUrl:nullable(r.preview_image)??nullable(r.image_url),contentHash:m&&hash&&hash===str(m.body_hash)?str(m.content_hash):hash||await hashJavaText(url,this.codec),importedAt:num(r.fetched_at),updatedAt:num(r.fetched_at),rssSourceUrl:str(r.channel_url)==='watchrss://phone-imports'?null:str(r.channel_url),rssSourceTitle:str(r.channel_url)==='watchrss://phone-imports'?null:str(r.channel_title),independentSaved:str(r.channel_url)==='watchrss://phone-imports',independentChangedAt:str(r.channel_url)==='watchrss://phone-imports'?num(r.fetched_at):0,independentSortOrder:0,favoriteSaved:!!num(favorite?.saved),favoriteChangedAt:num(favorite?.changed_at),favoriteSortOrder:num(favorite?.sort_order),watchLaterSaved:!!num(later?.saved),watchLaterChangedAt:num(later?.changed_at),watchLaterSortOrder:num(later?.sort_order),deleted:false,deletedAt:0,readingProgress:Math.fround(num(r.progress??r.reading_progress)),readingPositionBytes:num(r.position_bytes),readingPositionContentHash:str(r.position_hash),readingPositionChangedAt:clock,isRead:!!num(r.is_read)});
-  }return {articles,next:rows.length===limit?num(rows.at(-1)!.id):undefined};
- }
  async snapshot(readingPrepared=false,canonicalIds=false,bookMode=false,check?:()=>void,urls?:readonly string[],readOnly=false,deferBodyCache=false,retainBodies=true):Promise<PreparedArticle[]>{return repositoryWork(f=>this.report(f),'localSnapshot',()=>this.snapshotValue(readingPrepared,canonicalIds,bookMode,check,urls,readOnly,deferBodyCache,retainBodies));}
  private async snapshotValue(readingPrepared=false,canonicalIds=false,bookMode=false,check?:()=>void,urls?:readonly string[],readOnly=false,deferBodyCache=false,retainBodies=true):Promise<PreparedArticle[]> {
   await playbackWork.wait(check);
@@ -823,14 +883,6 @@ export class LocalArticleManifestStore {
   if(bodyChunkIds.length)await prefetchChunks('article_body_chunks',bodyChunkIds,'bodyChunks');
   if(originalChunkIds.length)await prefetchChunks('article_original_chunks',originalChunkIds,'originalChunks');
  }
- private async readCachedBody(row:Row,allowOlderEncoding=false):Promise<{contentHtml:string|null;contentText:string}|null>{
-  if(!this.cachedBody(row,allowOlderEncoding))return null;
-  const p=this.prefetchedBodies?.get(num(row.id));
-  const html=num(row.cache_inline_html)===1?nullable(row.cache_html):p?.cacheInlineHtml?p.cacheHtml??null:await readSyncSqlText(this.db,'SELECT content_html AS value FROM article_sync_content WHERE item_id=?',[row.id as number]);
-  const text=typeof row.cache_text==='string'?row.cache_text:typeof p?.cacheText==='string'?p.cacheText:await readSyncSqlText(this.db,'SELECT content_text AS value FROM article_sync_content WHERE item_id=?',[row.id as number]);
-  if(text===null)return null;
-  return {contentHtml:html===null?null:await this.files.hydrate(html),contentText:await this.files.hydrate(text)};
- }
  async materializeRequestedBatch(prepared:readonly PreparedArticle[]):Promise<PreparedArticle[]> {
   if(prepared.length>32)throw new Error('Requested materialization batch too large');
   const ids=[...new Set(prepared.filter(p=>!p.encodedBody&&p.manifest.bodyAvailable).map(p=>{
@@ -846,32 +898,6 @@ export class LocalArticleManifestStore {
    }
    out.push(...await Promise.all(prepared.slice(start,end).map(p=>this.materializeRequested(p,byId.get(this.bodySourceIds.get(p.article.articleId)!)))));start=end;
   }return out;
- }
- private cachedBody(row:Row,allowOlderEncoding=false):CachedBodyManifest|null{
-  if(!allowOlderEncoding&&this.reencodedBodies.has(num(row.id)))return this.reencodedBodies.get(num(row.id))!;
-  if(!allowOlderEncoding&&this.encodingGeneration&&row.body_generation!==this.encodingGeneration)return null;
-  const bodyHash=str(row.encoded_body_hash),bodyByteCount=num(row.body_bytes),chunkSize=num(row.chunk_size);
-  if(!bodyHash||str(row.local_encoded_body_hash)!==bodyHash)return null;
-  if(!/^[0-9a-f]{64}$/.test(bodyHash)||!Number.isSafeInteger(bodyByteCount)||bodyByteCount<=0||chunkSize!==128*1024)return null;
-  try{const chunkHashes=JSON.parse(str(row.chunk_hashes));
-   if(Array.isArray(chunkHashes)&&chunkHashes.length===Math.max(1,Math.ceil(bodyByteCount/chunkSize))&&chunkHashes.every(hash=>typeof hash==='string'&&/^[0-9a-f]{64}$/.test(hash)))return {bodyHash,bodyByteCount,chunkSize,chunkHashes};
-  }catch{}
-  return null;
- }
- private async hydrateRow(r:Row):Promise<void>{
-  if(r.body_hydrated)return;
-  const p=this.prefetchedBodies?.get(num(r.id));
-  r.content=num(r.content_inline)===1?nullable(r.content):p?.contentInline?p.content??null:await readSyncSqlText(this.db,'SELECT content AS value FROM articles WHERE id=?',[r.id]);
-  r.description=num(r.description_inline)===1?nullable(r.description):p?.descriptionInline?p.description??null:await readSyncSqlText(this.db,'SELECT description AS value FROM articles WHERE id=?',[r.id]);
-  const chunks=async(table:'article_body_chunks'|'article_original_chunks')=>{
-   const indexes=await querySyncPages(this.db,`SELECT chunk_index FROM ${table} WHERE article_id=? ORDER BY chunk_index`,[r.id]);
-   if(!indexes.length)return null;const parts:string[]=[];
-   for(const index of indexes){const value=await readSyncSqlText(this.db,`SELECT body AS value FROM ${table} WHERE article_id=? AND chunk_index=?`,[r.id,index.chunk_index]);if(value===null)throw new Error('Sync body chunk disappeared');parts.push(value);}
-   return parts.join('');
-  };
-  r.actual_content=r.content??(p?.bodyChunks!==undefined?p.bodyChunks:(r.has_body_chunks===undefined||num(r.has_body_chunks))?await chunks('article_body_chunks'):null);
-  r.original_content=num(r.has_original_chunks)?(p?.originalChunks!==undefined?p.originalChunks:await chunks('article_original_chunks')):null;
-  r.body_hydrated=true;
  }
  private async cacheMetadataStatements(r:Row,p:PreparedArticle,reencoded=false):Promise<{sql:string;params?:SqlParams}[]>{
   const generation=this.encodingGeneration;
@@ -892,29 +918,6 @@ export class LocalArticleManifestStore {
    ON CONFLICT(item_id) DO UPDATE SET content_html=excluded.content_html,content_text=excluded.content_text,body_hash=excluded.body_hash,body_bytes=excluded.body_bytes,chunk_size=excluded.chunk_size,chunk_hashes=excluded.chunk_hashes,content_bytes=excluded.content_bytes`,params:[html,text,m.bodyHash,m.bodyByteCount,m.chunkSize,JSON.stringify(m.chunkHashes),contentBytes,r.id]},
    {sql:`INSERT INTO article_sync_encoding_cache(item_id,body_hash) SELECT item_id,body_hash FROM article_sync_content WHERE item_id=? ON CONFLICT(item_id) DO UPDATE SET content_hash=CASE WHEN body_hash=excluded.body_hash OR ?=1 THEN content_hash ELSE NULL END,source_device_id=CASE WHEN body_hash=excluded.body_hash OR ?=1 THEN source_device_id ELSE NULL END,updated_at=CASE WHEN body_hash=excluded.body_hash OR ?=1 THEN updated_at ELSE NULL END,imported_at=CASE WHEN body_hash=excluded.body_hash OR ?=1 THEN imported_at ELSE NULL END,metadata_state=CASE WHEN body_hash=excluded.body_hash OR ?=1 THEN metadata_state ELSE NULL END,site_name=CASE WHEN body_hash=excluded.body_hash OR ?=1 THEN site_name ELSE NULL END,rss_source_title=CASE WHEN body_hash=excluded.body_hash OR ?=1 THEN rss_source_title ELSE NULL END,body_hash=excluded.body_hash`,params:[r.id,...Array(7).fill(p.article.bodySourceDeviceId?1:0)]},...(generation?[{sql:'INSERT OR REPLACE INTO sync_fast_encoded_cache(item_id,generation,body_hash) VALUES(?,?,?)',params:[r.id,generation,m.bodyHash]}]:[])];
  }
-
- /** Rebuild the current encoder from owned logical wire content. Body edits
-  * invalidate article_sync_content through source triggers; a generation change
-  * invalidates only its encoded projection, not the accepted original. */
- private async bodyForReencode(row:Row){
-  const accepted=await this.readCachedBody(row,true);
-  if(accepted)return {available:true,...accepted};
-  await this.hydrateRow(row);return this.bodyFromRow(row);
- }
- private codecForRow(row:Row):SyncBodyCodec {
-  const expected=this.cachedBody(row,true)?.bodyHash;
-  return !expected?this.codec:{...this.codec,encode:async body=>{const bytes=await this.codec.encode(body);return await matchGzipHash(bytes,expected,this.codec.sha256)??bytes;}};
- }
- private async bodyFromRow(r:Row){
-  let available=true,content=nullable(r.actual_content),original=nullable(r.original_content);
-  const hydrated=new Map<string,string>();for(const value of [content,original])if(value!==null&&!hydrated.has(value)){try{hydrated.set(value,await this.files.hydrate(value));}catch{available=false;}}
-  if(content!==null)content=hydrated.get(content)??content;if(original!==null)original=hydrated.get(original)??original;
-  const body=!blank(original)?original!:!blank(content)?content!:!blank(nullable(r.description))?str(r.description):'';
-  const html=/<\s*\/?\s*(html|head|body|article|section|main|div|p|br|h[1-6]|ul|ol|li|span|table|blockquote|pre|code)\b/i.test(body.slice(0,4096));
-  const contentHtml=available&&html?body:null,contentText=!available?'':html?await this.text.htmlText(body):body;
-  return {available,contentHtml,contentText};
- }
-
  private async prepareRow(r:Row,id:string,device:string,saved?:{savedAt:number;favorite:boolean;later:boolean;favoriteChanged:number;favoriteOrder:number;laterChanged:number;laterOrder:number},bodySource:Row=r,clocks?:{favorite?:State;later?:State}):Promise<PreparedArticle>{
   // Row fields cover metadata/inline text, and chunk_revision covers external
   // chunk mutations. Reuse body work across a one-article edit or source merge.

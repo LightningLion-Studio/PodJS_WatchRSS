@@ -18,7 +18,7 @@ import type {ExportedArticle} from './article-export';
 import type {ArticleReceiveFiles} from './article-receiver';
 import {migrateLocalDeletionJournal} from './deletion-journal';
 import {FullSyncPerf} from './full-sync-perf';
-import {LocalArticleManifestStore,stableArticleId,type ReencodedBody,type SyncTextPort} from './local-manifest';
+import {LocalArticleBodyStore,stableArticleId,type ReencodedBody,type SyncTextPort} from './local-manifest';
 import {repositoryWork,type RepositoryDiagnostic} from './repository-work';
 import type {SourceUriPort} from './source-store';
 
@@ -50,23 +50,23 @@ const cloudBodyStateReady=new WeakMap<object,Promise<void>>();
 
 /** The local metadata and installed-body repository used by Sync v2.
  * The full repository adds the legacy snapshot and local transfer protocols. */
-export class SqlLibraryBodyRepository {
+export class SqlLibraryBodyRepository<T extends LocalArticleBodyStore = LocalArticleBodyStore> {
  protected readonly db:SqlDatabase;
  protected readonly ports:SqlLibraryRepositoryPorts;
  protected readonly perf:FullSyncPerf;
- protected readonly local:LocalArticleManifestStore;
+ protected readonly local:T;
  protected readonly now:()=>number;
  protected cloudDiagnostic?:RepositoryDiagnostic;
  readonly books:SqlBookStore|undefined;
  private tail:Promise<unknown>=Promise.resolve();
  private cloudMemo?:Promise<MemoRepository>;
 
- constructor(db:SqlDatabase,ports:SqlLibraryRepositoryPorts){
+ constructor(db:SqlDatabase,ports:SqlLibraryRepositoryPorts,Store:new (...args:ConstructorParameters<typeof LocalArticleBodyStore>)=>T){
   this.perf=new FullSyncPerf(ports.diagnostic);
   this.db=db=this.perf.database(db);
   this.ports=ports={...ports,codec:this.perf.codec(ports.codec)};
   this.now=ports.now??Date.now;
-  this.local=new LocalArticleManifestStore(db,ports.codec,ports.text,ports.files,ports.migrateReading,ports.migrateReadingMany,f=>this.report(f),ports.reencodeStoredBodies);
+  this.local=new Store(db,ports.codec,ports.text,ports.files,ports.migrateReading,ports.migrateReadingMany,f=>this.report(f),ports.reencodeStoredBodies);
   if(ports.bookFiles)this.books=new SqlBookStore(db,{sha256:ports.codec.sha256,files:ports.bookFiles,text:ports.files,stableId:url=>stableArticleId(url,ports.text.parseUri,ports.codec),deviceId:()=>this.identity(),warn:code=>this.report({stage:code}),diagnostic:fields=>this.report(fields),profile:(stage,ms)=>this.perf.add(stage,ms)});
  }
  protected work<T>(stage:string,run:()=>Promise<T>){return repositoryWork(f=>this.report(f),stage,run,this.ports.now);}

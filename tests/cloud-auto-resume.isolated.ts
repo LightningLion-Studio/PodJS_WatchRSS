@@ -108,6 +108,7 @@ mock.module('../src/cloud/runtime',()=>({createCloudRuntime:(
 )=>{
  execution=foreground;
  return {
+ clearAdoptionScan(){},
  inspectOwner:async()=>{inspected.push((await store.read())?.userId??'none');return true;},
  approvals:{active:false,state:{phase:'idle'},subscribe:()=>()=>{},setForeground(){},reset(){}},
  service:{
@@ -199,7 +200,8 @@ for(const row of cases)for(const failed of [false,true]){
   }
   const beforeWake=executions.length;
   await row.wake();
-  await flush();
+  // Account reinitialization and grant cleanup can span multiple microtask batches.
+  await Bun.sleep(0);
   if('suspended' in row){
    const immediate=executions.length;
    await advanceClock(2*CLOUD_INTERVAL);

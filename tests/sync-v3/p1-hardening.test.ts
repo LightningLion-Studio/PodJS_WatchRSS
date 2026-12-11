@@ -494,3 +494,99 @@ test('a note open shares the authenticated projection download, rejects stale re
     expect(await readNoteBody(ctx,api,libId,{contentCid:null,contentBytes:0})).toBe('');
   } finally { sql.close(); }
 });
+
+test.each(['body','attachment','timeout','pin while offline'] as const)('memo remains visible and retryable after %s',async failure=>{
+  const {sql,db}=await initBusinessDb();
+  const {MemoRepository}=await import('../../src/notes/repository');
+  const {lookupNoteBody}=await import('../../src/sync-v3/note-reader');
+  const {stageNoteBlob}=await import('../../src/sync-v3/note-body');
+  try {
+    const store=new WatchSyncV3Store(db,'memo-live',cipher,async()=>new Uint8Array());
+    const blobs=new Map<string,Uint8Array>(),installed:string[]=[];
+    let failedCid:string|undefined;
+    const api={
+      async checkBlobs(_:string,ids:string[]){return {missing:ids};},
+      async putBlob(_:string,id:string,bytes:Uint8Array){blobs.set(id,bytes);},
+      async blob(id:string){
+        if(id===failedCid)throw failure==='timeout'?new SyncV3Error(503,'transport_error'):new SyncV3Error(404,'blob_missing');
+        return blobs.get(id)!;
+      },
+    } as unknown as SyncV3Http;
+    const repo=new MemoRepository(db as any,'watch');
+    const {manifestCid}=await stageNoteBlob(ctx,api,libId,1,'attachment',utf8('img'));
+    const markdown='正文 ![图](assets/photo.jpg)';
+    const stage=await stageNoteBody(ctx,api,libId,1,{entityType:'note',entityId:'live',expectedVersion:'0',
+      hlc:watchHlc(2000,'phone'),payload:{noteId:'live',title:'新笔记',markdown,plainText:'正文',pinned:true,
+        folderId:'folder',createdAtMs:1000,modifiedBy:'phone',attachments:[{assetId:'photo.jpg',manifestCid,bytes:3}]}});
+    const remote:Projection={envelope:{entityType:'note',entityId:'live',revision:'1',lastSeq:'1',hlc:stage.hlc,
+      deleted:false,opId:'op',keyVersion:1,salt:'',ciphertext:'',nonce:''},payload:stage.payload};
+    await store.apply(libId,'1',[remote]);
+    const basis=await businessRevision(db as any);
+    await store.markAdopted(libId,basis);
+    const business=new WatchV3Business(db as any,store,ctx,api,{cloudRestoreMetadata:async()=>({articles:[],next:undefined}),
+      mergeCloudNoteAsset:async key=>{installed.push(key);return 1;}},baseStatus,'watch');
+    failedCid=String(failure==='attachment'?manifestCid:remote.payload.contentCid);
+    if(failure==='body')await store.deferEntity('project',libId,'note','live','1','blob_missing');
+    if(failure==='timeout')await expect(business.project(basis)).rejects.toThrow('transport_error');
+    else await business.project(basis);
+    expect(await repo.listSummaries()).toMatchObject([{title:'新笔记',pinned:true,updatedAt:2000}]);
+    const note=(await repo.get('live'))!;
+    expect(note).toMatchObject({folderId:'folder',createdAt:1000,contentHash:stage.payload.contentSha256});
+    expect(await store.businessApplied(libId,remote)).toBe(false);
+    failedCid=undefined;
+    if(failure!=='attachment'){
+      expect(note).toMatchObject({markdown:'',plainText:'正文'});
+      const runtime={context:ctx,api,store};
+      const load=await lookupNoteBody(note,async()=>runtime);
+      expect(await load!()).toBe(markdown);
+    }else expect(note.markdown).toBe(markdown);
+    if(failure==='pin while offline'){
+      await repo.setPinned('live',false);
+      await business.capture();
+      const pending=await store.intent('note','live');
+      expect(pending?.payload).toMatchObject({pinned:false,contentCid:stage.payload.contentCid,
+        contentSha256:stage.payload.contentSha256,attachments:stage.payload.attachments});
+      expect(pending?.referencedCids).toContain(manifestCid!);
+      return;
+    }
+    await repo.save({title:'unrelated',markdown:'another edit'});
+    await business.capture();
+    expect(await store.hasIntent('note','live')).toBe(false);
+    await business.project((await store.adoption())!);
+    expect((await repo.get('live'))!.markdown).toBe(markdown);
+    expect(installed).toEqual(['photo.jpg']);
+    expect(await store.businessApplied(libId,remote)).toBe(true);
+  } finally { sql.close(); }
+});
+
+test('foreground v3 notifies once for committed memos when a later record aborts',async()=>{
+  const {fixture}=await import('../cloud/service-fixture');
+  const {crypto:cloudCrypto,enabled}=await import('../cloud/k2-crypto');
+  const {WatchCloudSyncService}=await import('../../src/cloud/service');
+  const {sql,db}=await initBusinessDb();
+  try {
+    const store=new WatchSyncV3Store(db,'partial',cipher,async()=>new Uint8Array());
+    const rows:Projection[]=['a','b','c'].map((id,i)=>({envelope:{entityType:'note',entityId:id,revision:'1',
+      lastSeq:String(i+1),hlc:watchHlc(1000+i,'phone'),deleted:false,opId:id,keyVersion:1,salt:'',ciphertext:'',nonce:''},
+      payload:{noteId:id,title:id,markdown:id}}));
+    await store.apply(libId,'3',rows);
+    await store.markAdopted(libId,await businessRevision(db as any));
+    sql.run("CREATE TRIGGER abort_last BEFORE INSERT ON memo_notes WHEN NEW.note_id='c' BEGIN SELECT RAISE(ABORT,'late failure'); END");
+    const business=new WatchV3Business(db as any,store,ctx,{} as SyncV3Http,
+      {cloudRestoreMetadata:async()=>({articles:[],next:undefined})},baseStatus,'watch');
+    const f=await fixture(),seen:number[]=[];
+    f.session.syncV3={route:async()=>({track:'v3',status:baseStatus}),store,
+      sync:async()=>business.project((await store.adoption())!)};
+    const service=new WatchCloudSyncService({primaryV2:true,open:async()=>f.session,network:async()=>f.network,
+      hash:cloudCrypto.sha256,uuid:async()=>'unused',exclusive:async fn=>fn(),
+      onChanged:async()=>{seen.push((await db.query('SELECT note_id FROM memo_notes')).length);}},enabled);
+    expect(await service.syncNow()).toBe(false);
+    expect(await db.query('SELECT note_id FROM memo_notes')).toHaveLength(2);
+    expect(seen).toEqual([2]);
+    expect(await service.syncNow()).toBe(false);
+    expect(seen).toEqual([2]);
+    sql.run('DROP TRIGGER abort_last');
+    expect(await service.syncNow()).toBe(true);
+    expect(seen).toEqual([2,3]);
+  } finally { sql.close(); }
+});

@@ -1,3 +1,4 @@
+import {withV3Changes} from './v3-changes';
 import type {SyncV3Head,createV3HeadCache} from './head-poll';
 import type {WatchV3Runtime} from '../sync-v3/watch-runtime';
 import type {Status as SyncV3Status} from '../sync-v3/http';
@@ -41,7 +42,7 @@ export interface CloudSession {
  userId:string;deviceId:string;displayName:string;
  syncV3?:Pick<WatchV3Runtime,'route'> & Partial<Pick<WatchV3Runtime,'sync3Enabled'>> & {
   sync(status:SyncV3Status,verifiedHead?:true):Promise<void>;
-  store:Pick<WatchV3Runtime['store'],'resumeV2'>;
+  store:Pick<WatchV3Runtime['store'],'resumeV2'> & {businessCommits?:number};
  };
  changes?:CloudChangeDetection;prepareRestore?():Promise<void>;
  restoreCheckpoint?:{receipt?:(id:number)=>void;guardVersion?:string;stalled?:(value:boolean)=>void;readBatch?:<T>(action:()=>Promise<T>)=>Promise<T>;assertCurrent?:()=>Promise<void>;state:WatchCloudStateStore;cache:WatchCloudCache;codec:WatchCloudCodec};
@@ -253,9 +254,8 @@ export class WatchCloudSyncService {
   this.failureStage='sync_v3';
   this.value={...this.value,syncProtocol:3};
   this.set('downloading','正在同步云端资料',member);
-  await s.syncV3!.sync(status,verifiedHead);
-  await current();
-  await this.ports.onChanged?.();
+  const v3=s.syncV3!;
+  await withV3Changes(v3.store,async()=>{await v3.sync(status,verifiedHead);await current();},()=>this.ports.onChanged?.());
   this.set('complete','云同步完成',member);
   return true;
  }

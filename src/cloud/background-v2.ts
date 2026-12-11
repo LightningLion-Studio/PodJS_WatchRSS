@@ -1,3 +1,4 @@
+import {withV3Changes} from './v3-changes';
 import {initializeMemoSchema} from '../notes/schema';
 import {createWatchSyncV3} from '../sync-v3/watch-runtime';
 import {SyncV3Error} from '../sync-v3/http';
@@ -26,6 +27,7 @@ import {cloudAccountIdentity} from './identity';
 import {OnboardingStore,ONBOARDING_KEY} from '../onboarding/store';
 import {startupDestination} from '../onboarding/state';
 import {createBackgroundLibraryPorts} from './background-library-ports';
+import {LocalArticleBodyStore} from '../sync/local-manifest';
 import {SqlLibraryBodyRepository} from '../sync/library-body-repository';
 import {watchAppVersion} from '../core/app-version';
 import {openApplicationSyncV2Core} from '../sync-v2/application-core';
@@ -78,7 +80,7 @@ export async function runSyncV2Background(context:BackgroundContext):Promise<Bac
   const client=new WatchCloudBootstrapClient(transport,{baseUrl:account.backendBaseUrl,accessToken:account.watchDeviceToken,appVersion:watchAppVersion},guard),bootstrap=await client.bootstrap();
   if(!(await host<{acquired:boolean}>('cloud.acquire',{})).acquired)return 'busy';cloudLease=true;
   const {db,libraryPorts,initialize}=await createBackgroundLibraryPorts(host,async key=>{const v=await context.request!('kv.get',{key}) as {exists:boolean;value?:unknown};return v.exists?v.value:undefined;},guard,true);
-  const library=new SqlLibraryBodyRepository(db,libraryPorts);
+  const library=new SqlLibraryBodyRepository(db,libraryPorts,LocalArticleBodyStore);
   await accounts.ensureLibraryOwner(account,async()=>{await initialize();return library.hasLocalPrivateContent();});
   // The worker keeps one bounded account transaction through crypto/network.
   // Logout/refresh cannot clear or replace the account between a file check and
@@ -111,8 +113,7 @@ export async function runSyncV2Background(context:BackgroundContext):Promise<Bac
    if(route?.track==='fenced')return 'retry';
    if(route?.track==='read_only'){await complete();return 'success';}
    if(route?.track==='v3'){
-    await v3!.sync(route.status);
-    await host('sql.notify',{topic:'watchrss-library'});
+    await withV3Changes(v3!.store,()=>v3!.sync(route.status),()=>cleanup('sql.notify',{topic:'watchrss-library'}));
     await complete();
     progress.finish('complete');
     return 'success';

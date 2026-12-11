@@ -178,3 +178,21 @@ test('a concurrent local save wins even before the channel notification arrives'
   expect(page.text()).toContain('local edit');expect(page.text()).not.toContain('older download');
  }finally{page.dispose();}
 });
+
+test('mounted notes route rereads summaries when its refresh key changes',async()=>{
+ let reads=0,dispose!:()=>void;
+ const [refresh,setRefresh]=createSignal(0);
+ mock.module('../../src/services.ts',()=>({memoRepository:{listSummaries:async()=>++reads===1?[]:[note()]},notifyNotesChanged(){}}));
+ const {NotesRoutes}=await import('../../src/ui/routes/notes');
+ const root=createRoot(stop=>{
+  dispose=stop;
+  return createComponent(NotesRoutes,{width:233,height:233,entry:{},page:()=>'notes',refreshKey:refresh} as any);
+ });
+ try{
+  await turns();
+  expect(reads).toBe(1);
+  setRefresh(1);await turns();
+  expect(reads).toBe(2);
+  expect(bodyText(root)).toContain('README');
+ }finally{dispose();}
+});

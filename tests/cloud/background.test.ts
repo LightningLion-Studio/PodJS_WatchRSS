@@ -69,7 +69,9 @@ test('automatic and manual headless handlers use actual SQLite/codec/coordinator
  const remoteHash=remote?await crypto.sha256(remote.encryptedManifest):'';const remoteHead=remote?{id:remote.manifest.snapshotId,sourceDeviceId:'phone',deviceSequence:1,keyVersion:1,manifestSha256:remoteHash,manifestSizeBytes:remote.encryptedManifest.length,parentHeads:{},observedHeads:{}}:undefined;
  const request=async(method:string,a:any):Promise<any>=>{
 
-  if(entry==='manual-rss-fast-epoch'&&method.startsWith('sql.'))expect((a.statements??[{sql:a.sql}]).every((s:any)=>s.sql.includes('cloud_state_'))).toBe(true);
+  if(entry==='manual-rss-fast-epoch'&&method.startsWith('sql.'))expect((a.statements??[{sql:a.sql}]).every((s:any)=>s.sql.includes('cloud_state_')||
+   s.sql==="SELECT name FROM sqlite_master WHERE type IN ('table','index') AND name IN (?,?,?,?)" &&
+   a.params.length===4 && a.params.every((name:string)=>name.startsWith('cloud_state_')))).toBe(true);
   if(largeWindow&&armed){guestNow+=method.startsWith('secure.')?200:method==='file.write'||method==='file.commit'?250:20;if(guestNow>=guestDeadline)throw Error('RESTOREWIN_NATIVE_HARD_DEADLINE');}
   calls.push(method);expect(methods.has(method)).toBe(true);expect(JSON.stringify(a).length).toBeLessThan(1024*1024);
   if(denyYield&&method==='runtime.delay'||denyRecords&&method==='http.download'&&a.url.includes('/records?'))throw Error('permission_denied');

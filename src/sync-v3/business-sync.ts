@@ -4,6 +4,7 @@ import {bookInteracted, mergeBookReading, type BookReading} from '../books/proto
 import {canonical as canonicalRecord} from '../cloud/records';
 import {rssArticleId, canonicalRssUrl} from '../cloud/rss-identity';
 import {isImportedContentUrl} from '../core/imported-content';
+import {isTransportFailure} from '../network/recovery';
 import {noteAssetKeys} from '../notes/cloud-assets';
 import {phoneNotePlainText} from '../notes/phone-text';
 import type {SqlLibrarySessionRepository} from '../sync/library-repository';
@@ -14,7 +15,7 @@ import {noteUpsert, upsert} from '../sync-v2/note-rows';
 import {SqlBusinessSource} from '../sync-v2/source';
 import {appLogger} from '../logs/logger-facade';
 import {businessIntents, compactTombstone, overlayUnknown, maxHlc, parseHlcMs, type V2MetadataRow} from './business-model';
-import {canonical, naturalId, randomOp, utf8, type Context, type EntityType} from './crypto';
+import {canonical, cidPattern, naturalId, randomOp, utf8, type Context, type EntityType} from './crypto';
 import {classifyPublishError, type ConflictOptions, type Intent, type Payload} from './engine';
 import {SyncV3Error, type Status, type SyncV3Http} from './http';
 import {noteWithMetadata, isBookProgressOrdinalRead, mergeBookProgress, mergeChannelCursor, type BookProgress, type ChannelCursor} from './merge';
@@ -72,6 +73,11 @@ const isCaptureDeferrableError = (error: unknown) => {
   if (error instanceof Error && captureDeferrableErrors.has(error.message)) return true;
   return classifyPublishError(error) === 'poison';
 };
+const missingBlob = (error: unknown) => error instanceof SyncV3Error &&
+  (error.status === 404 || error.code === 'blob_missing');
+const transientDownload = (error: unknown) => missingBlob(error) || isTransportFailure(error) ||
+  (error instanceof SyncV3Error ? error.status === 408 || error.status === 429 || error.status >= 500 :
+    error instanceof Error && /^(offline|timeout|transport_error|network_error|network_timeout)$/.test(error.message));
 const isProjectionDeferrableError = (error: unknown) => {
   if (error instanceof Error && (error.message === 'choice_stale' || error.message === 'library_changed')) return false;
   if (error instanceof Error && projectionDeferrableErrors.has(error.message)) return true;
@@ -284,9 +290,20 @@ export class WatchV3Business {
     let next: Intent = {...local, expectedVersion: pending?.expectedVersion ?? remote?.envelope.revision ?? '0'};
     switch (kind) {
       case 'note': {
-        const sameContent = prior?.contentSha256 === p.contentSha256 ||
+        const summary = !p.deleted && !p.markdown && cidPattern.test(str(p.contentHash)) && p.contentHash !== p.contentSha256;
+        const sameContent = summary ? prior?.contentSha256 === p.contentHash : prior?.contentSha256 === p.contentSha256 ||
           typeof prior?.markdown === 'string' && prior.markdown === p.markdown;
-        if (prior && sameContent && ['title','folderId','pinned','deleted'].every(key => prior[key] === p[key])) return;
+        if (prior && sameContent && prior.title === p.title && (prior.folderId ?? null) === p.folderId &&
+            !!prior.pinned === p.pinned && !!prior.deleted === p.deleted) return;
+        // A summary carries the authenticated hash, never an empty local edit.
+        // Pin/move changes must retain the remote body and attachment references.
+        if (summary) {
+          if (!changed || !prior || prior.deleted || !sameContent) return;
+          next.baseContentHash = str(p.baseContentHash);
+          next.payload = {...prior,title:p.title,folderId:p.folderId,pinned:p.pinned,modifiedBy:p.modifiedBy,updatedAtMs:p.updatedAt};
+          next = {...next,...await this.rf(next)};
+          break;
+        }
         const differsFromBase = p.baseContentHash !== p.contentHash;
         if (prior && remote && !remote.envelope.deleted && !changed && !differsFromBase && hlc <= remote.envelope.hlc) return;
         const base = pending?.baseContentHash || str(p.baseContentHash);
@@ -401,6 +418,8 @@ export class WatchV3Business {
         if (!reapply) await this.st.commitBusiness(this.l,basis,row,[],true);
         await this.st.clearDeferredEntity('project',kind,id);
       } catch (error) {
+        // A missing blob can become available without a new entity revision.
+        if (kind === 'note' && missingBlob(error)) continue;
         if (!isProjectionDeferrableError(error)) throw error;
         const reason = error instanceof Error ? error.message : String(error);
         await this.st.deferEntity('project',this.l,kind,id,seq,reason);
@@ -434,21 +453,35 @@ export class WatchV3Business {
           params:[num(p.deletedAtMs ?? p.deletedAt) || at,at,id]}];
         return;
       }
-      const markdown = await readNoteBody(this.cx,this.ap,this.l,p);
+      const metadata = {noteId:id,folderId:p.folderId ?? null,title:str(p.title),pinned:!!p.pinned,
+        createdAt:num(p.createdAtMs ?? p.createdAt) || at,updatedAt:at,modifiedBy:str(p.modifiedBy || this.dv),
+        deleted:false,deletedAt:0};
+      let markdown: string;
+      try { markdown = await readNoteBody(this.cx,this.ap,this.l,p); }
+      catch (error) {
+        const hash = str(p.contentSha256);
+        if (transientDownload(error) && cidPattern.test(hash) && cidPattern.test(str(p.contentCid)) &&
+            num(p.contentBytes) > 0 && num(p.contentBytes) <= 5*1024*1024) {
+          // Never evict a readable body or replace an edit with a placeholder.
+          const [summary] = noteUpsert({...metadata,markdown:'',baseMarkdown:'',plainText:str(p.excerpt ?? p.plainText).slice(0,512),
+            contentHash:hash,baseContentHash:hash});
+          summary.sql += " WHERE memo_notes.markdown='' AND memo_notes.content_hash=memo_notes.base_content_hash AND memo_notes.deleted=0 AND memo_notes.updated_at<=excluded.updated_at";
+          yield [summary];
+        }
+        throw error;
+      }
       const contentHash = await this.h(utf8(markdown));
+      // Publish the verified text first. Only completed attachments earn a receipt.
+      yield [
+        {sql:`INSERT OR REPLACE INTO note_confirmed_bases SELECT note_id,base_content_hash,updated_at
+          FROM memo_notes WHERE note_id=? AND deleted=0 AND base_content_hash<>?`,params:[id,contentHash]},
+        ...noteUpsert({...metadata,markdown,plainText:phoneNotePlainText(markdown),
+          contentHash,baseContentHash:contentHash,baseMarkdown:markdown}),
+      ];
       if (this.md.mergeCloudNoteAsset) for (const asset of (p.attachments ?? []) as Payload[]) {
         if (typeof asset.manifestCid !== 'string' || !noteAssetKeys(markdown).has(str(asset.assetId))) continue;
         await this.md.mergeCloudNoteAsset(str(asset.assetId),await readNoteBlob(this.cx,this.ap,this.l,asset.manifestCid,'attachment',asset.bytes));
       }
-      // Record the outgoing base in the same guarded transaction as its replacement.
-      yield [
-        {sql:`INSERT OR REPLACE INTO note_confirmed_bases SELECT note_id,base_content_hash,updated_at
-          FROM memo_notes WHERE note_id=? AND deleted=0 AND base_content_hash<>?`,params:[id,contentHash]},
-        ...noteUpsert({noteId:id,folderId:p.folderId ?? null,title:str(p.title),markdown,plainText:phoneNotePlainText(markdown),
-          contentHash,baseContentHash:contentHash,baseMarkdown:markdown,pinned:!!p.pinned,
-          createdAt:num(p.createdAtMs ?? p.createdAt) || at,updatedAt:at,modifiedBy:str(p.modifiedBy || this.dv),
-          deleted,deletedAt:deleted ? num(p.deletedAtMs ?? p.deletedAt) || at : 0}),
-      ];
     } else if (kind === 'folder') {
       if (deleted && !p.name) {
         yield [{sql:'UPDATE memo_folders SET deleted=1,deleted_at=?,updated_at=? WHERE folder_id=?',
