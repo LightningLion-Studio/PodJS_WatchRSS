@@ -2,8 +2,8 @@
   "memoryBudgetMb": 256,
   "entry": "src/main.tsx",
   "appId": "com.lightningstudio.watchrss.podjs",
-  "versionName": "2.0.6-32",
-  "versionCode": 1368,
+  "versionName": "2.0.6-33",
+  "versionCode": 1369,
   "name": "腕上RSS",
   "bytecode": {
     "stripSource": true
