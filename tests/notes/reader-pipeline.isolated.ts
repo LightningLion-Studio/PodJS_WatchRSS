@@ -88,3 +88,93 @@ test('missing local note asset displays the existing sync failure hint instead o
  dispose();releaseRetainedRemoteImages();await pump();expect(remoteImageResourceCounts()).toEqual({active:0,queued:0,cached:0});
  expect(frames.size).toBe(0);expect(gestures.size).toBe(0);
 });
+
+const bodyText=(root:unknown)=>nodes(root).filter(n=>n.kind==='Text').map(n=>n.props.children).join('');
+const pendingNote=()=>({...note(),markdown:'',contentHash:'a'.repeat(64),baseContentHash:'a'.repeat(64)});
+function openMemo(get:(id:string)=>Promise<ReturnType<typeof note>>,loadBody:()=>Promise<string>){
+ let dispose!:()=>void;
+ const [id,setId]=createSignal('fixture'),[refresh,setRefresh]=createSignal(0),[active,setActive]=createSignal(true);
+ const root=createRoot(stop=>{
+  dispose=stop;
+  return createComponent(NoteDetailScreen,{width:233,height:233,get noteId(){return id();},get active(){return active();},get refreshKey(){return refresh();},
+   repository:{get} as never,lookupBody:async n=>n.contentHash==='a'.repeat(64)?loadBody:undefined,input:async()=>null,onBack(){}});
+ });
+ return {dispose,setId,setRefresh,setActive,text:()=>bodyText(root),find:(label:string)=>nodes(root).find(n=>n.props.accessibilityLabel===label),
+  arc:()=>nodes(root).some(n=>n.props.style?.arcSweep>0&&n.props.style.arcSweep<360)};
+}
+async function turns(){for(let i=0;i<20;i++)await Promise.resolve();}
+test('pending body shows the native download arc and publishes the first rendered rows without navigation',async()=>{
+ let finish!:(text:string)=>void,reads=0;
+ const pending=new Promise<string>(resolve=>finish=resolve);
+ const page=openMemo(async()=>pendingNote(),()=>{reads++;return pending;});
+ try{
+  await turns();expect(page.text()).toContain('正在下载正文');expect(page.arc()).toBe(true);
+  expect(reads).toBe(1);expect(page.find('编辑备忘录')).toBeUndefined();
+  finish('downloaded content');await turns();expect(page.text()).toContain('正在准备阅读');
+  for(let i=0;i<6;i++)await pump();
+  expect(page.text()).toContain('downloaded content');expect(page.arc()).toBe(false);
+ }finally{page.dispose();}
+});
+test('offline body fetch offers a retry that loads the memo in place',async()=>{
+ let reads=0;
+ const page=openMemo(async()=>pendingNote(),async()=>{if(!reads++)throw Error('offline');return 'online again';});
+ try{
+  await turns();expect(page.text()).toContain('下载失败');expect(page.arc()).toBe(false);
+  page.find('重新下载')!.props.onPress();
+  for(let i=0;i<6;i++)await pump();
+  expect(reads).toBe(2);expect(page.text()).toContain('online again');
+ }finally{page.dispose();}
+});
+test('empty title-only memo opens immediately without requesting a body',async()=>{
+ let reads=0;
+ const page=openMemo(async()=>({...pendingNote(),plainText:'',contentHash:'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'}),
+  async()=>{reads++;return 'wrong';});
+ try{
+  await turns();expect(page.text()).toContain('README');expect(page.arc()).toBe(false);expect(reads).toBe(0);
+  expect(page.find('编辑备忘录')).toBeDefined();
+ }finally{page.dispose();}
+});
+test('a refresh or a different memo wins over a late body and disposal drops the callback',async()=>{
+ for(const action of ['refresh','switch','exit']){
+  let finish!:(text:string)=>void,arrived=false;
+  const page=openMemo(async id=>arrived||id==='next'?{...note(),noteId:id,markdown:'fresh text'}:pendingNote(),
+   ()=>new Promise<string>(resolve=>finish=resolve));
+  try{
+   await turns();expect(page.arc()).toBe(true);
+   if(action==='refresh'){arrived=true;page.setRefresh(1);}
+   else if(action==='switch')page.setId('next');
+   else page.dispose();
+   await turns();finish('stale text');
+   for(let i=0;i<6;i++)await pump();
+   if(action!=='exit'){expect(page.text()).toContain('fresh text');expect(page.text()).not.toContain('stale text');}
+   else expect(frames.size).toBe(0);
+  }finally{page.dispose();}
+ }
+});
+test('an expired or hidden download cannot publish after retry or resume',async()=>{
+ for(const mode of ['timeout','hidden']){
+  let late!:(body:string)=>void,attempts=0;
+  const page=openMemo(async()=>pendingNote(),()=>++attempts===1?new Promise<string>(resolve=>late=resolve):Promise.resolve('second attempt'));
+  try{
+   await turns();
+   if(mode==='timeout'){
+    await pump();expect(page.text()).toContain('下载失败');
+    page.find('重新下载')!.props.onPress();
+   }else{
+    page.setActive(false);page.setActive(true);
+   }
+   await turns();late('stale result');
+   for(let i=0;i<6;i++)await pump();
+   expect(page.text()).toContain('second attempt');expect(page.text()).not.toContain('stale result');
+  }finally{page.dispose();}
+ }
+});
+test('a concurrent local save wins even before the channel notification arrives',async()=>{
+ let stored=pendingNote();
+ const page=openMemo(async()=>stored,async()=>{stored={...stored,markdown:'local edit',updatedAt:2};return 'older download';});
+ try{
+  await turns();
+  for(let i=0;i<6;i++)await pump();
+  expect(page.text()).toContain('local edit');expect(page.text()).not.toContain('older download');
+ }finally{page.dispose();}
+});

@@ -1,3 +1,4 @@
+import {lookupNoteBody} from "../../sync-v3/note-reader";
 import { Show } from "solid-js";
 import { resolveNoteImageSource } from "../../notes/presentation.ts";
 import { memoRepository, notifyNotesChanged } from "../../services.ts";
@@ -57,6 +58,7 @@ export function NotesRoutes(props: NotesRoutesProps) {
           height={props.height}
           repository={memoRepository}
           refreshKey={props.refreshKey()}
+          lookupBody={lookupNoteBody}
           noteId={props.entry.noteId}
           onNoteIdentity={id=>{props.entry.noteId=id;props.onStateChange?.();}}
           preset={props.preset()}

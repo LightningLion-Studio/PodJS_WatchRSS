@@ -102,7 +102,7 @@ test('RVM-07 watch first business apply stores one resolved legacy alias',async(
   const old=hash(['n','a','b','c','peer'].join('\0')),fresh=newConflictId('n','a','b','c','peer');
   const row={noteId:'n',baseMarkdown:'a',localMarkdown:'b',remoteMarkdown:'c',remoteDeviceId:'peer',createdAt:1};
   records[0].value.noteConflicts={version:1,records:[{...row,conflictId:old,resolvedAt:0},{...row,conflictId:fresh,resolvedAt:50}].sort((a,b)=>a.conflictId<b.conflictId?-1:1)};
-  const business=new WatchAccountBusinessSql(f.db as any,{readCandidate:async()=>null,candidatePage:async()=>[]} as any,{repoId:'0'.repeat(32),libraryEpoch:'1',contentGeneration:'1'},new Uint8Array(32),{} as any,(async()=>{}) as any,(async()=>{}) as any);
+  const business=new WatchAccountBusinessSql(f.db as any,{candidateBatch:async()=>[],candidateKeys:async()=>[]} as any,{repoId:'0'.repeat(32),libraryEpoch:'1',contentGeneration:'1'},new Uint8Array(32),{} as any,(async()=>{}) as any,(async()=>{}) as any);
   await business.initialize();await f.db.transaction(await business.prepare(records,{} as any));
   expect(await f.db.query('SELECT conflict_id,resolved_at FROM syncv2_note_resolutions')).toEqual([{conflict_id:old,resolved_at:50}]);
   expect(await f.db.query('SELECT conflict_id FROM note_merge_conflicts')).toEqual([{conflict_id:old}]);

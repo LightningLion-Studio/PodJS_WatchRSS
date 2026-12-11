@@ -440,3 +440,57 @@ test('one dirty chapter does not trigger native lookups for every clean chapter 
     expect(lookups).toBeLessThanOrEqual(5);
   } finally { sql.close(); }
 });
+
+test('a note open shares the authenticated projection download, rejects stale results and retries offline reads',async()=>{
+  const {sql,db}=await initBusinessDb();
+  const {MemoRepository}=await import('../../src/notes/repository');
+  const {lookupNoteBody}=await import('../../src/sync-v3/note-reader');
+  const {readNoteBody}=await import('../../src/sync-v3/note-body');
+  try {
+    const store=new WatchSyncV3Store(db,'memo-demand',cipher,async()=>new Uint8Array());
+    const blobs=new Map<string,Uint8Array>();
+    let offline=false,requests=0;
+    const api={
+      async checkBlobs(_:string,ids:string[]){return {missing:ids};},
+      async putBlob(_:string,id:string,bytes:Uint8Array){blobs.set(id,bytes);},
+      async blob(id:string){requests++;if(offline)throw Error('offline');return blobs.get(id)!;},
+    } as unknown as SyncV3Http;
+    const runtime={context:ctx,api,store};
+    let active=true;
+    const open=async()=>active?runtime:undefined;
+    const repo=new MemoRepository(db as any,'phone',()=> 'note-1',()=>1000);
+    const empty=await repo.save({title:'Title',markdown:''});
+    const stage=await stageNoteBody(ctx,api,libId,1,{entityType:'note',entityId:empty.noteId,expectedVersion:'0',
+      hlc:watchHlc(2000,'phone'),payload:{noteId:empty.noteId,title:empty.title,markdown:'云端正文'}});
+    const remote:Projection={envelope:{entityType:'note',entityId:empty.noteId,revision:'2',lastSeq:'2',hlc:stage.hlc,
+      deleted:false,opId:'op',keyVersion:1,salt:'',ciphertext:'',nonce:''},payload:{...stage.payload,markdown:''}};
+    await store.apply(libId,'2',[remote]);
+    const basis=await businessRevision(db as any);
+    await store.markAdopted(libId,basis);
+    expect(await lookupNoteBody({...empty,modifiedBy:'podjs-watch'},open)).toBeUndefined();
+    expect(await lookupNoteBody({...empty,updatedAt:3000},open)).toBeUndefined();
+    expect(requests).toBe(0);
+    const load=await lookupNoteBody(empty,open);
+    expect(load).toBeDefined();
+    offline=true;
+    await expect(load!()).rejects.toThrow('offline');
+    offline=false;requests=0;
+    expect(await Promise.all([load!(),readNoteBody(ctx,api,libId,remote.payload)])).toEqual(['云端正文','云端正文']);
+    expect(requests).toBe(2); // one manifest, one segment
+    expect((await repo.get(empty.noteId))!.markdown).toBe('');
+    const placeholder={...empty,contentHash:String(stage.payload.contentSha256)};
+    const demand=await lookupNoteBody(placeholder,open);
+    expect(demand).toBeDefined();
+    active=false;
+    await expect(demand!()).rejects.toThrow('cloud_account_busy');
+    active=true;
+    await store.apply(libId,'3',[{...remote,envelope:{...remote.envelope,lastSeq:'3',revision:'3'}}]);
+    await expect(demand!()).rejects.toThrow('client_note_body_unavailable');
+    const business=new WatchV3Business(db as any,store,ctx,api,{cloudRestoreMetadata:async()=>({articles:[],next:undefined})},baseStatus,'watch');
+    await business.project(basis);
+    expect((await repo.get(empty.noteId))!.markdown).toBe('云端正文');
+    expect(await lookupNoteBody(await repo.get(empty.noteId) as typeof empty,open)).toBeUndefined();
+    expect(await readNoteBody(ctx,api,libId,{markdown:'inline'})).toBe('inline');
+    expect(await readNoteBody(ctx,api,libId,{contentCid:null,contentBytes:0})).toBe('');
+  } finally { sql.close(); }
+});

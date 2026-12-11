@@ -1,3 +1,4 @@
+import {bindNoteReader} from '../sync-v3/note-reader';
 import {coalescedRead} from "../core/coalesced-read";
 import {inheritSqlIdentity} from "../core/schema-memo";
 import {invalidateOfflineStatus} from '../reader/offline-download';
@@ -145,7 +146,7 @@ function start(){
    return next;
   };
   const clearV2Keys=()=>{for(const key of heldKeys.values())key.fill(0);heldKeys.clear();};cleanups.push(clearV2Keys);
-  let reader: {scope:string; cancelPending():void; books:WatchV3Books; runtime:WatchV3Runtime;deviceId:string;cache:WatchBlockCache}|undefined;
+  let reader: {scope:string; enableTransport():void; cancelPending():void; books:WatchV3Books; runtime:WatchV3Runtime;deviceId:string;cache:WatchBlockCache}|undefined;
   invalidateReaderCache = () => reader?.cache.invalidateVerification();
   const catalogSyncActive = () => {
     const phase = runtime?.service.status.phase;
@@ -220,13 +221,19 @@ function start(){
    });
    const v3=createWatchSyncV3({account,deviceId,host:request,guard:{require:requireCurrent},session:current,
     transport:authedTransport,key:readReaderKey},SyncV3ReaderHttp);
-   if(readerTransport?.scope===scope)v3.api.setBlobTransport(readerTransport.caps);
-   else void v3.api.status().then(meta=>{
-    if(meta.accountId===account.userId.toLowerCase()&&meta.blobTransport&&identity===scope){
-     readerTransport={scope,caps:meta.blobTransport};
-     v3.api.setBlobTransport(meta.blobTransport);
-    }
-   }).catch(()=>{});
+   // Inspecting a title-only note's local projection must not initiate HTTP.
+   let transportStarted=false;
+   const enableTransport=()=>{
+    if(transportStarted)return;
+    transportStarted=true;
+    if(readerTransport?.scope===scope)v3.api.setBlobTransport(readerTransport.caps);
+    else void v3.api.status().then(meta=>{
+     if(meta.accountId===account.userId.toLowerCase()&&meta.blobTransport&&identity===scope&&generation===accountGeneration){
+      readerTransport={scope,caps:meta.blobTransport};
+      v3.api.setBlobTransport(meta.blobTransport);
+     }
+    }).catch(()=>{});
+   };
    const invalidation=watchCacheInvalidation(invalidateOfflineStatus);
    const cache=createWatchBlockCache(request,{require:requireCurrent},scope,current,invalidation.schedule);
    let prefetchApi:{lifetime:import('./types').RequestLifetime;api:SyncV3ReaderHttp}|undefined;
@@ -250,10 +257,10 @@ function start(){
    };
    const books=new WatchV3Books(v3,request,cache,new WatchCloudCodec(ports.crypto,{require:requireCurrent}),deviceId,current,()=>{scheduler?.trigger('library');},()=>!!prefetchEligible(),backgroundApi);
    requireCurrent();
-   return reader={scope,books,runtime:v3,deviceId,cache,cancelPending(){invalidation.close();for(const cancel of downloads)cancel();}};
+   return reader={scope,enableTransport,books,runtime:v3,deviceId,cache,cancelPending(){invalidation.close();for(const cancel of downloads)cancel();}};
   };
   let openingReader: {generation:number; task:ReturnType<typeof createReader>}|undefined;
-  const openReader=()=>{
+  const localReader=()=>{
    const generation=accountGeneration;
    if(openingReader?.generation===generation)return openingReader.task;
    const task=createReader(generation).finally(()=>{
@@ -262,6 +269,12 @@ function start(){
    openingReader={generation,task};
    return task;
   };
+  const openReader=async()=>{
+   const session=await localReader();
+   session?.enableTransport();
+   return session;
+  };
+  cleanups.push(bindNoteReader(async download=>(await (download?openReader():localReader()))?.runtime));
   cleanups.push(bindWatchV3Books(async()=> (await openReader())?.books),bindWrb3(async()=>{
    const session=await openReader();
    if(session)return {context:session.runtime.context,deviceId:session.deviceId,cache:session.cache};

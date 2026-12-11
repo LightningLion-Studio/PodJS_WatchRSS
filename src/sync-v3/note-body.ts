@@ -119,13 +119,22 @@ export async function readNoteBlob(ctx: Context, api: ReadApi, libraryId: string
   return bytes;
 }
 
+// Foreground projection and a detail open can ask for the same authenticated
+// body concurrently. Never retain plaintext or failures after the read settles.
+const reading = new Map<string, Promise<string>>();
 export async function readNoteBody(ctx: Context, api: ReadApi, libraryId: string, payload: Intent['payload']) {
   if (payload.deleted) return '';
   // Previously migrated watch notes may carry authenticated inline markdown.
-  if (typeof payload.markdown === 'string') return payload.markdown;
+  if (typeof payload.markdown === 'string' && (payload.markdown || !payload.contentBytes)) return payload.markdown;
   if (typeof payload.contentCid !== 'string') {
     if (!payload.contentBytes) return '';
     throw Error('client_note_body_unavailable');
   }
-  return text(await readNoteBlob(ctx,api,libraryId,payload.contentCid,'note_body',payload.contentBytes,payload.contentSha256));
+  const key = JSON.stringify([ctx.accountId,libraryId,payload.contentCid,payload.contentBytes,payload.contentSha256]);
+  const existing = reading.get(key);
+  if (existing) return existing;
+  const task = readNoteBlob(ctx,api,libraryId,payload.contentCid,'note_body',payload.contentBytes,payload.contentSha256)
+    .then(text).finally(() => reading.delete(key));
+  reading.set(key,task);
+  return task;
 }

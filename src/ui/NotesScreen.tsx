@@ -1,3 +1,7 @@
+import {missingMemoBody} from '../notes/body';
+import {phoneNotePlainText} from '../notes/phone-text';
+import {ContentDownloadingScreen} from './ContentDownloadingScreen.tsx';
+import {classifyContentDownloadError,CONTENT_DOWNLOAD_INTERRUPTED,CONTENT_FAST_OPEN_MS,type ContentDownloadProgress} from './content-downloading';
 import {createNoteCardLayouts} from "./note-card-layout";
 import {coalescedRead} from "../core/coalesced-read";
 import {subscribeNotesChanged} from '../notes/changes.ts';
@@ -37,12 +41,12 @@ import { noteEditorAnchor } from "../notes/editor-anchor.ts";
 import { ReaderBackground } from "./ReaderBackground.tsx";
 import { presetContentFont, readerColor } from "../reader/content-layout.ts";
 import { getDisplayMetrics, hasCapability } from "@podjs/framework/watch";
-import { textLayout } from "@podjs/framework/services";
+import { delay, textLayout } from "@podjs/framework/services";
 import { requestReaderLayoutBatched } from "../reader/platform-layout.ts";
 import type { NativeBlockLayouts, ParagraphLine } from "../reader/content-layout.ts";
 import { useReaderFonts } from "./reader-fonts.ts";
 import { SystemTextLine } from "@podjs/framework/text";
-import { resolvedReaderStyle, type ReaderPreset } from "../reader/preset.ts";
+import { defaultReaderPreset, resolvedReaderStyle, type ReaderPreset } from "../reader/preset.ts";
 import type { ReaderBackgroundSnapshot } from "../reader/background-assets.ts";
 
 export type NotesInput = ModalInput;
@@ -133,7 +137,9 @@ export function NotesListScreen(props: NotesListScreenProps) {
 }
 
 export interface NoteDetailHandle { scroller?:Scroller; goBack:()=>boolean; editorClose?:()=>void }
-export interface NoteDetailScreenProps extends BaseProps { onNoteIdentity?:(id:string)=>void; noteId?:string; refreshKey?:number; input:NotesInput; inputRecovery?:ModalInputRecovery; onImage?:(path:string)=>void; backOffset?:()=>number; transitionIdle?:()=>boolean; onCloseStart?:()=>void; onBack:()=>void; preset?:ReaderPreset; backgroundSnapshot?:ReaderBackgroundSnapshot; active?:boolean; ref?:(value:NoteDetailHandle)=>void }
+export interface NoteDetailScreenProps extends BaseProps {
+  lookupBody?:(note:MemoNote)=>Promise<(()=>Promise<string>)|undefined>;
+  onNoteIdentity?:(id:string)=>void; noteId?:string; refreshKey?:number; input:NotesInput; inputRecovery?:ModalInputRecovery; onImage?:(path:string)=>void; backOffset?:()=>number; transitionIdle?:()=>boolean; onCloseStart?:()=>void; onBack:()=>void; preset?:ReaderPreset; backgroundSnapshot?:ReaderBackgroundSnapshot; active?:boolean; ref?:(value:NoteDetailHandle)=>void }
 
 function NoteEditButton(props:{width:number;height:number;active:()=>boolean;visible:()=>boolean;backOffset?:()=>number;onEdit:()=>void;background:string;color:string}) {
   const metrics=getDisplayMetrics();
@@ -175,7 +181,11 @@ export function NoteDetailScreen(props: NoteDetailScreenProps) {
   const [nativeBody,setNativeBody]=createSignal<ReadonlyMap<string,readonly ParagraphLine[]>>(new Map());
   const [nativeHeader,setNativeHeader]=createSignal<NoteHeaderLayout|undefined>();
   const previewCache=createKeyedMemo<string>();
+  const [progress,setProgress]=createSignal<ContentDownloadProgress>();
+  const [previewComplete,setPreviewComplete]=createSignal(false);
+  const [downloadTitle,setDownloadTitle]=createSignal('');
   const [previewRows,setPreviewRows]=createSignal<NotePreviewEntry[]>([]);
+  const preparing=()=>!!note()?.markdown&&!previewRows().length&&!previewComplete();
   const previewIndexed=createMemo(()=>{let top=0;const indices=new Map<unknown,number>();const entries=previewRows().map((entry,index)=>{const key=entry.key??entry;indices.set(key,index);const row={...entry,key,top};top+=entry.height;return row;});return {entries,indices,scope:previewCache};});
   const [preparedSource,setPreparedSource]=createSignal<string>();
   const [sourcePrefix,setSourcePrefix]=createSignal<{source:string;blocks:NotePreviewBlock[];offsets:(number|null)[]}>();
@@ -185,20 +195,23 @@ export function NoteDetailScreen(props: NoteDetailScreenProps) {
   onCleanup(()=>previewCache.clear());
   createEffect(()=>{
     const current=note(),active=props.active!==false&&!editing();
-    if(previewSource!==current?.markdown){previewSource=current?.markdown;previewReady=false;previewCache.clear();setPreviewRows([]);setPreparedSource(undefined);setSourcePrefix(undefined);}
+    if(previewSource!==current?.markdown){previewSource=current?.markdown;previewReady=false;setPreviewComplete(false);previewCache.clear();setPreviewRows([]);setPreparedSource(undefined);setSourcePrefix(undefined);}
     if(!current||!active||previewReady)return;
     let work=0;
     const task=prepareTextLayout(prepareNotePreviewSteps(current.markdown,1200,blocks=>traceServiceWork('note.sourcePrefix',()=>setSourcePrefix({source:current.markdown,blocks,offsets:noteBlockSourceOffsets(current.markdown,blocks)}),blocks.length)),{key:()=>work++,entry:()=>undefined,publish:snapshot=>{
       previewReady=true;const blocks=snapshot.layout;previewCache.get('parse',[current.markdown],()=>({blocks,offsets:noteBlockSourceOffsets(current.markdown,blocks)}));setPreparedSource(current.markdown);
     }},{traceLabel:'note.sourceSlice',budgetMs:2});
-    void task.done.catch(error=>logConsole.warn('Note parse',String(error)));onCleanup(()=>task.cancel());
+    void task.done.catch(error=>layoutFailed(current,error));onCleanup(()=>task.cancel());
   });
   createEffect(()=>{
     const current=note(),prepared=preparedSource(),prefix=sourcePrefix(),native=nativeBody(),heights=imageHeights(),preset=props.preset;
     if(!current||(prepared!==current.markdown&&prefix?.source!==current.markdown)||props.active===false||editing())return;
     const task=prepareTextLayout(notePreviewEntrySteps(current.markdown,props.width-28,props.onImage,preset,native,openDownload,heights,imageSize,previewCache,prepared===current.markdown?undefined:prefix),{key:entry=>entry,entry:entry=>entry,preview:{rows:16,publish:snapshot=>{if(!untrack(previewRows).length)traceServiceWork('note.previewPrefix',()=>setPreviewRows(snapshot.entries),snapshot.entries.length);}},
-      publish:snapshot=>traceServiceWork('note.previewComplete',()=>setPreviewRows(snapshot.entries),snapshot.entries.length)},{traceLabel:'note.previewSlice'});
-    void task.done.catch(error=>logConsole.warn('Note preview layout',String(error)));
+      publish:snapshot=>traceServiceWork('note.previewComplete',()=>{
+        setPreviewRows(snapshot.entries);
+        if(prepared===current.markdown)setPreviewComplete(true);
+      },snapshot.entries.length)},{traceLabel:'note.previewSlice'});
+    void task.done.catch(error=>layoutFailed(current,error));
     onCleanup(()=>task.cancel());
   });
   createEffect(()=>{
@@ -253,14 +266,87 @@ export function NoteDetailScreen(props: NoteDetailScreenProps) {
   const titleFont=()=>props.preset?presetContentFont(props.preset,"title"):{fontSlot:23,scale:1,lineHeight:25};
   const subtitleFont=()=>props.preset?presetContentFont(props.preset,"subtitle"):{fontSlot:0,scale:1,lineHeight:22};
   let editorClose=()=>{};
-  let readVersion=0,disposed=false;
-  onCleanup(()=>{disposed=true;readVersion++;});
-  async function reload(id:string){const version=++readVersion;try{const value=await traceServiceWork('note.readRequest',()=>props.repository.get(id));if(!disposed&&version===readVersion)traceServiceWork('note.setNote',()=>setNote(value));}catch(e){if(!disposed&&version===readVersion)fail(props,e);}}
+  let readVersion=0,disposed=false,deadline:ReturnType<typeof delay>|undefined;
+  onCleanup(()=>{disposed=true;readVersion++;stopDownload();});
+  function layoutFailed(current:MemoNote,error:unknown){
+    logConsole.warn('Note preview',String(error));
+    if(!disposed&&note()===current&&preparing())setProgress({stage:'error',message:'正文排版失败，请重试'});
+  }
+  const visible=()=>props.active!==false;
+  let openedAt=Date.now(),resumeRead=false;
+  // Fast local reads (including empty notes) never mount the animated page.
+  const waitingForRead=()=>visible()&&!loaded()&&!progress();
+  onFrame(()=>{
+    if(waitingForRead()&&Date.now()-openedAt>=CONTENT_FAST_OPEN_MS)setProgress({stage:'preparing'});
+  },waitingForRead);
+  function startDownload(){
+    setProgress({stage:'body'});
+    if(deadline)return;
+    const timer=deadline=delay(60000);
+    const timeout=()=>{
+      if(disposed||deadline!==timer)return;
+      deadline=undefined;readVersion++;
+      setProgress({stage:'error',message:CONTENT_DOWNLOAD_INTERRUPTED});
+    };
+    void timer.result.then(timeout,timeout);
+  }
+  function stopDownload(){
+    const timer=deadline;deadline=undefined;timer?.cancel();
+  }
+  async function reload(id:string){
+    const version=++readVersion;
+    const current=()=>!disposed&&version===readVersion&&props.noteId===id&&!editing();
+    try{
+      let value=await traceServiceWork('note.readRequest',()=>props.repository.get(id));
+      if(!current())return;
+      if(value&&!value.markdown){
+        if(!visible()){resumeRead=true;return;}
+        const missing=missingMemoBody(value);
+        setDownloadTitle(value.title);
+        if(missing)startDownload();
+        else {
+          // Never block an empty memo on a cloud session or a metadata probe.
+          stopDownload();setNote(value);setLoaded(true);setProgress(undefined);
+        }
+        const lookup=props.lookupBody?.(value);
+        const load=await (missing?lookup:lookup?.catch(()=>undefined));
+        if(!current())return;
+        if(!visible()){resumeRead=true;return;}
+        if(!load){
+          if(missing)throw Error('client_note_body_unavailable');
+          return;
+        }
+        startDownload();
+        const markdown=await load();
+        if(!current())return;
+        if(!markdown)throw Error('client_note_body_unavailable');
+        // A local edit or the background writer may have won before its
+        // change notification reached this route. Prefer the durable row.
+        const latest=await props.repository.get(id);
+        if(!current())return;
+        if(!latest||latest.markdown)value=latest;
+        else if(latest.updatedAt!==value.updatedAt||latest.contentHash!==value.contentHash){
+          void reload(id);return;
+        }else value={...latest,markdown,plainText:phoneNotePlainText(markdown)};
+      }
+      stopDownload();
+      traceServiceWork('note.setNote',()=>setNote(value));
+      setProgress(undefined);setLoaded(true);
+    }catch(error){
+      if(!current())return;
+      stopDownload();
+      setProgress({stage:'error',message:classifyContentDownloadError(error).message});
+    }
+  }
+  const retry=()=>{
+    if(props.active===false||!props.noteId||progress()?.stage!=='error')return;
+    setNote(null);setProgress({stage:'connecting'});void reload(props.noteId);
+  };
   const detailVerticalPadding = listVerticalPadding(22, 10);
   const edit=()=>{const current=note();if(!current||editing())return;readerScroller.stop();setEditorSeed(current);setEditorAnchor(current?noteEditorAnchor(entries(),current.markdown,readerScroller.offset(),props.width,props.height,(text,slot)=>getOps().measureText(text,slot),{top:detailVerticalPadding,gap:0,horizontalInset:14}):undefined);setEditing(true);};
   let editPending=false;
   const requestEdit=()=>{
-    if(props.active===false||download()||editing())return;
+    if(props.active===false||download()||editing()||progress())return;
     if(props.transitionIdle?.()===false){editPending=true;return;}
     edit();
   };
@@ -270,13 +356,26 @@ export function NoteDetailScreen(props: NoteDetailScreenProps) {
     if(props.active!==false)requestEdit();
   },()=>editPending);
   const goBack=()=>{if(!editing())return false;editorClose();return true;};
-  onMount(async()=>{setCreateMode(createdHere);try{if(props.noteId)await reload(props.noteId);}catch(e){if(!disposed)fail(props,e);}finally{if(!disposed)setLoaded(true);}});
   let modalRecoveryChecked=false;
+  onMount(()=>setCreateMode(createdHere));
+  createEffect(on(()=>props.noteId,id=>{
+    if(editing())return;
+    readVersion++;stopDownload();editPending=false;openedAt=Date.now();modalRecoveryChecked=false;resumeRead=false;
+    setNote(null);setLoaded(false);setProgress(undefined);setDownloadTitle('');
+    if(id)void reload(id);
+  }));
+  createEffect(on(()=>props.active,active=>{
+    if(active===false&&deadline){
+      readVersion++;stopDownload();resumeRead=true;
+    }else if(active!==false&&resumeRead&&props.noteId&&!editing()){
+      resumeRead=false;void reload(props.noteId);
+    }
+  },{defer:true}));
   createEffect(()=>{
-    if(!loaded()||editing()||props.active===false||!note()||!inputKey||!props.inputRecovery||modalRecoveryChecked)return;
-    modalRecoveryChecked=true;
+    if(!loaded()||progress()||editing()||props.active===false||!note()||!inputKey||!props.inputRecovery||modalRecoveryChecked)return;
+    modalRecoveryChecked=true;const recoveryId=props.noteId;
     void Promise.all(['title','body'].map(part=>props.inputRecovery!.pending(`${inputKey}:${part}`))).then(pending=>{
-      if(!disposed&&props.active!==false&&!editing()&&note()&&pending.some(Boolean)){setEditorSeed(note());setEditing(true);}
+      if(!disposed&&props.noteId===recoveryId&&props.active!==false&&!editing()&&!progress()&&note()&&pending.some(Boolean)){setEditorSeed(note());setEditing(true);}
     }).catch(()=>{});
   });
   createEffect(on(()=>props.refreshKey,()=>{if(!editing()&&props.noteId)void reload(props.noteId);},{defer:true}));
@@ -289,9 +388,12 @@ export function NoteDetailScreen(props: NoteDetailScreenProps) {
     {height:42,render:()=>null}
   ]; });
   const readerScroller=createScroller({max:()=>Math.max(0,detailVerticalPadding*2+entries().reduce((sum,row)=>sum+row.height,0)-props.height)});
-  return <Show when={loaded()} fallback={<View class="absolute inset-0 items-center justify-center"><Text class="text-sm text-[#b6b6b6]">加载中…</Text></View>}><Show when={editing()} fallback={<Show when={note()} fallback={<View class="absolute inset-0 items-center justify-center"><Text class="text-sm text-[#b6b6b6]">备忘录不存在</Text></View>}><View class="absolute inset-0">{props.preset&&props.backgroundSnapshot&&<ReaderBackground background={props.preset.background} snapshot={props.backgroundSnapshot} width={props.width} height={props.height} active={props.active??true}/>}<ScrollEntries controller={readerScroller} height={props.height} entries={entries().slice(0,4)} indexedEntries={previewIndexed()} footerEntries={entries().slice(-1)} padding={14} verticalPadding={detailVerticalPadding} gap={0} inputActive={()=>!download()} onOffsetChange={(previous,current)=>setEditButtonVisible(current<=0||current<previous)} ref={value=>props.ref?.({...value,goBack})}/><NoteEditButton width={props.width} height={props.height} active={()=>props.active!==false&&!download()} visible={editButtonVisible} backOffset={props.backOffset} onEdit={requestEdit} background={editBackground()} color={bodyColor()}/><Show when={download()}><DownloadPhoneAppDialog width={props.width} height={props.height} operation="同步备忘录" onDismiss={()=>setDownload(false)} onError={message=>props.onError?.(message)}/></Show></View></Show>}>
+  const status=createMemo(()=>progress()??(preparing()&&!editing()?{stage:'preparing' as const}:undefined));
+  return <Show when={!status()} fallback={<ContentDownloadingScreen preset={props.preset??defaultReaderPreset()} width={props.width} height={props.height}
+    title={note()?.title||downloadTitle()||'备忘录'} progress={status()!} active={props.active!==false} onRetry={retry} onBack={props.onBack}/>}>
+    <Show when={loaded()} fallback={<View class="absolute inset-0 items-center justify-center"><Text class="text-sm text-[#b6b6b6]">加载中…</Text></View>}><Show when={editing()} fallback={<Show when={note()} fallback={<View class="absolute inset-0 items-center justify-center"><Text class="text-sm text-[#b6b6b6]">备忘录不存在</Text></View>}><View class="absolute inset-0">{props.preset&&props.backgroundSnapshot&&<ReaderBackground background={props.preset.background} snapshot={props.backgroundSnapshot} width={props.width} height={props.height} active={props.active??true}/>}<ScrollEntries controller={readerScroller} height={props.height} entries={entries().slice(0,4)} indexedEntries={previewIndexed()} footerEntries={entries().slice(-1)} padding={14} verticalPadding={detailVerticalPadding} gap={0} inputActive={()=>!download()} onOffsetChange={(previous,current)=>setEditButtonVisible(current<=0||current<previous)} ref={value=>props.ref?.({...value,goBack})}/><NoteEditButton width={props.width} height={props.height} active={()=>props.active!==false&&!download()} visible={editButtonVisible} backOffset={props.backOffset} onEdit={requestEdit} background={editBackground()} color={bodyColor()}/><Show when={download()}><DownloadPhoneAppDialog width={props.width} height={props.height} operation="同步备忘录" onDismiss={()=>setDownload(false)} onError={message=>props.onError?.(message)}/></Show></View></Show>}>
     <NoteInlineEditor width={props.width} height={props.height} repository={props.repository} initial={editorSeed()} initialSelection={editorAnchor()} active={props.active} fallbackInput={props.input} inputRecovery={props.inputRecovery} onSaved={saved=>{setNote(saved);props.onNoteIdentity?.(saved.noteId);}} onCloseStart={props.onCloseStart} onClose={saved=>{if(saved)setNote(saved);readerScroller.scrollTo(readerScroller.offset(),{immediate:true});setEditorAnchor(undefined);if(!createdHere){setEditButtonVisible(true);setEditing(false);}else props.onBack();}} onError={message=>props.onError?.(message)} ref={(value:NoteInlineEditorHandle)=>{editorClose=value.close;props.ref?.({goBack,editorClose});}}/>
-  </Show></Show>;
+  </Show></Show></Show>;
 }
 
 export interface NoteActionsHandle { scroller:Scroller; goBack:()=>boolean }
