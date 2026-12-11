@@ -15,7 +15,7 @@ let columnLayouts=0;
 const layout=await import('../src/ui/player-detail-layout.ts');
 const originalColumnLayout=layout.columnLayout;
 mock.module('../src/ui/player-detail-layout.ts',()=>({...layout,columnLayout:(...args:Parameters<typeof originalColumnLayout>)=>{columnLayouts++;return originalColumnLayout(...args);}}));
-const {PlayerDetailPanel,createDetailSlide}=await import('../src/ui/PlayerDetailPanel.tsx');
+const {PlayerDetailArrow,PlayerDetailPanel,createDetailSlide}=await import('../src/ui/PlayerDetailPanel.tsx');
 const stops:(()=>void)[]=[];afterEach(()=>{stops.splice(0).forEach(stop=>stop());expect(frames).toHaveLength(0);expect(gestures).toHaveLength(0);expect(backs.size).toBe(0);Date.now=clock;});
 function nodes(v:any):any[]{if(typeof v==='function')return nodes(v());if(Array.isArray(v))return v.flatMap(nodes);if(!v?.props)return[];return[v,...nodes(v.props.children)];}
 function mount(description='',supported=true,settle=true){Date.now=()=>time;let slide:any,handle:any,tree:any,canSeek=true,setSupported!:(value:boolean)=>void,setProgress!:(value:number)=>void,setSpeed!:(value:number)=>void;const seeks:number[]=[],volumes:any[]=[],speeds:number[]=[];
@@ -132,4 +132,31 @@ test('a pure left move stays unclaimed and a left-diagonal move scrolls',()=>{
  gesture.onPanStart({id:1,dx:-12,dy:-10});
  gesture.onPanMove({id:1,fdx:0,fdy:-70});gesture.onPanEnd({id:1,vy:0});
  expect(f.offset()).toBe(70);expect(f.slide.x()).toBe(0);
+});
+
+test('detail tab and hit box stay axis aligned as the player turns; only the icon rotates',()=>{
+ for(const round of [false,true])createRoot(stop=>{
+  stops.push(stop);
+  const [rotation,turn]=createSignal(0);
+  const tree=PlayerDetailArrow({left:0,top:0,scale:2,round,get rotation(){return rotation();},onOpen(){}});
+  const w=(round?layout.ENTRY_ARROW.roundHit:layout.ENTRY_ARROW.hit).width;
+  for(const [angle,hitRect,tabRect] of [
+   [0,[189,84.5,w,64],[207,96.5,16,40]],
+   [90,[84.5,189,64,w],[96.5,207,40,16]],
+   [180,[44-w,84.5,w,64],[10,96.5,16,40]],
+   [270,[84.5,44-w,64,w],[96.5,10,40,16]],
+   [-90,[84.5,44-w,64,w],[96.5,10,40,16]],
+  ] as const){
+   turn(angle);
+   const [root,hit,tab,ink,icon]=nodes(tree).map(n=>n.props);
+   for(const view of [root,hit,tab,ink])expect(view.style?.rotate).toBeUndefined();
+   for(const view of [tab,ink])expect(view.class).toContain('rounded-[8]');
+   const {insetL:x,insetT:y,width,height}=hit.style;
+   expect([x,y,width,height]).toEqual([...hitRect]);
+   expect([x+tab.style.insetL,y+tab.style.insetT,tab.style.width,tab.style.height]).toEqual([...tabRect]);
+   expect(icon.style.rotate).toBe(angle);
+   expect(x+icon.style.insetL+icon.style.width/2).toBe(tabRect[0]+tabRect[2]/2);
+   expect(y+icon.style.insetT+icon.style.height/2).toBe(tabRect[1]+tabRect[3]/2);
+  }
+ });
 });

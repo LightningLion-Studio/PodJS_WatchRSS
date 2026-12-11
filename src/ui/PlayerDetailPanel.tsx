@@ -7,7 +7,7 @@ import { hitNode, pressNode } from "@pocketjs/framework/input";
 import { onFrame } from "@pocketjs/framework/lifecycle";
 import * as watch from "@podjs/framework/watch";
 import { RemoteImage } from "./RemoteImage.tsx";
-import { playerGesture } from "./player-gestures.ts";
+import { playerGesture, rotateVector } from "./player-gestures.ts";
 import { createHoldPress } from "./hold-press.ts";
 import { formatPlayerTime, holdStepCount, seekHoldStep } from "./video-player.ts";
 import { ABOUT, aboutLineIterator, CANVAS, columnLayout, CONTROL, controlCentreOffset, controlRow, detailText, ENTRY_ARROW, formatSpeed, INFO, INFO_HEIGHT, infoLayout, pillFill, speedFraction, stepSpeed, type DetailMeta, type InfoLayout, type Rect } from "./player-detail-layout.ts";
@@ -90,15 +90,25 @@ export interface PlayerDetailProps {
 
 /** Inward-pointing tab at the player's right edge; opens the detail panel. Canvas coordinates. */
 export function PlayerDetailArrow(props: { left: number; top: number; scale: number; rotation: number; round: boolean; onOpen: () => void }) {
-  const { tab, icon } = ENTRY_ARROW;
-  const hit = () => props.round ? ENTRY_ARROW.roundHit : ENTRY_ARROW.hit;
-  // Rotate the parent of both the ink and the pressable hit area about the picture centre.
-  return <View debugName="PlayerDetailArrow" class="absolute" style={{ insetL: props.left, insetT: props.top, width: CANVAS, height: CANVAS, scale: props.scale, rotate: props.rotation, originX: 0, originY: 0 }}>
-    <View accessibilityLabel="详情与播放控制" accessibilityRole="button" focusable onPress={props.onOpen} class="absolute bg-[#00000002]" style={box(hit())}>
-      <View class="absolute rounded-[8] bg-[#000000a6]" style={{ insetL: tab.x - hit().x, insetT: tab.y - hit().y, width: tab.width, height: tab.height }}>
+  // Rotated quads lose their corner radius. Move each centre along the
+  // animation, swapping the axes at the nearest quarter turn.
+  const geometry = createMemo(() => {
+    const angle = props.rotation, centre = CANVAS / 2;
+    const swap = Math.round(angle / 90) % 2 !== 0;
+    const place = (r: Rect, parent?: Rect) => {
+      const { x, y } = rotateVector(r.x + r.width / 2 - centre, r.y + r.height / 2 - centre, angle);
+      const width = swap ? r.height : r.width, height = swap ? r.width : r.height;
+      return { x: centre + x - width / 2 - (parent?.x ?? 0), y: centre + y - height / 2 - (parent?.y ?? 0), width, height };
+    };
+    const hit = place(props.round ? ENTRY_ARROW.roundHit : ENTRY_ARROW.hit);
+    return { hit, tab: place(ENTRY_ARROW.tab, hit), icon: place(ENTRY_ARROW.icon, hit) };
+  });
+  return <View debugName="PlayerDetailArrow" class="absolute" style={{ insetL: props.left, insetT: props.top, width: CANVAS, height: CANVAS, scale: props.scale, originX: 0, originY: 0 }}>
+    <View accessibilityLabel="详情与播放控制" accessibilityRole="button" focusable onPress={props.onOpen} class="absolute bg-[#00000002]" style={box(geometry().hit)}>
+      <View class="absolute rounded-[8] bg-[#000000a6]" style={box(geometry().tab)}>
         <View class="absolute inset-0 rounded-[8] bg-[#ffffff26]" />
       </View>
-      <Image src="../assets/icons/player-detail-open.svg" class="absolute" style={{ insetL: icon.x - hit().x, insetT: icon.y - hit().y, width: icon.width, height: icon.height }} />
+      <Image src="../assets/icons/player-detail-open.svg" class="absolute" style={{ ...box(geometry().icon), rotate: props.rotation }} />
     </View>
   </View>;
 }
