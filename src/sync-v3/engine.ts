@@ -12,6 +12,8 @@ export type Intent = {
   /** Local-only ancestor. Never include it in the encrypted wire payload. */
   baseContentHash?: string;
   localProgress?: {payload: Payload; hlc: string};
+  /** Device time before outbox HLC calibration. Never part of the wire payload. */
+  localReadAt?: number;
 };
 export type Projection = {envelope: Entity; payload: Payload};
 export type PullQuarantineRecord = {

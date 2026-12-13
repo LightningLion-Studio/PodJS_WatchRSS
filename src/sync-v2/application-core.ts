@@ -65,7 +65,7 @@ const NEXT_CHUNK_RESERVE_MILLIS=180_000;
 
 /** Product assembly over the original v1 library and authenticated account.
  * The caller serializes this opener after v1 releases its writer lease. */
-export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(options:{singleRound?:true;migration?:true;prepareLibrary?:()=>Promise<void>;lifetime?:SyncV2Lifetime;host:CloudHostRequest;cleanupHost?:CloudHostRequest;transport:HttpTransport;account:ApplicationSyncV2Account;legacyDeviceId:string;keys:AccountKeyring;repository:Pick<SqlLibrarySessionRepository,'cloudRestoreMetadata'|'cloudArticleBody'>&Partial<BodyRepository&Pick<SqlLibrarySessionRepository,'cloudArticlePlain'|'prepareArchivedArticle'|'cloudBookRecovery'>>;session:()=>Promise<ApplicationSyncV2Account>;bootstrap:()=>Promise<{accountId:string;syncV2:unknown;devices:import('./signing-keys').ApprovedLegacyDevice[];libraryEpoch?:string;contentGeneration?:string}>;createUi?:(ports:SyncV2UiStateOptions)=>Ui;allowLoopback?:boolean;bodyInstall?:<T>(work:()=>Promise<T>)=>Promise<T>;allowBodies?:()=>Promise<boolean>;prepareArchivedAsset?:import('./account-control').AccountControlOptions['prepareArchivedAsset'];prepareArchivedBook?:import('./account-control').AccountControlOptions['prepareArchivedBook'];now?:()=>number;remainingMillis?:()=>number;extendCloudChoiceBudget?:(originals?:ReadonlyMap<string,NativeBodySource>)=>void;clock?:TrustedClock;progress?:()=>import('../cloud/sync-progress').SyncProgress|undefined}){
+export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(options:{singleRound?:true;migration?:true;resumeOnly?:boolean;prepareLibrary?:()=>Promise<void>;lifetime?:SyncV2Lifetime;host:CloudHostRequest;cleanupHost?:CloudHostRequest;transport:HttpTransport;account:ApplicationSyncV2Account;legacyDeviceId:string;keys:AccountKeyring;repository:Pick<SqlLibrarySessionRepository,'cloudRestoreMetadata'|'cloudArticleBody'>&Partial<BodyRepository&Pick<SqlLibrarySessionRepository,'cloudArticlePlain'|'prepareArchivedArticle'|'cloudBookRecovery'>>;session:()=>Promise<ApplicationSyncV2Account>;bootstrap:()=>Promise<{accountId:string;syncV2:unknown;devices:import('./signing-keys').ApprovedLegacyDevice[];libraryEpoch?:string;contentGeneration?:string}>;createUi?:(ports:SyncV2UiStateOptions)=>Ui;allowLoopback?:boolean;bodyInstall?:<T>(work:()=>Promise<T>)=>Promise<T>;allowBodies?:()=>Promise<boolean>;prepareArchivedAsset?:import('./account-control').AccountControlOptions['prepareArchivedAsset'];prepareArchivedBook?:import('./account-control').AccountControlOptions['prepareArchivedBook'];now?:()=>number;remainingMillis?:()=>number;extendCloudChoiceBudget?:(originals?:ReadonlyMap<string,NativeBodySource>)=>void;clock?:TrustedClock;progress?:()=>import('../cloud/sync-progress').SyncProgress|undefined}){
  const {account,repository}=options,lifetime=options.lifetime??new SyncV2Lifetime();
  // Retain the writer lease through SQL. Read/crypto/network waits can unwind
  // immediately; their late results cannot cross another guarded IO boundary.
@@ -374,13 +374,18 @@ export async function openApplicationSyncV2Core<Ui extends {dispose():void}>(opt
   };
   const migrationInput=options.migration?{
    store:local.store,bodyHttp,scope:fetched.scope,crypto,approved:runtime.approved,content,assertCurrent,
+   async checkHead(){
+    const head=await runtime.authenticate();
+    return {commitOid:head.account.commitOid,serverRevision:head.serverRevision};
+   },
    async followHead(fence:Awaited<ReturnType<import('../sync-v3/migration-http').SyncV3MigrationHttp['migrationFence']>>){
       const before=await runtime.authenticate();
       if(before.serverRevision!==fence.serverRevision||before.account.commitOid!==fence.commitOid)throw Error('v2_head_moved');
       if(fence.commitOid)await runtime.refreshAccount();
    },
   }:undefined;
-  const initialResult=await synchronize();
+  // A resumed fence can read the authenticated V2 head, but cannot start a V2 publication.
+  const initialResult=options.migration&&options.resumeOnly?{completionError:'cloud_v2_pending'}:await synchronize();
   ui=options.createUi?.({bodyError:()=>bodyError,missingNoteAssets:()=>missingNoteAssets.size>0,runtime:{pull:sync,publish:()=>runtime.publish(),resumeChoice:async progress=>{await flush(progress);},reconcileStalePublication,signingDeviceId:runtime.signingDeviceId,signingStatus:runtime.signingStatus},control,projection:local.store,trustedNow:()=>clock.now(),productErrors:true});
   syncRound=synchronize;
   return {ui:ui!,migrationInput,bodyError:()=>bodyError,initialResult,sync:async()=>{if(!syncRound)throw Error('feature_disabled');return syncRound();},close};

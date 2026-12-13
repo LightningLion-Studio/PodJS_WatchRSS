@@ -10,8 +10,8 @@ export type BlobTransport = {
   maxIntentBatch: number; maxDownloadBatch: number; presignTtlSeconds: number;
 };
 export type Status = {protocolVersion: 3; accountId: string; libraryId: string | null; headSeq: string;
-  retentionFloor: string; activeKeyVersion: number; writable: boolean; migrationState: MigrationState;
-  serverTimeMs?: number;
+  retentionFloor: string; activeKeyVersion: number; naturalIdKeyVersion?: number; writable: boolean; migrationState: MigrationState;
+  serverTimeMs?: number; migrationIntegrity?: number;
   migration?: {retryAfterMillis?: number | null; adoptMode?: 'prune' | 'union'}; blobTransport?: BlobTransport};
 export type ReportCorruptResult = {
   cid: string;
@@ -200,13 +200,19 @@ export class SyncV3Http {
     if (reply.status >= 300 && reply.status < 400) throw new SyncV3Error(reply.status, 'direct_redirect_rejected');
     return reply;
   }
-  protected async send(method: string, path: string, body?: unknown, libraryId?: string, range?: Range) {
+  protected async send(method: string, path: string, body?: unknown, libraryId?: string, range?: Range, attempt?: number) {
     const auth = await this.cr();
     if (!auth.token || !auth.deviceId) throw Error('auth_required');
     const headers: Record<string, string> = {Authorization: 'Bearer ' + auth.token,
       'X-WatchRSS-Device-Id': auth.deviceId, 'X-WatchRSS-Cloud-Device-Id': auth.deviceId,
       'X-WatchRSS-Platform': 'watch', ...watchSyncHeaders, [revisionHeader]: revision,
       'X-WatchRSS-App-Version': auth.appVersion || watchAppVersion};
+    if (path === '/status' || path === '/migration/begin' || path === '/public/recent' ||
+        path.startsWith('/public/sources/') && path.includes('/items?')) headers['X-WatchRSS-Migration-Integrity'] = '1';
+    if (attempt !== undefined) {
+      if (!libraryId || !path.startsWith('/migration/') || !Number.isSafeInteger(attempt) || attempt < 1) throw badReq();
+      headers['X-WatchRSS-Migration-Attempt'] = String(attempt);
+    }
     if (auth.appVersionCode !== undefined) headers['X-WatchRSS-App-Version-Code'] = String(auth.appVersionCode);
     if (libraryId !== undefined) {
       if (!uuid.test(libraryId)) throw badReq();
@@ -227,8 +233,8 @@ export class SyncV3Http {
     checkRangeReply(reply, range);
     return reply;
   }
-  protected async json<T>(method: string, path: string, body?: unknown, libraryId?: string): Promise<T> {
-    return JSON.parse(text((await this.send(method, path, body, libraryId)).body)) as T;
+  protected async json<T>(method: string, path: string, body?: unknown, libraryId?: string, attempt?: number): Promise<T> {
+    return JSON.parse(text((await this.send(method, path, body, libraryId, undefined, attempt)).body)) as T;
   }
   async status() {
     const reply = await this.json<Status>('GET', '/status');
@@ -236,7 +242,10 @@ export class SyncV3Http {
         (reply.libraryId !== null && !uuid.test(reply.libraryId)) ||
         !['no_library','not_started','migrating','v3_ready','v2_retired'].includes(reply.migrationState) ||
         typeof reply.writable !== 'boolean' || !isDecimal(reply.headSeq) || !isDecimal(reply.retentionFloor) ||
-        !posInt(reply.activeKeyVersion)) throw badStatus();
+        !posInt(reply.activeKeyVersion) ||
+        (reply.migrationIntegrity!==undefined&&reply.migrationIntegrity!==1) ||
+        (reply.naturalIdKeyVersion !== undefined && (!posInt(reply.naturalIdKeyVersion) ||
+          reply.naturalIdKeyVersion > reply.activeKeyVersion))) throw badStatus();
     const caps = parseCaps(reply.blobTransport);
     if (this.a !== reply.accountId || this.l !== reply.libraryId) {
       this.u.clear();
@@ -277,9 +286,9 @@ export class SyncV3Http {
       throw error;
     }
   }
-  protected postOps(path: '/ops' | '/migration/import', ops: Op[], libraryId?: string) {
+  protected postOps(path: '/ops' | '/migration/import', ops: Op[], libraryId?: string, attempt?: number) {
     if (splitOps(ops).length !== 1) throw Error('invalid_op_batch');
-    return this.json<{headSeq: string; results: (Applied | Conflict)[]}>('POST', path, {ops}, libraryId);
+    return this.json<{headSeq: string; results: (Applied | Conflict)[]}>('POST', path, {ops}, libraryId, attempt);
   }
   ops(libraryId: string, ops: Op[]) { return this.postOps('/ops', ops, libraryId); }
   uploadIntent(libraryId: string, blobs: UploadIntentBlob[]) {

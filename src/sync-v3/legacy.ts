@@ -14,7 +14,7 @@ export interface LegacyTarget {
   discard(): Promise<void>;
 }
 export async function openLegacyManifest(ctx: Context, codec: Pick<WatchCloudCodec, 'decryptManifest'>,
-  desc: LegacyDescriptor, root: Uint8Array, wire: Uint8Array) {
+  desc: LegacyDescriptor, root: Uint8Array, wire: Uint8Array, kind: 'book'|'asset'='book') {
   if (wire.length !== desc.manifest.sizeBytes || await cid(ctx, wire) !== desc.manifest.sha256) throw Error('client_chunk_corrupt');
   if (desc.sourceSnapshotId) return {manifest: await codec.decryptManifest(root, desc.sourceSnapshotId, wire)};
   if (text(wire.subarray(0, 7)) !== 'WRSSCM3' || wire.length < 51) throw Error('client_chunk_corrupt');
@@ -30,7 +30,7 @@ export async function openLegacyManifest(ctx: Context, codec: Pick<WatchCloudCod
   try {
     const value = parseCanonical<{version: number; purpose: string; kind: string; logicalId: string;
       entityKey: string; bodyRevision: string; plaintextSha256: string; objects: CloudManifest['objects']}>(plain);
-    if (value.version !== 1 || value.purpose !== BODY_PURPOSE || value.kind !== 'book' ||
+    if (value.version !== 1 || value.purpose !== BODY_PURPOSE || value.kind !== kind ||
         !cidPattern.test(value.plaintextSha256) || value.objects.length !== 1) throw Error('invalid_legacy_book');
     const manifest: CloudManifest = {format: 'watchrss-cloud-snapshot', schemaVersion: 2, snapshotId: id,
       keyVersion: desc.keyVersion, sourceDeviceId: 'legacy-carrier', deviceSequence: 1, createdAtMillis: 0,

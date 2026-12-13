@@ -752,7 +752,7 @@ test.each([null,0,100])('client config %s controls whether the Watch migration d
   const options = {transport,sync3Enabled:async()=>(await requestWatchFeature(transport,origin,3,'watch','sync3_v1'))?.enabled===true,
     host:async()=>{throw Error('unexpected host');},account:{userId:ctx.accountId,backendBaseUrl:origin,watchDeviceToken:'test'},
     legacyDeviceId:auth.watchDeviceId,keys:{accountKey:async()=>accountKey,currentKeyVersion:async()=>1}};
-  const input={store:{readState:async()=>({})},assertCurrent:async()=>options.account};
+  const input={store:{readState:async()=>({})},assertCurrent:async()=>options.account,checkHead:async()=>({commitOid:null,serverRevision:'0'})};
   expect(await migrateV2Head(options,input as Parameters<typeof migrateV2Head>[1],
     {...status,migrationState:'not_started'},{charging:true,batteryPercent:100})).toBe(percent===100?'deferred':'ineligible');
   expect(calls).toEqual([origin+'/functions/v1/client-config?platform=watch&appVersionCode=3&installId=watch',
@@ -1114,3 +1114,35 @@ test('a replaced library reusing a pending revision cannot overwrite another bod
   await f.open().sync();
   expect((await f.notes.list()).map(n=>n.markdown).sort()).toEqual(['C','D']);
 }));
+
+test('foreground resumes only its own fence and never announces completion before adoption',async()=>{
+  const f=await cloudFixture(),sql=new Database();
+  try{
+    const boot=f.client.bootstrap.bind(f.client);
+    f.client.bootstrap=async()=>({...await boot(),syncV2:{algorithm:'ES256',receiptKeyId:'a'.repeat(32),receiptSigningPublicKey:'fixture'}});
+    const store=new WatchSyncV3Store(database(sql),'resume-service',cipher,async()=>{throw Error('unexpected body');});
+    let libraryId:string|null=null,calls=0,outcome:'waiting'|'needs_attention'|'activated'='waiting';
+    const service=new WatchCloudSyncService({
+      primaryV2:true,open:async()=>({...f.session,syncV3:{
+        route:async()=>({track:'fenced' as const,status:{...status,migrationState:'migrating' as const,libraryId}}),
+        sync3Enabled:async()=>true,store,sync:async()=>{throw Error('premature adoption');},
+      }}),
+      syncV2:async(_,migration)=>{
+        calls++;
+        expect(migration).toMatchObject({migrationState:'migrating',libraryId:id});
+        return {completionError:null,migrationOutcome:outcome};
+      },
+      exclusive:work=>work(),network:async()=>f.network,hash:snapshotCrypto.sha256,uuid:async()=>id,
+    },enabled);
+    expect(await service.syncNow()).toBe(false);
+    expect(calls).toBe(0);
+    libraryId=id;
+    for(const value of ['waiting','needs_attention','activated'] as const){
+      outcome=value;
+      expect(await service.syncNow()).toBe(false);
+      expect(service.status.phase).toBe(value==='needs_attention'?'error':'waiting');
+      expect(service.status.retryable).toBe(value!=='needs_attention');
+    }
+    expect(calls).toBe(3);
+  } finally {sql.close();}
+});

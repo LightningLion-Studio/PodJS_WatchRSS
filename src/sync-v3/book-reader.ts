@@ -41,7 +41,7 @@ export class WatchV3Books {
   private legacyTail: Promise<unknown> = Promise.resolve();
   private library?: string;
   private shelfIndex?: {key: string; entries: Promise<Channel[]>};
-  private rssIndex?: {key: string; entries: Promise<Map<string, Map<string, string | null>>>};
+  private rssIndex?: {key: string; entries: ReturnType<WatchV3Books['indexRssBodies']>};
   private edits: Promise<unknown> = Promise.resolve();
   private readonly offlineQueue = new OfflineQueue(() => this.pauseOrResumePrefetch());
   private resumePrefetch = false;
@@ -280,7 +280,13 @@ export class WatchV3Books {
       entries.set(channel, !entries.has(channel) || entries.get(channel) === id ? id : null);
       result.set(url,entries);
     }
-    return result;
+    const channels = new Map<string,string>();
+    if (result.size) for await (const {envelope,payload} of this.runtime.store.businessRows('channel')) {
+      for (const raw of [payload.canonicalUrl,payload.url]) if (typeof raw === 'string' && raw) {
+        try { channels.set(canonicalRssUrl(raw,false),envelope.entityId); } catch { /* invalid legacy URL */ }
+      }
+    }
+    return {result,channels};
   }
 
   async rssManifest(link: string, source: string) {
@@ -292,11 +298,15 @@ export class WatchV3Books {
       this.rssIndex = {key,entries};
       void entries.catch(() => { if (this.rssIndex?.entries === entries) this.rssIndex = undefined; });
     }
-    const matches = (await this.rssIndex.entries).get(link);
+    const {result,channels} = await this.rssIndex.entries;
+    const matches = result.get(link);
     if (!matches) return;
     await this.check();
     let channel = '';
-    try { channel = await naturalId(this.runtime.context,'channel',canonicalRssUrl(source,false)); }
+    try {
+      const url = canonicalRssUrl(source,false);
+      channel = channels.get(url) ?? await naturalId(this.runtime.context,'channel',url);
+    }
     catch { /* Standalone articles use a null channel in Sync v3. */ }
     return (matches.has(channel) ? matches.get(channel) : matches.get('')) ?? undefined;
   }

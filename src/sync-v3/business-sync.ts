@@ -1,3 +1,4 @@
+import {adoptionNote,adoptionReading} from './adoption-note';
 import {hex} from '@podjs/framework/crypto';
 import type {ProjectionSql, Statement} from '@podjs/framework/sql-projection';
 import {bookInteracted, mergeBookReading, type BookReading} from '../books/protocol';
@@ -14,7 +15,7 @@ import {watchMaterializer} from '../sync-v2/materializer';
 import {noteUpsert, upsert} from '../sync-v2/note-rows';
 import {SqlBusinessSource} from '../sync-v2/source';
 import {appLogger} from '../logs/logger-facade';
-import {businessIntents, compactTombstone, overlayUnknown, maxHlc, parseHlcMs, type V2MetadataRow} from './business-model';
+import {ExistingNaturalIds, missingNaturalId, businessIntents, compactTombstone, overlayUnknown, maxHlc, parseHlcMs, type V2MetadataRow} from './business-model';
 import {canonical, cidPattern, naturalId, randomOp, utf8, type Context, type EntityType} from './crypto';
 import {classifyPublishError, type ConflictOptions, type Intent, type Payload} from './engine';
 import {SyncV3Error, type Status, type SyncV3Http} from './http';
@@ -49,10 +50,14 @@ const S_DO = ') DO UPDATE SET ';
 const bookmarkProjectionKey = (p: Payload, starred: boolean, clock: number) =>
   canonical([str(p.url), starred, !!p.readLater, clock]);
 const bookmarkPayload = (local: Payload, prior?: Payload): Payload => prior ? {...local,
+  url:local.url || prior.url || '',title:local.title || prior.title || '',
+  publishedAtMs:local.publishedAtMs || prior.publishedAtMs || 0,
   highlights:prior.highlights ?? [],deletedHighlightIds:prior.deletedHighlightIds ?? [],
   bodyManifestCid:prior.bodyManifestCid ?? null} : local;
 
 const captureDeferrableErrors = new Set([
+  'book_body_missing',
+  'book_progress_missing',
   'cloud_note_assets_unavailable',
   'cloud_note_asset_missing',
   'client_note_body_too_large',
@@ -61,6 +66,8 @@ const captureDeferrableErrors = new Set([
   'client_state_limit',
 ]);
 const projectionDeferrableErrors = new Set([
+  'legacy_asset_unavailable',
+  'natural_id_unavailable',
   'client_note_body_unavailable',
   'client_chunk_corrupt',
   'client_key_unavailable',
@@ -71,7 +78,7 @@ const projectionDeferrableErrors = new Set([
 const isCaptureDeferrableError = (error: unknown) => {
   if (error instanceof Error && (error.message === 'choice_stale' || error.message === 'library_changed')) return false;
   if (error instanceof Error && captureDeferrableErrors.has(error.message)) return true;
-  return classifyPublishError(error) === 'poison';
+  return classifyPublishError(error) !== 'batch_retryable';
 };
 const missingBlob = (error: unknown) => error instanceof SyncV3Error &&
   (error.status === 404 || error.code === 'blob_missing');
@@ -96,7 +103,8 @@ export class WatchV3Business {
   constructor(private readonly db: ProjectionSql, private readonly st: WatchSyncV3Store,
     private readonly cx: Context, private readonly ap: SyncV3Http, private readonly md: Metadata,
     private readonly ss: Status, private readonly dv: string,
-    private readonly vp?: () => AsyncIterable<V2MetadataRow>) {
+    private readonly vp?: () => AsyncIterable<V2MetadataRow>,
+    private readonly legacyAsset?: (carrier:string,id:string,size:number)=>Promise<Uint8Array>) {
     this.l = ss.libraryId!;
     if (ss.blobTransport) ap.setBlobTransport(ss.blobTransport);
   }
@@ -170,7 +178,7 @@ export class WatchV3Business {
     const p = intent.payload, refs = new Set(bodyRefs), legacy = new Set<string>();
     if (p.deleted) return {};
     const add = async (id: unknown, kind: BlobKind) => {
-      if (typeof id !== 'string') return;
+      if (typeof id !== 'string' || refs.has(id)) return;
       const {manifest} = await openManifest(this.cx,await this.ap.blob(id,undefined,this.l),id,kind);
       refs.add(id);
       for (const segment of manifest.segments) refs.add(segment.cid);
@@ -201,7 +209,11 @@ export class WatchV3Business {
     await installBusinessRevision(this.db);
     const basis = await businessRevision(this.db), previous = await this.st.adoption();
     const adopting = previous?.libraryId !== this.l;
-    if (!adopting && sameBusinessRevision(basis,previous)) return basis;
+    const deferred = (await this.st.deferredEntities('capture')).filter(row=>row.libraryId===this.l);
+    const repairScan = !await this.st.integrityScanned(this.l);
+    const retryOnly = !adopting && !repairScan && sameBusinessRevision(basis,previous);
+    if (retryOnly && !deferred.length) return basis;
+    const retryNatural = deferred.some(row=>row.entityId===missingNaturalId);
     const dirty = new Set<string>();
     let after = !adopting && previous?.epoch === basis.epoch ? previous.revision : '0';
     for (;;) {
@@ -212,11 +224,11 @@ export class WatchV3Business {
       for (const row of await this.db.query('SELECT table_name,locator FROM syncv2_dirty WHERE revision=CAST(? AS INTEGER)',[after]))
         dirty.add(row.table_name+':'+row.locator);
     }
-    const localDirty = new Set<string>();
+    const localDirty = new Set(deferred.map(row=>row.entityId));
     const bridge = this;
     async function* local() {
       const pending = new Map<string,V2MetadataRow>();
-      if (adopting && bridge.vp) for await (const row of bridge.vp())
+      if ((adopting || repairScan || deferred.length) && bridge.vp) for await (const row of bridge.vp())
         pending.set(row.kind+'\n'+row.id,row);
       for await (const row of bridge.lr(dirty)) {
         const key = row.kind+'\n'+row.id, saved = pending.get(key);
@@ -224,24 +236,45 @@ export class WatchV3Business {
         if (row.dirty || saved) localDirty.add(row.id);
         const at = (v:Payload) => Math.max(num(v.updatedAt),num(v.deletedAt),num(v.readingPositionChangedAt),
           num(v.favoriteChangedAt),num(v.watchLaterChangedAt),num(v.deletionClock));
-        yield saved && at(saved.value) > at(row.value) ? saved : row;
+        yield saved && row.kind==='note' ? adoptionNote(row,saved) :
+          saved && ['article','rss-state','book-reading'].includes(row.kind) ? adoptionReading(row,saved) :
+          saved && at(saved.value) > at(row.value) ? saved : row;
       }
       for (const row of pending.values()) { localDirty.add(row.id); yield row; }
     }
+    const known = new ExistingNaturalIds(), unresolved = new Set<EntityType>();
+    for await (const row of this.st.rssIntents()) {
+      if (row.entityType === 'channel') known.channel(row.entityId,row.payload);
+      else known.bookmark(row.entityId,row.payload);
+    }
+    for await (const row of this.st.businessRows('channel')) known.channel(row.envelope.entityId,row.payload);
+    for await (const row of this.st.businessRows('bookmark')) known.bookmark(row.envelope.entityId,row.payload);
     let bookmarkProjections: Map<string, Row | null> | undefined;
     for await (const intent of businessIntents(this.cx,this.dv,local(),false,undefined,async record => {
+      if (record.entityId === missingNaturalId) unresolved.add(record.entityType);
       await this.st.deferEntity('capture',this.l,record.entityType,record.entityId,record.versionKey,record.reason);
       appLogger.w('sync-v3-business',`capture deferred kind=${record.entityType} id=${record.entityId} reason=${record.reason}`);
+    },known,async id=>{
+      const owner=await this.st.project('book',id);
+      return owner && !owner.envelope.deleted ? num(owner.payload.chapterCount) : undefined;
     })) {
+      if (retryOnly && !deferred.some(row=>row.entityId===intent.entityId && row.entityType===intent.entityType) &&
+          !(retryNatural && ['channel','bookmark','channel_cursor'].includes(intent.entityType))) continue;
       const p = intent.payload;
       // The native phone-imports container marks every article independent
       // and can derive a different article ID from the original bookmark.
       // Match the projected save registers before treating it as a Watch edit.
       if (!adopting && previous?.epoch === basis.epoch && intent.entityType === 'bookmark' &&
-          p.independent && !p.deleted && !localDirty.has(str(p.articleId)) && p.url) {
+          p.independent && !p.deleted && p.url) {
         bookmarkProjections ??= await this.bookmarkProjections();
         const projection = bookmarkProjections.get(bookmarkProjectionKey(p, !!p.starred, num(p.savedAtMs)));
-        if (projection) {
+        if (projection && !projection.payload.channelId && intent.localReadAt &&
+            intent.localReadAt > millis(projection.payload.updatedHlc ?? projection.envelope.hlc)) {
+          // A standalone phone save may use an ID different from the local
+          // link hash. Change only its read flag and preserve its save flags.
+          intent.entityId = projection.envelope.entityId;
+          intent.payload = {...projection.payload,read:p.read,updatedHlc:p.updatedHlc};
+        } else if (projection && !localDirty.has(str(p.articleId))) {
           const prior = projection.envelope.entityId === intent.entityId ? projection : undefined;
           const pending = await this.st.intent('bookmark',intent.entityId);
           if (pending?.expectedVersion === (prior?.envelope.revision ?? '0') &&
@@ -257,12 +290,14 @@ export class WatchV3Business {
         await this.st.clearDeferredEntity('capture',intent.entityType,intent.entityId);
       } catch (error) {
         if (!isCaptureDeferrableError(error)) throw error;
-        const reason = error instanceof Error ? error.message : String(error);
+        const reason = classifyPublishError(error)==='quota_exceeded' ? 'quota_exceeded' : error instanceof Error ? error.message : String(error);
         await this.st.deferEntity('capture',this.l,intent.entityType,intent.entityId,versionKey,reason);
         appLogger.w('sync-v3-business',`capture deferred kind=${intent.entityType} id=${intent.entityId} reason=${reason}`);
       }
     }
-    await this.st.markAdopted(this.l,basis);
+    for (const kind of ['channel','bookmark'] as const) if (!unresolved.has(kind))
+      await this.st.clearDeferredEntity('capture',kind,missingNaturalId);
+    await this.st.markAdopted(this.l,basis,true);
     return basis;
   }
 
@@ -285,15 +320,33 @@ export class WatchV3Business {
     // A queued HLC includes clock calibration and can be ahead of a newer editor save.
     const edited = kind === 'note' && changed && pending && !pending.payload.deleted &&
       num(p.updatedAt) > num(pending.payload.updatedAt);
-    if (pending ? !edited && pending.hlc >= hlc : await this.st.hasIntent(kind,id)) return;
+    const saveEdited = kind === 'bookmark' && pending && !pending.payload.deleted &&
+      num(p.savedAtMs) > num(pending.payload.savedAtMs);
+    const enrich = kind === 'bookmark' && prior && !prior.deleted && !p.deleted && !prior.url && !!p.url;
+    const readEdited = kind === 'bookmark' && !p.channelId && prior && !prior.deleted && !p.deleted &&
+      !!prior.read !== !!p.read && num(local.localReadAt) > (pending?.localReadAt ?? millis(prior.updatedHlc ?? remote?.envelope.hlc));
+    if (pending && !edited && !saveEdited && !enrich && !readEdited && pending.hlc >= hlc) return;
+    if (!pending && await this.st.hasIntent(kind,id)) {
+      // Legacy references are scoped to the previous library. Repack only
+      // from matching local plaintext, never reuse the old carrier.
+      const blocked=await this.st.blockedIntent(kind,id);
+      if (!blocked || kind!=='note' || blocked.payload.contentSha256!==p.contentSha256 || p.deleted) return;
+    }
+    // An expired cursor may have removed an already-applied clean entity.
+    // An unrelated edit must not resurrect it from business tables.
+    if (!prior && !changed && !adopting && await this.st.previouslyApplied(this.l,kind,id)) return;
     if (p.deleted && !prior) return;
     let next: Intent = {...local, expectedVersion: pending?.expectedVersion ?? remote?.envelope.revision ?? '0'};
     switch (kind) {
       case 'note': {
+        if (prior && p.conflictOfNoteId && (prior.deleted || prior.contentSha256!==p.contentSha256)) return;
         const summary = !p.deleted && !p.markdown && cidPattern.test(str(p.contentHash)) && p.contentHash !== p.contentSha256;
         const sameContent = summary ? prior?.contentSha256 === p.contentHash : prior?.contentSha256 === p.contentSha256 ||
           typeof prior?.markdown === 'string' && prior.markdown === p.markdown;
-        if (prior && sameContent && prior.title === p.title && (prior.folderId ?? null) === p.folderId &&
+        const known = Array.isArray(prior?.attachments) ? prior.attachments as Payload[] : [];
+        const repair = sameContent && !summary && !p.deleted && !prior?.deleted &&
+          [...noteAssetKeys(str(p.markdown))].some(key=>!known.some(a=>a.assetId===key && (a.manifestCid || a.legacyCarrierId)));
+        if (!repair && prior && sameContent && prior.title === p.title && (prior.folderId ?? null) === p.folderId &&
             !!prior.pinned === p.pinned && !!prior.deleted === p.deleted) return;
         // A summary carries the authenticated hash, never an empty local edit.
         // Pin/move changes must retain the remote body and attachment references.
@@ -305,16 +358,21 @@ export class WatchV3Business {
           break;
         }
         const differsFromBase = p.baseContentHash !== p.contentHash;
-        if (prior && remote && !remote.envelope.deleted && !changed && !differsFromBase && hlc <= remote.envelope.hlc) return;
+        if (!repair && !p.deleted && prior && remote && !remote.envelope.deleted && !changed && !differsFromBase && hlc <= remote.envelope.hlc) return;
         const base = pending?.baseContentHash || str(p.baseContentHash);
         if (base && !p.deleted) next.baseContentHash = base;
+        if (remote && !pending && !!p.deleted!==!!remote.envelope.deleted) {
+          if (remote.envelope.deleted && !changed && !differsFromBase) return;
+          if (remote.envelope.deleted || !base || base!==remote.payload.contentSha256)
+            next.expectedVersion='0';
+        }
         const pulled = remote && !remote.envelope.deleted && !p.deleted && !sameContent;
         if (pulled && next.expectedVersion === remote.envelope.revision &&
             (!base || base !== remote.payload.contentSha256)) next.expectedVersion = '0';
-        const known = Array.isArray(prior?.attachments) ? prior.attachments as Payload[] : [];
+
         const attachments: Payload[] = [], attachmentRefs: string[] = [];
         for (const key of p.deleted ? [] : noteAssetKeys(str(p.markdown))) {
-          const existing = known.find(asset=>asset.assetId===key);
+          const existing = known.find(asset=>asset.assetId===key && (asset.manifestCid || asset.legacyCarrierId));
           if (existing) { attachments.push(existing); continue; }
           if (!this.md.cloudNoteAsset) throw Error('cloud_note_assets_unavailable');
           let bytes: Uint8Array;
@@ -333,6 +391,9 @@ export class WatchV3Business {
         if (p.deleted) break;
         next = await stageNoteBody(this.cx,this.ap,this.l,this.ss.activeKeyVersion,{...next,
           payload:{...prior,...p,createdAtMs:num(p.createdAt),updatedAtMs:num(p.updatedAt),deletedAtMs:num(p.deletedAt),attachments}});
+        if (repair && prior && remote && !pending && hlc<=remote.envelope.hlc) {
+          next.payload=noteWithMetadata(next.payload,prior);
+        }
         if (!adopting && pulled && base && base === remote.payload.contentSha256 && !await this.st.businessApplied(this.l,remote))
           next.payload = noteWithMetadata(next.payload,remote.payload);
         next = {...next,...await this.rf(next,[...(next.referencedCids ?? []),...attachmentRefs])};
@@ -350,9 +411,16 @@ export class WatchV3Business {
         next.payload = {...prior,...p,updatedAtMs:num(p.updatedAt),deletedAtMs:num(p.deletedAt)};
         break;
       case 'bookmark':
-        if (prior && ['starred','readLater','independent','deleted'].every(key=>!!prior[key]===!!p[key])) return;
-        if (prior && str(prior.updatedHlc) >= str(p.updatedHlc)) return;
-        next.payload = bookmarkPayload(p,prior);
+        if (prior && (!saveEdited && millis(prior.updatedHlc ?? remote?.envelope.hlc) >= num(p.savedAtMs) ||
+            ['starred','readLater','independent','deleted'].every(key=>!!prior[key]===!!p[key]))) {
+          if (!enrich && !readEdited) return;
+          next.payload = {...prior,...(readEdited ? {read:p.read} : {}),
+            ...(enrich ? {url:p.url,title:prior.title || p.title,articleId:p.articleId,
+              publishedAtMs:prior.publishedAtMs || p.publishedAtMs} : {})};
+        } else {
+          next.payload = bookmarkPayload(p,prior);
+          if (prior && !p.channelId && !readEdited && typeof prior.read === 'boolean') next.payload.read = prior.read;
+        }
         next = {...next,...await this.rf(next)};
         break;
       case 'channel_cursor':
@@ -373,7 +441,7 @@ export class WatchV3Business {
         }
         break;
       case 'book':
-        if (!prior && !p.deleted && !p.legacyBody && !p.bodyManifestCid) return;
+        if (!prior && !p.deleted && !p.legacyBody && !p.bodyManifestCid) throw Error('book_body_missing');
         if (prior && p.title === prior.title && !!p.deleted === !!prior.deleted) return;
         if (prior && !changed && hlc <= (remote?.envelope.hlc ?? '')) return;
         next.payload = prior ? {...prior,title:p.title ?? prior.title,deleted:!!p.deleted,updatedAtMs:millis(hlc)} : p;
@@ -385,7 +453,8 @@ export class WatchV3Business {
           next.hlc = maxHlc(local.hlc, pending?.hlc ?? remote?.envelope.hlc ?? '');
         } else {
           const owner = await this.st.project('book', id);
-          if (!owner || owner.envelope.deleted) return;
+          if (!owner) throw Error('book_progress_missing');
+          if (owner.envelope.deleted) return;
         }
         break;
     }
@@ -403,9 +472,12 @@ export class WatchV3Business {
   }
 
   async project(basis: BusinessRevision) {
+    const blocked = new Set((await this.st.deferredEntities('capture')).filter(record =>
+      record.libraryId === this.l && (record.reason === 'natural_id_unavailable' || record.reason === 'rss_source_missing')).map(record=>record.entityType));
+    if (blocked.has('channel')) { blocked.add('channel_cursor'); blocked.add('bookmark'); }
     for (const kind of kinds) for await (const row of this.st.businessRows(kind)) {
       const {entityId:id,lastSeq:seq} = row.envelope;
-      if (await this.st.hasIntent(kind,id)) continue;
+      if (blocked.has(kind) || await this.st.hasIntent(kind,id) || await this.st.protectsLocal(this.l,kind,id)) continue;
       const reapply = kind === 'channel_cursor' || kind === 'bookmark';
       if (!reapply && await this.st.businessApplied(this.l,row)) continue;
       if (await this.st.isEntityDeferred('project',this.l,kind,id,seq)) continue;
@@ -419,7 +491,10 @@ export class WatchV3Business {
         await this.st.clearDeferredEntity('project',kind,id);
       } catch (error) {
         // A missing blob can become available without a new entity revision.
-        if (kind === 'note' && missingBlob(error)) continue;
+        if (kind === 'note' && missingBlob(error)) {
+          await this.st.deferEntity('project',this.l,kind,id,seq,'blob_missing');
+          continue;
+        }
         if (!isProjectionDeferrableError(error)) throw error;
         const reason = error instanceof Error ? error.message : String(error);
         await this.st.deferEntity('project',this.l,kind,id,seq,reason);
@@ -478,9 +553,19 @@ export class WatchV3Business {
         ...noteUpsert({...metadata,markdown,plainText:phoneNotePlainText(markdown),
           contentHash,baseContentHash:contentHash,baseMarkdown:markdown}),
       ];
-      if (this.md.mergeCloudNoteAsset) for (const asset of (p.attachments ?? []) as Payload[]) {
-        if (typeof asset.manifestCid !== 'string' || !noteAssetKeys(markdown).has(str(asset.assetId))) continue;
-        await this.md.mergeCloudNoteAsset(str(asset.assetId),await readNoteBlob(this.cx,this.ap,this.l,asset.manifestCid,'attachment',asset.bytes));
+      for (const key of noteAssetKeys(markdown)) {
+        const asset = ((p.attachments ?? []) as Payload[]).find(a=>a.assetId===key);
+        if (!asset || !(asset.manifestCid || asset.legacyCarrierId)) {
+          // Missing remotely: retry capture when this device gets the bytes.
+          await this.st.deferEntity('capture',this.l,'note',id,contentHash,'cloud_note_asset_missing');
+          throw Error('legacy_asset_unavailable');
+        }
+        if (!this.md.mergeCloudNoteAsset) throw Error('legacy_asset_unavailable');
+        if (typeof asset.manifestCid === 'string' && asset.manifestCid) {
+          await this.md.mergeCloudNoteAsset(key,await readNoteBlob(this.cx,this.ap,this.l,asset.manifestCid,'attachment',asset.bytes));
+        } else if (typeof asset.legacyCarrierId==='string' && this.legacyAsset) {
+          await this.md.mergeCloudNoteAsset(key,await this.legacyAsset(asset.legacyCarrierId,key,num(asset.bytes)));
+        } else throw Error('legacy_asset_unavailable');
       }
     } else if (kind === 'folder') {
       if (deleted && !p.name) {
@@ -557,6 +642,14 @@ export class WatchV3Business {
     }
     if (localId === undefined) return;
     const clock = millis(p.updatedHlc ?? row.envelope.hlc);
+    if (!deleted && !p.channelId && typeof p.read === 'boolean' && clock > 0) {
+      const [local] = await this.db.query('SELECT changed_at FROM '+S_READ+' WHERE article_id=?',[localId]);
+      if (!local || num(local.changed_at) < clock) yield [
+        {sql:S_UPD_ART+'is_read=? WHERE id=? AND is_read!=?',params:[+p.read,localId,+p.read]},
+        {sql:S_INS+S_READ+"(article_id,progress,changed_at,position_bytes,position_hash) SELECT id,reading_progress,?,0,'' FROM articles WHERE id=?"+S_OC+'article_id'+S_DO+'changed_at=excluded.changed_at',
+          params:[clock,localId]},
+      ];
+    }
     for (const [type,flag] of [['favorite','starred'],['watchLater','readLater']] as const) {
       const saved = !deleted && Boolean(p[flag] || (type === 'favorite' && p.independent));
       if (!saved && !(await this.db.query(`SELECT 1 FROM ${S_SAVED} WHERE article_id=? AND save_type=?`,[localId,type])).length) continue;

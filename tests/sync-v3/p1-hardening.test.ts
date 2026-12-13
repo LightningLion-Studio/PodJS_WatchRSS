@@ -590,3 +590,331 @@ test('foreground v3 notifies once for committed memos when a later record aborts
     expect(seen).toEqual([2,3]);
   } finally { sql.close(); }
 });
+
+test('v3 adoption keeps missing-asset edits over a remote projection and retries when only the file returns', async () => {
+  const {sql, db} = await initBusinessDb();
+  try {
+    const store = new WatchSyncV3Store(db, 'asset-retry', cipher, async () => new Uint8Array());
+    const id = 'offline-note', markdown = '![img](assets/offline.png)';
+    sql.run("INSERT INTO memo_notes(note_id,folder_id,title,markdown,plain_text,content_hash,base_content_hash,base_markdown,pinned,created_at,updated_at,modified_by,deleted,deleted_at) VALUES(?,NULL,?,?,?,?,?,?,1,1000,2000,'watch',0,0)",
+      [id,'offline',markdown,'','local','remote','old']);
+    const remote: Projection = {
+      envelope: {entityType:'note',entityId:id,revision:'1',lastSeq:'1',hlc:watchHlc(1000,'phone'),deleted:false,opId:'remote',keyVersion:1,salt:'',ciphertext:'',nonce:''},
+      payload: {noteId:id,title:'old',markdown:'old',contentSha256:'remote',attachments:[]},
+    };
+    await store.apply(libId,'1',[remote]);
+    let missing = true;
+    const api = {
+      async checkBlobs(_library:string, ids:string[]) {return {present:ids,missing:[]};},
+    } as unknown as SyncV3Http;
+    const business = new WatchV3Business(db,store,ctx,api,{
+      cloudRestoreMetadata: async () => ({articles:[],next:undefined}),
+      async cloudNoteAsset() { if (missing) throw Error('missing'); return utf8('image'); },
+    },baseStatus,'watch');
+    const basis = await business.capture();
+    await business.project(basis);
+    expect(sql.query('SELECT markdown,pinned FROM memo_notes').get()).toEqual({markdown,pinned:1});
+    expect(await store.businessApplied(libId,remote)).toBe(false);
+    expect(await store.incompleteWork(libId)).toMatchObject({deferred:1});
+    missing = false;
+    await business.capture();
+    const intents = await store.pending();
+    expect(intents.map(row=>row.entityId)).toEqual([id]);
+    expect(intents[0]!.payload.attachments).toHaveLength(1);
+    expect(await store.incompleteWork(libId)).toMatchObject({pending:1,deferred:0});
+    await business.capture();
+    expect(await store.pending()).toEqual(intents);
+  } finally { sql.close(); }
+});
+
+test('K7 SQLite: recover a journal-only RSS save after legacy adoption, missing root and cold retry', async () => {
+  const {bindNaturalIdKey} = await import('../../src/sync-v3/crypto');
+  const {sql, db} = await initBusinessDb();
+  try {
+    const accountId = '11111111-2222-4333-8444-555555555555';
+    const status = {...baseStatus,accountId,activeKeyVersion:4,naturalIdKeyVersion:3};
+    const url = 'https://example.org/feed';
+    const open = () => new WatchSyncV3Store(db,'k7',cipher,async()=>new Uint8Array());
+    const first = open();
+    await first.apply(libId,'1',[]);
+    await first.markAdopted(libId,await businessRevision(db as any));
+    let scans = 0;
+    const journal = async function* (): AsyncGenerator<V2MetadataRow> {
+      scans++;
+      yield {kind:'source',id:url,value:{url},deleted:false};
+      yield {kind:'article',id:'cached',value:{rssSourceUrl:url,favoriteSaved:true,favoriteChangedAt:10},deleted:false};
+    };
+    async function capture(verified?:number) {
+      const ctx = context(crypto,accountId,async v=>v>=3?new Uint8Array(32).fill(v):undefined);
+      bindNaturalIdKey(ctx,status,verified);
+      const store = open();
+      const business = new WatchV3Business(db,store,ctx,{} as SyncV3Http,
+        {cloudRestoreMetadata:async()=>({articles:[],next:undefined})},status,'watch',journal);
+      await business.capture();
+      return store;
+    }
+    const blocked = await capture();
+    expect(await blocked.incompleteWork(libId)).toMatchObject({pending:0,deferred:1});
+    const restored = await capture(3);
+    expect(await restored.incompleteWork(libId)).toMatchObject({pending:2,deferred:0});
+    const pending = await restored.pending();
+    expect(pending.map(i=>i.entityId).sort()).toEqual(['4498dd6394d01bc88eb86d7f19e4bd48','bb2ff1b1866477ba8188ff79c5e4f938']);
+    expect(await (await capture(3)).pending()).toEqual(pending);
+    expect(scans).toBe(2);
+  } finally { sql.close(); }
+});
+
+test('adoption keeps journal branches with equal or newer timestamps, summaries and deletes', async () => {
+  const {migrationConflictId} = await import('../../src/sync-v3/note-conflict-id');
+  const {adoptionNote} = await import('../../src/sync-v3/adoption-note');
+  const branch = '第一行\n第二行🌿', id='n-1';
+  const copyId='619e12b440f0d0523a0e95812420cd942eadb8754443547ac26f58bb8c670aec';
+  expect(migrationConflictId(id,branch)).toBe(copyId);
+  const note = (markdown:string,updatedAt:number,deleted=false):V2MetadataRow =>
+    ({kind:'note',id,value:{noteId:id,markdown,baseContentHash:'base',updatedAt,deleted},deleted});
+  async function collect(row:V2MetadataRow) {
+    const results = [];
+    for await (const intent of businessIntents(ctx,'watch',(async function*(){yield row;})(),false)) results.push(intent);
+    return results;
+  }
+  for (const ts of [100,101]) {
+    const saved=note(branch,ts), local=note('local',100);
+    const main=adoptionNote(local,saved);
+    const rows=await collect(main);
+    expect(rows.map(r=>r.entityId)).toEqual([id,copyId]);
+    expect(rows[1]!.payload).toMatchObject({conflictOfNoteId:id,markdown:branch,deleted:false});
+    expect((await collect(adoptionNote(note('',100,true),saved))).map(r=>r.entityId)).toEqual([id,copyId]);
+    const summary=note('',200);
+    summary.value.contentHash='2'.repeat(64);
+    expect(adoptionNote(summary,saved).value.markdown).toBe(branch);
+    expect(await collect(adoptionNote(main,saved))).toEqual(rows);
+  }
+});
+
+test('unchanged migrated note repairs absent attachment after file-only recovery and accounts for quota', async () => {
+  const {sha256Hex} = await import('@podjs/framework/crypto');
+  const {sql,db} = await initBusinessDb();
+  try {
+    const store = new WatchSyncV3Store(db,'repair',cipher,async()=>new Uint8Array());
+    const id='same', markdown='![image](assets/key.png)', hash=sha256Hex(utf8(markdown));
+    sql.run("INSERT INTO memo_notes(note_id,folder_id,title,markdown,plain_text,content_hash,base_content_hash,base_markdown,pinned,created_at,updated_at,modified_by,deleted,deleted_at) VALUES(?,NULL,?,?,?,?,?,?,0,1000,2000,'watch',0,0)",[id,'same',markdown,'',hash,hash,markdown]);
+    const remote:Projection = {
+      envelope:{entityType:'note',entityId:id,revision:'5',lastSeq:'5',hlc:watchHlc(2000,'phone'),deleted:false,opId:'remote',keyVersion:1,salt:'',ciphertext:'',nonce:''},
+      payload:{noteId:id,title:'same',folderId:null,pinned:false,deleted:false,markdown,contentSha256:hash,attachments:[]},
+    };
+    await store.apply(libId,'5',[remote]);
+    await installBusinessRevision(db as any);
+    await store.markAdopted(libId,await businessRevision(db as any));
+    const api = {async checkBlobs(){return {missing:[]};}} as unknown as SyncV3Http;
+    let available = false;
+    const business = new WatchV3Business(db,store,ctx,api,{
+      async cloudRestoreMetadata(){return {articles:[],next:undefined};},
+      async cloudNoteAsset(){if(!available)throw Error('missing');return utf8('raw');},
+    },baseStatus,'watch');
+    await business.capture();
+    expect(await store.incompleteWork(libId)).toMatchObject({deferred:1});
+    available=true;
+    await business.capture();
+    const pending=await store.pending();
+    expect(pending).toHaveLength(1);
+    expect(pending[0]!.payload.attachments).toHaveLength(1);
+    expect(pending[0]!.expectedVersion).toBe('5');
+    await store.deferQuotaRejected(pending);
+    expect(await store.incompleteWork(libId)).toMatchObject({quota:1,pending:1,deferred:0});
+  } finally {sql.close();}
+});
+
+test('K7 SQLite: an old queued hash-only save keeps its ID as article metadata and a newer edit arrive',async()=>{
+  const {sql,db}=await initBusinessDb();
+  try {
+    const store=new WatchSyncV3Store(db,'k7pending',cipher,async()=>new Uint8Array());
+    await store.apply(libId,'1',[]);
+    const url='https://example.org/feed', channelId='legacy-channel';
+    const itemId=Buffer.from(await crypto.sha256(utf8('cached'))).toString('hex');
+    const hlc=watchHlc(9999,'watch');
+    await store.queue({entityType:'channel',entityId:channelId,expectedVersion:'0',hlc,payload:{canonicalUrl:url,channelId}});
+    await store.queue({entityType:'bookmark',entityId:'legacy-save',expectedVersion:'0',hlc,payload:{
+      channelId,bookmarkId:'legacy-save',itemId,articleId:itemId,updatedHlc:hlc,savedAtMs:10,starred:true}});
+    const journal=async function*():AsyncGenerator<V2MetadataRow>{
+      yield {kind:'source',id:url,value:{url},deleted:false};
+      yield {kind:'article',id:'cached',value:{rssSourceUrl:url,url:'https://example.org/article',
+        favoriteSaved:true,favoriteChangedAt:10,watchLaterSaved:true,watchLaterChangedAt:20},deleted:false};
+    };
+    const business=new WatchV3Business(db,store,ctx,{} as SyncV3Http,
+      {cloudRestoreMetadata:async()=>({articles:[],next:undefined})},baseStatus,'watch',journal);
+    await business.capture();
+    expect((await store.pending()).map(i=>i.entityId).sort()).toEqual([channelId,'legacy-save']);
+    expect((await store.intent('bookmark','legacy-save'))?.payload).toMatchObject({
+      articleId:'cached',itemId,readLater:true,starred:true,url:'https://example.org/article'});
+  }finally{sql.close();}
+});
+
+test('legacy image: verify encrypted carrier, retry missing writer and repair old receipt exactly once', async () => {
+  const {restoreLegacyAsset}=await import('../../src/sync-v3/legacy-asset');
+  const {prepareCarrier,bodyObjectName,carrierBodyRevision}=await import('../../src/sync-v2/body-channel-codec');
+  const {sha256Hex}=await import('@podjs/framework/crypto');
+  const scope={repoId:'0'.repeat(32),libraryEpoch:'1',contentGeneration:'1'};
+  const signer={async sign(){return new Uint8Array(64).fill(1);},async verify(){return false;},async signingKey(){return new Uint8Array();}};
+  const {crypto:snapshotCrypto}=await import('../cloud/k2-crypto');
+  const logicalId='demo.png', raw=utf8('image payload'), entityKey='c'.repeat(64);
+  const binding={kind:'asset' as const,logicalId,entityKey,bodyRevision:carrierBodyRevision('asset',entityKey,sha256Hex(raw))};
+  const {descriptor,objects}=await prepareCarrier({crypto:snapshotCrypto,signer,alias:'key',authorDeviceId:'a'.repeat(32),scope,
+    anchor:{commitOid:'commit:sha256:'+'a'.repeat(64),revision:'1',rollbackGeneration:'0'},
+    binding,key:accountKeyV1.slice(),keyVersion:1,objects:[{name:bodyObjectName('asset',logicalId),bytes:raw,compress:false}]});
+  const http={
+    async legacyDescriptor(){return descriptor.body;},
+    async legacyObject(_carrier:string,digest:string){return objects.get(digest)!;},
+  };
+  const reader=(carrier:string,id:string,bytes:number)=>restoreLegacyAsset(ctx,snapshotCrypto,http,libId,carrier,id,bytes);
+  const carrier=descriptor.body.carrierId;
+  expect(await reader(carrier,logicalId,raw.length)).toEqual(raw);
+  await expect(reader(carrier,'wrong.png',raw.length)).rejects.toThrow('client_chunk_corrupt');
+  const {sql,db}=await initBusinessDb();
+  try {
+    const store=new WatchSyncV3Store(db,'seen',cipher,async()=>new Uint8Array());
+    const id='legacy', markdown='![image](assets/demo.png)';
+    const remote:Projection={
+      envelope:{entityType:'note',entityId:id,revision:'5',lastSeq:'5',hlc:watchHlc(2000,'phone'),deleted:false,opId:'remote',keyVersion:1,salt:'',ciphertext:'',nonce:''},
+      payload:{noteId:id,title:'legacy',markdown,contentSha256:sha256Hex(utf8(markdown)),
+        attachments:[{assetId:logicalId,legacyCarrierId:carrier,manifestCid:null,bytes:raw.length}]},
+    };
+    await store.apply(libId,'5',[remote]);
+    sql.run("INSERT INTO sync3_watch_receipts VALUES(?,?,'note',?,'5')",['seen',libId,id]);
+    expect(await store.businessApplied(libId,remote)).toBe(false);
+    const writes:Uint8Array[]=[];
+    const open=(writer:boolean)=>new WatchV3Business(db,store,ctx,{} as SyncV3Http,{
+      async cloudRestoreMetadata(){return {articles:[],next:undefined};},
+      ...(writer ? {async mergeCloudNoteAsset(_key:string,bytes:Uint8Array){writes.push(bytes);return 1;}}:{}),
+    },baseStatus,'watch',undefined,reader);
+    const missing=open(false);
+    await missing.project(await missing.capture());
+    expect(await store.incompleteWork(libId)).toMatchObject({deferred:1});
+    expect(await store.businessApplied(libId,remote)).toBe(false);
+    for(const business of [open(true),open(true)])await business.project(await business.capture());
+    expect(writes).toEqual([raw]);
+    expect(await store.businessApplied(libId,remote)).toBe(true);
+    expect(await store.incompleteWork(libId)).toMatchObject({deferred:0});
+  } finally {sql.close();}
+});
+
+test('journal save, local unsave and chapter position advance independently',async()=>{
+  const {adoptionReading}=await import('../../src/sync-v3/adoption-note');
+  for(const kind of ['article','rss-state','book-reading'] as const){
+    const local={id:'entry',kind,deleted:false,value:{isRead:true,readingPositionChangedAt:200,readingProgress:.8,
+      favoriteSaved:false,favoriteChangedAt:1,watchLaterSaved:false,watchLaterChangedAt:50}};
+    const saved={...local,value:{readingPositionChangedAt:50,readingProgressMicros:200000,
+      favoriteSaved:true,favoriteChangedAt:100,watchLaterSaved:true,watchLaterChangedAt:30}};
+    const result=adoptionReading(local,saved);
+    expect(result.value).toMatchObject({favoriteSaved:true,isRead:true,readingProgress:.8,watchLaterSaved:false});
+    expect(result.value.readingProgressMicros).toBeUndefined();
+  }
+});
+
+test('chapter-only journal waits for authoritative book then publishes its position once',async()=>{
+  const {sql,db}=await initBusinessDb();
+  try {
+    const store=new WatchSyncV3Store(db,'chapter-only',cipher,async()=>new Uint8Array());
+    await store.apply(libId,'1',[]);
+    const id='9'.repeat(64);
+    const journal=async function*():AsyncGenerator<V2MetadataRow>{
+      yield {kind:'book-reading',id:id+'-2',deleted:false,value:{bookId:id,chapterIndex:2,
+        readingPositionChangedAt:100,readingProgress:.75,readingPositionBytes:345,isRead:false}};
+    };
+    const open=()=>new WatchV3Business(db,store,ctx,{} as SyncV3Http,
+      {cloudRestoreMetadata:async()=>({articles:[],next:undefined})},baseStatus,'watch',journal);
+    await open().capture();
+    expect(await store.incompleteWork(libId)).toMatchObject({pending:0,deferred:1});
+    await store.apply(libId,'2',[{
+      envelope:{entityType:'book',entityId:id,revision:'1',lastSeq:'2',hlc:watchHlc(1,'phone'),deleted:false,opId:'book',keyVersion:1,salt:'',ciphertext:'',nonce:''},
+      payload:{bookId:id,chapterCount:6},
+    }]);
+    await open().capture();
+    expect(await store.incompleteWork(libId)).toMatchObject({pending:1,deferred:0});
+    const pending=await store.pending();
+    expect(pending[0]!.payload).toMatchObject({currentOrdinal:2,currentOffsetBytes:345,currentProgressMicros:750000});
+    await open().capture();
+    expect(await store.pending()).toEqual(pending);
+  }finally{sql.close();}
+});
+
+test('offline delete is fenced against a different remote edit',async()=>{
+  const {sql,db}=await initBusinessDb();
+  try {
+    const store=new WatchSyncV3Store(db,'delete-edit',cipher,async()=>new Uint8Array());
+    const id='remote-edit';
+    const journal=async function*():AsyncGenerator<V2MetadataRow>{
+      yield {kind:'note',id,deleted:true,value:{noteId:id,deleted:true,deletedAt:500,baseContentHash:'base'}};
+    };
+    await store.apply(libId,'3',[{
+      envelope:{entityType:'note',entityId:id,revision:'3',lastSeq:'3',hlc:watchHlc(200,'phone'),deleted:false,opId:'note',keyVersion:1,salt:'',ciphertext:'',nonce:''},
+      payload:{noteId:id,contentSha256:'edited',markdown:'edited'},
+    }]);
+    const business=new WatchV3Business(db,store,ctx,{} as SyncV3Http,
+      {cloudRestoreMetadata:async()=>({articles:[],next:undefined})},baseStatus,'watch',journal);
+    await business.capture();
+    expect(await store.intent('note',id)).toMatchObject({expectedVersion:'0',payload:{deleted:true}});
+  }finally{sql.close();}
+});
+
+test('library replacement repacks a blocked note from matching local bytes without the previous carrier',async()=>{
+  const {sha256Hex}=await import('@podjs/framework/crypto');
+  const {sql,db}=await initBusinessDb();
+  try {
+    const store=new WatchSyncV3Store(db,'replacement',cipher,async()=>new Uint8Array());
+    const id='memo',markdown='![image](assets/returned.png)',hash=sha256Hex(utf8(markdown)),carrier='c'.repeat(32);
+    await store.queue({entityType:'note',entityId:id,hlc:watchHlc(100,'watch'),expectedVersion:'2',
+      legacyCarrierIds:[carrier],payload:{noteId:id,contentSha256:hash,attachments:[{assetId:'returned.png',legacyCarrierId:carrier}]}});
+    await store.invalidateLegacy();
+    await store.apply(libId,'1',[]);
+    expect(await store.pending()).toEqual([]);
+    expect(await store.incompleteWork(libId)).toMatchObject({pending:1});
+    const journal=async function*():AsyncGenerator<V2MetadataRow>{
+      yield {kind:'note',id,deleted:false,value:{noteId:id,markdown,contentHash:hash,updatedAt:100}};
+    };
+    const business=new WatchV3Business(db,store,ctx,{async checkBlobs(){return {missing:[]};}} as unknown as SyncV3Http,
+      {cloudRestoreMetadata:async()=>({articles:[],next:undefined}),cloudNoteAsset:async()=>utf8('restored')},baseStatus,'watch',journal);
+    await business.capture();
+    const pending=await store.pending();
+    expect(pending).toHaveLength(1);
+    expect(pending[0]!.expectedVersion).toBe('0');
+    expect(JSON.stringify(pending)).not.toContain(carrier);
+    expect(pending[0]!.payload.attachments).toMatchObject([{legacyCarrierId:null,assetId:'returned.png'}]);
+  }finally{sql.close();}
+});
+
+test('clean note omitted by a replacement snapshot is not reposted by an unrelated folder edit',async()=>{
+  const {sql,db}=await initBusinessDb();
+  try {
+    const store=new WatchSyncV3Store(db,'pruned',cipher,async()=>new Uint8Array());
+    const id='pruned-note';
+    const remote:Projection={
+      envelope:{entityType:'note',entityId:id,revision:'1',lastSeq:'1',hlc:watchHlc(1000,'phone'),deleted:false,opId:'note',keyVersion:1,salt:'',ciphertext:'',nonce:''},
+      payload:{noteId:id,markdown:'body',title:'title'},
+    };
+    await store.apply(libId,'1',[remote]);
+    const business=new WatchV3Business(db,store,ctx,{async checkBlobs(){return {missing:[]};}} as unknown as SyncV3Http,
+      {cloudRestoreMetadata:async()=>({articles:[],next:undefined})},baseStatus,'watch');
+    await business.project(await business.capture());
+    expect(await store.businessApplied(libId,remote)).toBe(true);
+    await store.stage(libId,'2',[],true);
+    await store.replace(libId,'2');
+    sql.run("INSERT INTO memo_folders(folder_id,name,sort_order,updated_at,modified_by,deleted,deleted_at) VALUES('f','new',0,100,'watch',0,0)");
+    await business.capture();
+    expect((await store.pending()).map(row=>row.entityId)).toEqual(['f']);
+  }finally{sql.close();}
+});
+
+test('old changes without a verified identity cannot be signed off as an empty journal',async()=>{
+  const {pendingV2Rows}=await import('../../src/sync-v3/v2-pending');
+  const scope=canonical({repoId:'0'.repeat(32),libraryEpoch:'1',contentGeneration:'1'});
+  const host=async<T>(method:string,args:Record<string,unknown>):Promise<T>=>{
+    if(method==='secure.get')return null as T;
+    if(method!=='sql.query')throw Error('unexpected write');
+    const sql=String(args.sql);
+    if(sql.includes('sqlite_master'))return [{name:'syncv2_control'},{name:'syncv2_change_log'}] as T;
+    if(sql.includes('FROM syncv2_control'))return [{scope}] as T;
+    if(sql.includes('SELECT 1 FROM syncv2_change_log'))return [{}] as T;
+    throw Error('unauthorized read');
+  };
+  await expect(pendingV2Rows(host,'https://test.invalid',libId,libId).next()).rejects.toThrow('identity_conflict');
+});

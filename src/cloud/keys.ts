@@ -28,6 +28,11 @@ export class WatchCloudKeyManager {
   }finally{for(const key of held.values())key.fill(0);}
  }
  async clear(userId:string){this.guard.require();this.verified.clear();this.verifiedUser='';this.trust=undefined;if(!this.secure.update)throw Error('client_upgrade_required');await this.secure.update({},[await this.prefix(userId),`watchrss.cloud.keys.${await this.host.sha256(utf8Encode(userId))}`]);}
+ verifiedFirstVersion(userId:string){
+  this.guard.require();
+  const first=this.trust?.keyCommitments.find(c=>c.rotationProof===null);
+  return first&&userId===this.verifiedUser&&this.verified.get(first.keyVersion)===first.commitment?first.keyVersion:undefined;
+ }
  async keyVersions(userId:string){this.guard.require();return (userId===this.verifiedUser?[...this.verified.keys()]:[]).sort((a,b)=>a-b);}
  async currentKeyVersion(userId:string){this.guard.require();return (await this.keyVersions(userId)).at(-1)??0;}
  async accountKey(userId:string,version?:number){this.guard.require();const v=version??await this.currentKeyVersion(userId),expected=this.verified.get(v);if(userId!==this.verifiedUser||!expected||!this.trust)return undefined;const raw=await this.secure.get(`${await this.prefix(userId)}${this.trust.libraryEpoch}.${v}`);if(!raw)return undefined;const key=base64ToBytes(raw);if(key.length!==32||await commit(this.crypto(),key,userId,this.trust.libraryEpoch,v)!==expected){key.fill(0);await this.clear(userId);throw Error('library_epoch_mismatch');}return key;}

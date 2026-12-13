@@ -106,14 +106,17 @@ export async function runSyncV2Background(context:BackgroundContext):Promise<Bac
    const cleanup:CloudHostRequest=(method,args)=>window.cleanup(()=>raw(method,args));
    progress.stage('compare');
    const v3=bootstrap.member.readable?createWatchSyncV3({host,guard,transport,account,deviceId,session,accountLease:true,
+    verifiedFirstVersion:()=>keys.verifiedFirstVersion(account.userId),
     key:version=>keys.accountKey(account.userId,version),
     business:{metadata:library,initialize:async()=>{await initialize();await initializeMemoSchema(db);}}}):undefined;
    // Background sync never provisions a new v3 library without the foreground sync3_v1 gate.
    const route=await v3?.route(false);
    if(route?.track==='fenced')return 'retry';
-   if(route?.track==='read_only'){await complete();return 'success';}
+   if(route?.track==='read_only')return 'failure';
    if(route?.track==='v3'){
     await withV3Changes(v3!.store,()=>v3!.sync(route.status),()=>cleanup('sql.notify',{topic:'watchrss-library'}));
+    const work=await v3!.store.incompleteWork(route.status.libraryId!);
+    if(work.pending || work.deferred || work.quarantined || !route.status.writable)return 'retry';
     await complete();
     progress.finish('complete');
     return 'success';

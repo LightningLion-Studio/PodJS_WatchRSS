@@ -23,7 +23,7 @@ export async function lookupNoteBody(note: MemoNote, active = open) {
   const id = note.noteId, cursor = await store.cursor();
   if (!cursor) return;
   const row = await store.project('note',id);
-  if (!row || row.envelope.deleted || await store.hasIntent('note',id)) return;
+  if (!row || row.envelope.deleted || await store.hasIntent('note',id) || await store.protectsLocal?.(cursor.libraryId,'note',id)) return;
   const p = row.payload;
   if (!p.contentCid || !p.contentBytes) return;
   if (missing) {
@@ -41,7 +41,7 @@ export async function lookupNoteBody(note: MemoNote, active = open) {
     const body = await readNoteBody(context,api,cursor.libraryId,p);
     const current = await store.project('note',id);
     if (!body || current?.envelope.lastSeq !== row.envelope.lastSeq || current.payload.contentCid !== p.contentCid ||
-        (await store.cursor())?.libraryId !== cursor.libraryId || await store.hasIntent('note',id) ||
+        (await store.cursor())?.libraryId !== cursor.libraryId || await store.hasIntent('note',id) || await store.protectsLocal?.(cursor.libraryId,'note',id) ||
         await active() !== runtime) throw Error('client_note_body_unavailable');
     return body;
   };

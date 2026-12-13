@@ -16,7 +16,7 @@ import {readReaderBody} from '../../src/reader/body-state';
 import {ImportedTextStore} from '../../src/reader/imported-text';
 import {deviceOrder} from '../../src/sync/saved-state';
 import {stableArticleId} from '../../src/sync/local-manifest';
-import {installBusinessRevision} from '../../src/sync-v2/business-revision';
+import {businessRevision, installBusinessRevision} from '../../src/sync-v2/business-revision';
 import {WatchBlockCache} from '../../src/sync-v3/block-cache';
 import {businessIntents, watchHlc} from '../../src/sync-v3/business-model';
 import {WatchV3Business} from '../../src/sync-v3/business-sync';
@@ -674,5 +674,47 @@ test('RSS read cursor capture seals a null-prototype map in the production outbo
     expect(Object.values(cursor!.payload.itemStamps as Record<string,unknown>)).toEqual([
       {read:{hlc:watchHlc(100,deviceId),v:1}},
     ]);
+  } finally { f.sql.close(); }
+});
+
+test('standalone bookmark cold restore and read-only edits retain the cloud identity and newer local state',async()=>{
+  const f = await bleFixture();
+  try {
+    await initializeMemoSchema(f.db);
+    const libraryId='11111111-1111-4111-8111-111111111111',deviceId='watch';
+    const status:Status={protocolVersion:3,accountId:ctx.accountId,libraryId,headSeq:'1',
+      retentionFloor:'0',activeKeyVersion:1,writable:true,migrationState:'v3_ready'};
+    const api = new SyncV3Http({request:async()=>{throw Error('unexpected network');}},
+      'https://sync.example',async()=>({token:'test',deviceId}));
+    const open=()=>new WatchSyncV3Store(f.db,'independent',cipher,async()=>{throw Error('unexpected local blob');});
+    const business=()=>new WatchV3Business(f.db,open(),ctx,api,f.repo,status,deviceId);
+    const url='https://example.com/standalone',itemId='e'.repeat(64);
+    const bookmarkId=await naturalId(ctx,'bookmark','\n'+itemId);
+    const hlc=watchHlc(200,'phone');
+    const routing=await randomOp(ctx,{entityType:'bookmark',entityId:bookmarkId,keyVersion:1,hlc});
+    const remote={envelope:{...routing,revision:'1',lastSeq:'1',deleted:false,ciphertext:''},
+      payload:{bookmarkId,channelId:null,itemId,articleId:itemId,url,title:'Standalone',publishedAtMs:100,
+        starred:true,readLater:false,independent:false,read:true,updatedHlc:hlc,savedAtMs:150}};
+    const basis=await business().capture();
+    await open().apply(libraryId,'1',[remote]);
+    await business().project(basis);
+    const read=async()=>f.db.query('SELECT a.is_read,r.changed_at,r.position_bytes FROM articles a LEFT JOIN article_reading_state r ON r.article_id=a.id');
+    expect(await read()).toEqual([{is_read:1,changed_at:200,position_bytes:0}]);
+    const cold=await business().capture();
+    expect(await open().pending()).toEqual([]);
+    await business().project(cold);
+    const edit=async(value:number,clock:number)=>{
+      await f.db.execute('UPDATE articles SET is_read=?',[value]);
+      await f.db.execute('UPDATE article_reading_state SET changed_at=?,position_bytes=27',[clock]);
+    };
+    await edit(0,299);
+    await business().project(await businessRevision(f.db));
+    expect(await read()).toEqual([{is_read:0,changed_at:299,position_bytes:27}]);
+    await edit(0,300);
+    await business().capture();
+    expect(await open().pending()).toMatchObject([{entityId:bookmarkId,payload:{read:false,independent:false,starred:true,itemId}}]);
+    await edit(1,400);
+    await business().capture();
+    expect(await open().pending()).toMatchObject([{entityId:bookmarkId,payload:{read:true,independent:false,starred:true,itemId}}]);
   } finally { f.sql.close(); }
 });

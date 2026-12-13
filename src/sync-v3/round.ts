@@ -60,7 +60,10 @@ export class WatchSyncRound<T> {
         this.allowProvision, this.accountWritable);
       if (!routing) return {track: 'v2', result: await this.v2()};
       const {track, status} = routing;
-      if (track === 'fenced') return this.backoff(status.migration?.retryAfterMillis ?? 0);
+      if (track === 'fenced') {
+        if (status.libraryId && this.accountWritable !== false) await this.tryMetadataMigration?.(status);
+        return this.backoff(status.migration?.retryAfterMillis ?? 0);
+      }
       if (track === 'v2') {
         if (this.seenV3 || await this.store.cursor()) await this.store.invalidateLegacy();
         const result = await this.v2();

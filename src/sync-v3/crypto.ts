@@ -85,7 +85,7 @@ export async function derive(crypto: Crypto, key: Uint8Array, salt: Uint8Array, 
 
 export function context(crypto: Crypto, accountId: string, readKey: (version: number) => Promise<Uint8Array | undefined>) {
   if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(accountId)) throw Error('invalid_request');
-  return {crypto, accountId, readKey};
+  return {crypto, accountId, readKey, naturalIdKeyVersion: 1};
 }
 export type Context = ReturnType<typeof context>;
 export type Domain = 'meta' | 'state' | 'catalog' | 'chunk' | 'dedup' | 'bluetooth';
@@ -101,8 +101,22 @@ export function domainSalt(ctx: Context, version: number) {
 export async function domainKey(ctx: Context, version: number, domain: Domain) {
   return derive(ctx.crypto, await accountKey(ctx, version), await domainSalt(ctx, version), utf8(prefix + 'key/' + domain));
 }
+// A missing negotiation field keeps K7 v1. A later epoch root must agree with
+// the verified commitment chain; neither rotation nor a server hint can pick a new root.
+export function bindNaturalIdKey(ctx: Context,
+    status: {accountId: string; activeKeyVersion: number; naturalIdKeyVersion?: number}, verifiedFirstVersion?: number) {
+  const version = status.naturalIdKeyVersion === undefined ? 1 : status.naturalIdKeyVersion;
+  ctx.naturalIdKeyVersion = ctx.accountId === status.accountId && Number.isSafeInteger(version) &&
+    version > 0 && version <= status.activeKeyVersion &&
+    (version === verifiedFirstVersion || (version === 1 && verifiedFirstVersion === undefined)) ? version : 0;
+}
 export async function naturalId(ctx: Context, entityType: 'channel' | 'bookmark', naturalKey: string) {
-  const key = await domainKey(ctx, 1, 'dedup');
+  const version = ctx.naturalIdKeyVersion;
+  if (!version) throw Error('natural_id_unavailable');
+  const key = await domainKey(ctx, version, 'dedup').catch(error => {
+    if (error instanceof Error && error.message === 'client_key_unavailable') throw Error('natural_id_unavailable');
+    throw error;
+  });
   return hex((await ctx.crypto.hmac(key, lp(prefix + 'entity-id', entityType, naturalKey))).subarray(0, 16));
 }
 

@@ -50,7 +50,7 @@ export class V2AdoptionScan {
 // authenticated journal for the account and leave those rows intact on retry.
 export async function* pendingV2Rows(host: CloudHostRequest, origin: string, userId: string, deviceId: string, libraryId = '', scan = new V2AdoptionScan()): AsyncGenerator<V2MetadataRow> {
   const db = projectionSql(host);
-  const tables = await db.query("SELECT name FROM sqlite_master WHERE name IN ('syncv2_control','syncv2_changes_by_entity')");
+  const tables = await db.query("SELECT name FROM sqlite_master WHERE name IN ('syncv2_control','syncv2_changes_by_entity','syncv2_change_log')");
   if (!tables.some(row => row.name === 'syncv2_control')) { scan.clear(); return; }
   const [row] = await db.query('SELECT scope FROM syncv2_control WHERE id=1');
   if (!row) { scan.clear(); return; }
@@ -59,9 +59,16 @@ export async function* pendingV2Rows(host: CloudHostRequest, origin: string, use
   const accountId = accountIdFromUserId(userId);
   const slot = accountKeyPrefix(origin,userId)+'syncv2.watchrss.syncv2.identity.'+digest({accountId,scope});
   const record = await host<string|null>('secure.get',{key:slot});
-  if (!record) { scan.clear(); return; }
-  const installed = JSON.parse(record);
-  if (installed.status !== 'installed') { scan.clear(); return; }
+  const installed = record ? JSON.parse(record) : undefined;
+  if (installed?.status !== 'installed') {
+    scan.clear();
+    // Never read another account's journal. Its mere presence means that
+    // adoption cannot prove the local queue empty without the bound identity.
+    if (tables.some(row=>row.name==='syncv2_change_log') &&
+        (await db.query('SELECT 1 FROM syncv2_change_log WHERE scope=? LIMIT 1',[canonical(scope)])).length)
+      throw Error('identity_conflict');
+    return;
+  }
   const key = unhex(installed.idKeyHex);
   const gate = new ProjectionGate(true);
   try {

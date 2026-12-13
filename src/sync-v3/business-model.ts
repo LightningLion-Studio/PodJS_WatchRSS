@@ -1,3 +1,6 @@
+import {migrationConflictId} from './note-conflict-id';
+import {phoneNotePlainText} from '../notes/phone-text';
+import type {ConflictSet} from '../sync-v2/note-conflict-set';
 import {hex} from '@podjs/framework/crypto';
 import type {Kind} from '../sync-v2/protocol';
 import {isImportedContentUrl} from '../core/imported-content';
@@ -53,9 +56,43 @@ export function bookProgress(bookId: string, chapterCount: number, deletions: nu
 
 export type DeferredCaptureRecord = {entityType: EntityType; entityId: string; versionKey: string; reason: string};
 
+// Reuse the server identity, including legacy saves whose itemId is the
+// SHA-256 of a now-cached article. Never resolve an alias across channels.
+export class ExistingNaturalIds {
+  readonly channels = new Map<string,string>();
+  readonly bookmarks = new Map<string,{id:string;itemId:string;articleId:string}>();
+  channel(id:string,p:Payload) {
+    for (const raw of [p.canonicalUrl,p.url]) {
+      if (typeof raw !== 'string' || !raw) continue;
+      try { this.channels.set(canonicalRssUrl(raw,false),id); } catch { /* malformed legacy URL */ }
+    }
+  }
+  bookmark(id:string,p:Payload) {
+    const channel = typeof p.channelId === 'string' ? p.channelId : '';
+    const itemId = String(p.itemId || p.articleId || '');
+    if (!itemId) return;
+    for (const alias of [itemId,p.articleId]) if (typeof alias === 'string' && alias)
+      this.bookmarks.set(channel+'\n'+alias,{id,itemId,articleId:String(p.articleId || itemId)});
+  }
+}
+export const missingNaturalId = 'missing-natural-id';
+
 export async function* businessIntents(ctx: Context, device: string,
   rows: AsyncIterable<V2MetadataRow>, migration: boolean, hlcFor?: (at: number) => string,
-  onDeferred?: (record: DeferredCaptureRecord) => void | Promise<void>): AsyncGenerator<Intent> {
+  onDeferred?: (record: DeferredCaptureRecord) => void | Promise<void>,
+  known?: ExistingNaturalIds, remoteChapters?: (bookId:string)=>Promise<number | undefined>): AsyncGenerator<Intent> {
+  const missing = new Set<EntityType>();
+  const derive = async (kind:'channel'|'bookmark', key:string) => {
+    if (kind === 'channel' && known?.channels.has(key)) return known.channels.get(key);
+    if (missing.has(kind)) return;
+    try { return await naturalId(ctx,kind,key); }
+    catch (error) {
+      if (migration || !onDeferred || !(error instanceof Error) || error.message !== 'natural_id_unavailable') throw error;
+      missing.add(kind);
+      await onDeferred({entityType:kind,entityId:missingNaturalId,versionKey:'pending',reason:error.message});
+      return;
+    }
+  };
   const books = new Map<string, {count: number; deleted: number[]; deletionClock: number}>();
   const sourceIds = new Map<string, string>();
   const channels = new Map<string, Intent>();
@@ -106,7 +143,8 @@ export async function* businessIntents(ctx: Context, device: string,
         let canonicalUrl: string;
         try { canonicalUrl = canonicalRssUrl(String(value.url), false); } catch { break; }
         if (isImportedContentUrl(canonicalUrl)) break;
-        const channelId = await naturalId(ctx, 'channel', canonicalUrl);
+        const channelId = await derive('channel',canonicalUrl);
+        if (!channelId) break;
         sourceIds.set(await hash(canonicalUrl), String(value.url));
         if (value.sourceId) sourceIds.set(String(value.sourceId), String(value.url));
         const channel = make('channel', channelId, {...metadata, channelId, canonicalUrl,
@@ -126,9 +164,23 @@ export async function* businessIntents(ctx: Context, device: string,
       case 'rss-state':
         rss.push(row);
         break;
-      case 'note':
-        yield make('note', id, {...metadata, noteId:id, contentSha256:await hash(String(value.markdown ?? ''))}, at);
+      case 'note': {
+        const {noteConflicts,...fields} = metadata as Payload;
+        yield make('note', id, {...fields, noteId:id, contentSha256:await hash(String(value.markdown ?? ''))}, at);
+        const seen = new Set<string>(deleted ? [] : [String(value.markdown ?? '')]);
+        for (const conflict of (noteConflicts as ConflictSet | undefined)?.records ?? []) {
+          if (conflict.resolvedAt !== 0) continue;
+          for (const markdown of [conflict.localMarkdown,conflict.remoteMarkdown]) {
+            if (seen.has(markdown)) continue;
+            seen.add(markdown);
+            const copy = migrationConflictId(id,markdown), contentHash = await hash(markdown);
+            yield make('note',copy,{...fields,noteId:copy,conflictOfNoteId:id,deleted:false,deletedAt:0,
+              markdown,plainText:phoneNotePlainText(markdown),contentHash,contentSha256:contentHash,
+              baseContentHash:'',baseMarkdown:''},at);
+          }
+        }
         break;
+      }
       case 'folder':
         yield make('folder', id, {...metadata, folderId:id}, at);
         break;
@@ -139,20 +191,25 @@ export async function* businessIntents(ctx: Context, device: string,
   }
   yield* channels.values();
   const aliases = new Map<string, string>();
-  const unique = new Map<string, string | null>();
   for (const [key,item] of articles) {
     for (const alias of [await hash(item.id),item.id]) {
       aliases.set(String(item.value.rssSourceUrl ?? '')+'\n'+alias,key);
-      unique.set(alias,unique.has(alias) && unique.get(alias) !== key ? null : key);
     }
   }
+  const detached = new Set<string>();
   for (const row of rss) {
     const itemId = String(row.value.articleIdHash);
-    const sourceUrl = sourceIds.get(String(row.value.sourceId));
-    const key = (sourceUrl && aliases.get(sourceUrl+'\n'+itemId)) || unique.get(itemId);
+    if (row.deleted) continue;
+    const url = sourceIds.get(String(row.value.sourceId));
+    if (!url) {
+      if (missing.has('channel') || !(row.value.isRead || row.value.readingPositionChangedAt ||
+          row.value.favoriteSaved || row.value.watchLaterSaved || row.value.favoriteChangedAt || row.value.watchLaterChangedAt)) continue;
+      if (migration || !onDeferred) throw Error('rss_source_missing');
+      await onDeferred({entityType:'channel',entityId:missingNaturalId,versionKey:'pending',reason:'rss_source_missing'});
+      continue;
+    }
+    const key = aliases.get(url+'\n'+itemId);
     const article = key ? articles.get(key) : undefined;
-    const url = sourceUrl ?? article?.value.rssSourceUrl;
-    if (typeof url !== 'string') continue;
     const value: Payload = {...article?.value, rssSourceUrl: url};
     for (const [clock, fields] of [
       ['readingPositionChangedAt', ['isRead', 'readingPositionChangedAt']],
@@ -163,8 +220,14 @@ export async function* businessIntents(ctx: Context, device: string,
         for (const field of fields) if (Object.hasOwn(row.value, field)) value[field] = row.value[field];
     }
     const id = article?.id ?? itemId;
+    if (!article) detached.add(url+'\n'+id);
     const merged = {kind: 'article' as const, id, deleted: article?.deleted ?? false, value};
-    if (!row.deleted) articles.set(url+'\n'+id, merged);
+    articles.set(url+'\n'+id, merged);
+  }
+  const byHash = new Map<string,{id:string;itemId:string;articleId:string}>();
+  if (detached.size && known) for (const [key,entry] of known.bookmarks) {
+    const sep = key.indexOf('\n') + 1;
+    byHash.set(key.slice(0,sep)+await hash(key.slice(sep)),entry);
   }
   const cursors = new Map<string, {cursor: ChannelCursor; times: Record<string, number>; at: number}>();
   for (const {id, value, deleted} of articles.values()) {
@@ -173,7 +236,11 @@ export async function* businessIntents(ctx: Context, device: string,
       let canonicalUrl: string | undefined;
       try { canonicalUrl = canonicalRssUrl(value.rssSourceUrl, false); }
       catch { /* Private standalone item has no channel. */ }
-      if (canonicalUrl) channelId = await naturalId(ctx, 'channel', canonicalUrl);
+      if (canonicalUrl) {
+        const resolved = await derive('channel',canonicalUrl);
+        if (!resolved) continue;
+        channelId = resolved;
+      }
     }
     const itemId = String(value.v3ItemId ?? value.articleId ?? id);
     const publishedAtMs = Number(value.importedAt || value.updatedAt) || 0;
@@ -188,13 +255,26 @@ export async function* businessIntents(ctx: Context, device: string,
     }
     const saved = !!(value.favoriteSaved || value.watchLaterSaved || value.independentSaved);
     if (!saved && (migration || !(value.favoriteChangedAt || value.watchLaterChangedAt || value.independentChangedAt))) continue;
-    const bookmarkId = await naturalId(ctx, 'bookmark', channelId + '\n' + itemId);
+    // Cursors use the public item ID. Saves share the V2 article ID with
+    // clients that never receive a public item ID.
+    const articleId = String(value.articleId || id);
+    const natural = channelId + '\n' + articleId;
+    const hashOnly = detached.has(String(value.rssSourceUrl)+'\n'+id);
+    const prior = known?.bookmarks.get(natural) ?? known?.bookmarks.get(channelId+'\n'+itemId) ??
+      (hashOnly ? byHash.get(natural) : undefined) ??
+      (known?.bookmarks.size ? known.bookmarks.get(channelId+'\n'+await hash(articleId)) : undefined);
+    const bookmarkId = prior?.id ?? await derive('bookmark',natural);
+    if (!bookmarkId) continue;
     const at = Math.max(Number(value.favoriteChangedAt) || 0, Number(value.watchLaterChangedAt) || 0,
       Number(value.independentChangedAt) || 0, Number(value.deletedAt) || 0);
-    yield make('bookmark', bookmarkId, {bookmarkId, channelId: channelId || null, itemId, articleId: id,
-      url: value.url ?? '', title: value.title ?? '', publishedAtMs, savedAtMs: at, updatedHlc: hlc(at),
+    const updated = channelId || !saved || deleted ? at : Math.max(at,readAt);
+    const intent = make('bookmark', bookmarkId, {bookmarkId, channelId: channelId || null, itemId:prior?.itemId ?? articleId,
+      articleId:hashOnly && prior ? prior.articleId : articleId,
+      url: value.url ?? '', title: value.title ?? '', publishedAtMs, savedAtMs: at, updatedHlc: hlc(updated),
       starred: !!value.favoriteSaved, readLater: !!value.watchLaterSaved, independent: !!value.independentSaved, read: !!value.isRead,
-      deleted: !saved || deleted, deletedAtMs: !saved || deleted ? at : 0, bodyManifestCid: null, highlights: [], deletedHighlightIds: []}, at);
+      deleted: !saved || deleted, deletedAtMs: !saved || deleted ? at : 0, bodyManifestCid: null, highlights: [], deletedHighlightIds: []}, updated);
+    if (!migration && !channelId && readAt) intent.localReadAt = readAt;
+    yield intent;
   }
   for (const [channelId, {cursor, times, at}] of cursors) {
     const read = Object.keys(cursor.itemStamps).filter(id => cursor.itemStamps[id].read.v === 1);
@@ -216,6 +296,16 @@ export async function* businessIntents(ctx: Context, device: string,
     cursor.extraReadItemIds.sort();
     cursor.unreadExceptionItemIds.sort();
     yield make('channel_cursor', channelId, {...cursor, privateHistoryHeadCid:null}, at);
+  }
+  // A journal can contain a chapter edit without a local book package.
+  // Never guess the chapter count from the highest locally read ordinal.
+  for (const [id,entries] of reading) if (!books.has(id)) {
+    const count=await remoteChapters?.(id);
+    if (count && Number.isSafeInteger(count) && count>0) books.set(id,{count,deleted:[],deletionClock:0});
+    else if (migration) throw Error('book_progress_missing');
+    else await onDeferred?.({entityType:'book_progress',entityId:id,
+      versionKey:hlc(entries.reduce((max,r)=>Math.max(max,r.readingPositionChangedAt || 0,r.favoriteChangedAt || 0),0)),
+      reason:'book_progress_missing'});
   }
   for (const [id, book] of books) {
     const rows = reading.get(id) ?? [];

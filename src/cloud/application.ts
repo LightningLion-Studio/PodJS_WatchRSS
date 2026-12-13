@@ -279,7 +279,7 @@ function start(){
    const session=await openReader();
    if(session)return {context:session.runtime.context,deviceId:session.deviceId,cache:session.cache};
   }));
-  syncV2=watchSyncV2Product({enabled:SYNC_V2_PRODUCT.syncV2,drainOnStop:true,announced:async()=>!!syncV2Ready?.syncV2,install:installApplicationSyncV2Ui,open:async lifetime=>{
+  syncV2=watchSyncV2Product({enabled:SYNC_V2_PRODUCT.syncV2,drainOnStop:true,announced:async()=>!!syncV2Ready?.syncV2,install:installApplicationSyncV2Ui,open:async (lifetime,resumeOnly)=>{
    const v2Host=inheritSqlIdentity(cloudRunHost((async<T>(method:string,args:Record<string,unknown>)=>{
     const cleanup=['file.delete','file.closeText','secure.release','cloud.release','crypto.closeSealedGzip'].includes(method);
     if(!cleanup)guard.require();
@@ -317,7 +317,7 @@ function start(){
     v2Budget?.extendRemaining(durationMillis);
     appLogger.i('CloudChoiceRecovery',JSON.stringify({event:'recovery-budget',rows:originals.size,durationMillis}));
    };
-   const opened=await v2Exclusive(()=>trackV2(async()=>openApplicationSyncV2({sync3Enabled:async()=>{const latest=await session();return (await requestWatchFeature(transport,account.backendBaseUrl.replace(/\/+$/,''),config.versionCode,latest.installId,'sync3_v1'))?.enabled===true;},progress:()=>v2Progress,remainingMillis:()=>v2Budget?.remainingMillis()??0,extendCloudChoiceBudget,lifetime,host:accountHost,cleanupHost:<T>(method:string,args:Record<string,unknown>)=>hostOperation<T>(method,args).result,transport,account,session,legacyDeviceId:ready.deviceId,keys:{currentKeyVersion:async()=>Math.max(0,...heldKeys.keys()),accountKey:async(_u,v)=>{const key=heldKeys.get(v??Math.max(0,...heldKeys.keys()));return key?new Uint8Array(key):undefined;}},repository:await getLibrarySyncRepository(),prepareArchivedAsset:(key,archive)=>prepareArchivedNoteAsset(new NoteAssetFileIndex(projectionSql(accountHost)),fileChunks,key,archive,()=>v2Guard.require()),prepareArchivedBook:async(book,archive,native)=>{
+   const opened=await v2Exclusive(()=>trackV2(async()=>openApplicationSyncV2({resumeOnly,sync3Enabled:async()=>{const latest=await session();return (await requestWatchFeature(transport,account.backendBaseUrl.replace(/\/+$/,''),config.versionCode,latest.installId,'sync3_v1'))?.enabled===true;},progress:()=>v2Progress,remainingMillis:()=>v2Budget?.remainingMillis()??0,extendCloudChoiceBudget,lifetime,host:accountHost,cleanupHost:<T>(method:string,args:Record<string,unknown>)=>hostOperation<T>(method,args).result,transport,account,session,legacyDeviceId:ready.deviceId,keys:{verifiedFirstVersion:user=>user===ready.userId?heldFirstVersion():undefined,currentKeyVersion:async()=>Math.max(0,...heldKeys.keys()),accountKey:async(_u,v)=>{const key=heldKeys.get(v??Math.max(0,...heldKeys.keys()));return key?new Uint8Array(key):undefined;}},repository:await getLibrarySyncRepository(),prepareArchivedAsset:(key,archive)=>prepareArchivedNoteAsset(new NoteAssetFileIndex(projectionSql(accountHost)),fileChunks,key,archive,()=>v2Guard.require()),prepareArchivedBook:async(book,archive,native)=>{
     const books=(await getLibrarySyncRepository()).books;
     if(!books)throw Error('book_storage_unavailable');
     const check=()=>v2Guard.require(),work=bookFileWork(fileChunks,hostOperation,check);
@@ -334,25 +334,37 @@ function start(){
    const account=await summaryAccountStore.read();
    const current=()=>!disposed&&scope===identity&&syncV2Ready===prepared;
    if(!prepared||!syncV2||!current()||cloudAccountIdentity(account)!==scope)return null;
-   const result=await syncV2.sync(JSON.stringify([scope,prepared.bootstrap.libraryEpoch,prepared.bootstrap.contentGeneration,Math.max(0,...heldKeys.keys())]));
+   const key=JSON.stringify([scope,prepared.bootstrap.libraryEpoch,prepared.bootstrap.contentGeneration,Math.max(0,...heldKeys.keys())]);
+   const resume=migration?.migrationState==='migrating';
+   const result:import('../sync-v2/product-start').SyncV2RoundResult|null=resume
+    ?(await syncV2.start(key,true)?{completionError:null}:null):await syncV2.sync(key);
    if(!current())throw Error('cloud_operation_superseded');
    if(!result)throw Error('cloud_v2_repo_missing');
    if(migration&&!result.chunked&&!result.completionError){
     const [level,conditions]=await Promise.all([host<number|null>('battery.percent',{}).catch(()=>null),host<{charging:boolean|null}>('content.conditions',{}).catch(()=>null)]);
     const power={charging:conditions?.charging===true,batteryPercent:level??0};
-    if(canMigrateOnWatch(power)&&current()&&await syncV2.migrateV3(migration,power)==='active'){
+    const outcome=canMigrateOnWatch(power)&&current()?await syncV2.migrateV3(migration,power):'ineligible';
+    if(!current())throw Error('cloud_operation_superseded');
+    if(outcome==='active'||outcome==='already_active'){
      await syncV2.stop();
      scheduler?.trigger('library');
+     return {...result,migrationOutcome:'activated'};
     }
+    if(outcome==='needs_attention')return {...result,migrationOutcome:'needs_attention'};
+    if(resume||outcome==='deferred'||outcome==='busy'||outcome==='backoff')return {...result,migrationOutcome:'waiting'};
    }
    return result;
   };
+  function heldFirstVersion(){
+   const first=syncV2Ready?.bootstrap.keyCommitments.find(c=>c.rotationProof===null);
+   return first&&heldKeys.has(first.keyVersion)?first.keyVersion:undefined;
+  }
   const v3HeadKey=(scope:string,deviceId:string,version:number)=>{
    if(disposed||scope!==identity||syncV2Ready?.deviceId!==deviceId)return;
    const key=heldKeys.get(version);
    if(key)return new Uint8Array(key);
   };
-  runtime=createCloudRuntime(host,getLibrarySyncRepository,guard,summaryAccountStore,libraryChanged,execution,{progress,v3Heads:createV3HeadCache(),v3HeadKey,onApprovalComplete:()=>scheduler?.approvalCompleted(),approver:(open,crypto)=>new CloudApproverController({open,crypto:createApproverCrypto(crypto)}),recordDiagnostic:value=>appLogger.i('CloudRecords',value),formatDiagnostic:value=>appLogger.i('CloudFormat',value),primaryV2:SYNC_V2_PRODUCT.syncV2,createSyncV3:createWatchSyncV3,tokenTransport:createCloudAccountTransport(rawAccountHost,()=>guard.require(),{progress:()=>progress}),keysReady,syncV2:syncV2Round});approvals=runtime.approvals;approver=runtime.approver;foreground();if(approver)cleanups.push(approver.subscribe(()=>{for(const fn of approverListeners)try{fn();}catch{}armApprover();}));cleanups.push(approvals.subscribe(()=>{notifyApproval();arm();}));
+  runtime=createCloudRuntime(host,getLibrarySyncRepository,guard,summaryAccountStore,libraryChanged,execution,{progress,v3Heads:createV3HeadCache(),v3HeadKey,v3HeadFirstVersion:heldFirstVersion,onApprovalComplete:()=>scheduler?.approvalCompleted(),approver:(open,crypto)=>new CloudApproverController({open,crypto:createApproverCrypto(crypto)}),recordDiagnostic:value=>appLogger.i('CloudRecords',value),formatDiagnostic:value=>appLogger.i('CloudFormat',value),primaryV2:SYNC_V2_PRODUCT.syncV2,createSyncV3:createWatchSyncV3,tokenTransport:createCloudAccountTransport(rawAccountHost,()=>guard.require(),{progress:()=>progress}),keysReady,syncV2:syncV2Round});approvals=runtime.approvals;approver=runtime.approver;foreground();if(approver)cleanups.push(approver.subscribe(()=>{for(const fn of approverListeners)try{fn();}catch{}armApprover();}));cleanups.push(approvals.subscribe(()=>{notifyApproval();arm();}));
   const prefetchEligible = () => !disposed && accountReady && visibility.active &&
     !localTransferActivity.active && !playbackWork.active && runtime?.service.status.syncProtocol === 3 &&
     runtime.service.status.phase === 'complete' && runtime.service.status.member?.readable;

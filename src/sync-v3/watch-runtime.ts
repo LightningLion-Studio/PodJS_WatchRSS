@@ -1,3 +1,5 @@
+import {SyncV3ReaderHttp} from './reader-http';
+import {restoreLegacyAsset} from './legacy-asset';
 import type {CloudHostRequest} from '../cloud/host-primitives';
 import {createCloudHostPrimitives} from '../cloud/host-primitives';
 import {readCloudSecure} from '../cloud/secure-read';
@@ -10,7 +12,7 @@ import {watchAppVersion} from '../core/app-version';
 import {versionCode} from '../../pod.config.json';
 import {pendingV2Rows, type V2AdoptionScan} from './v2-pending';
 import {WatchV3Business} from './business-sync';
-import {canonical, context, utf8, watchCrypto, type Context} from './crypto';
+import {bindNaturalIdKey, canonical, context, utf8, watchCrypto, type Context} from './crypto';
 import {flushOps, SyncV3Pull, type AllowProvision} from './engine';
 import {SyncV3Error, SyncV3Http, type Status} from './http';
 import {routeWatchSync} from './round';
@@ -22,6 +24,7 @@ export function createWatchSyncV3<Api extends SyncV3Http = SyncV3Http>(options: 
   host: CloudHostRequest; guard: CloudGuard; transport: HttpTransport; account: Account;
   business?: {metadata: ConstructorParameters<typeof WatchV3Business>[4]; initialize: () => Promise<unknown>};
   deviceId: string; session: () => Promise<Account>; key: (version: number) => Promise<Uint8Array | undefined>;
+  verifiedFirstVersion?: () => number | undefined;
   accountLease?: boolean; adoptionScan?: V2AdoptionScan;
   sync3Enabled?: () => Promise<boolean>;
 }, client?: new (...args: ConstructorParameters<typeof SyncV3Http>)=>Api) {
@@ -48,9 +51,11 @@ export function createWatchSyncV3<Api extends SyncV3Http = SyncV3Http>(options: 
   }, host);
   const ports = createCloudHostPrimitives(host, guard);
   const ctx = context(watchCrypto(host, ports.crypto.sha256), account.userId.toLowerCase(), options.key);
-  const api = new (client ?? SyncV3Http)(transport, account.backendBaseUrl, async () => ({
+  const auth = async () => ({
     token: (await check()).watchDeviceToken, deviceId, appVersionCode: versionCode, appVersion: watchAppVersion,
-  }));
+  });
+  const api = new (client ?? SyncV3Http)(transport,account.backendBaseUrl,auth);
+  const reader = new SyncV3ReaderHttp(transport,account.backendBaseUrl,auth);
   const store = new WatchSyncV3Store(projectionSql(currentHost), scope, localProjectionCipher(currentHost, 'v3:' + scope, value => utf8(canonical(value))),
     async () => { throw Error('client_blob_unavailable'); });
   const invalidate = async (error: unknown) => {
@@ -70,12 +75,14 @@ export function createWatchSyncV3<Api extends SyncV3Http = SyncV3Http>(options: 
       roundSession = verified;
       try {
         await verified;
+        bindNaturalIdKey(ctx,status,options.verifiedFirstVersion?.());
         if (!await ctx.readKey(status.activeKeyVersion)) throw Error('key_unavailable');
         await syncWatchV3Business(ctx,api,store,status,async()=>{
           if (!options.business) throw Error('client_business_projection_unavailable');
           await options.business.initialize();
           return new WatchV3Business(projectionSql(currentHost),store,ctx,api,options.business.metadata,status,deviceId,
-            ()=>pendingV2Rows(currentHost,account.backendBaseUrl,account.userId,deviceId,status.libraryId!,options.adoptionScan));
+            ()=>pendingV2Rows(currentHost,account.backendBaseUrl,account.userId,deviceId,status.libraryId!,options.adoptionScan),
+            (carrier,id,size)=>restoreLegacyAsset(ctx,ports.crypto,reader,status.libraryId!,carrier,id,size));
         },()=>options.adoptionScan?.clear());
       } finally {
         if (roundSession === verified) roundSession = undefined;
@@ -101,7 +108,7 @@ export async function syncWatchV3Business(ctx: Context, api: SyncV3Http, store: 
   }
   const business = await openBusiness();
   const basis = await business.capture();
-  onCaptured?.();
+  if (onCaptured && !(await store.deferredEntities('capture')).length) onCaptured();
   while ((await store.pending()).length) {
     const wrote = await flushOps(ctx,api,store,status,business.conflicts);
     await pull.pull(status);

@@ -42,7 +42,7 @@ export interface CloudSession {
  userId:string;deviceId:string;displayName:string;
  syncV3?:Pick<WatchV3Runtime,'route'> & Partial<Pick<WatchV3Runtime,'sync3Enabled'>> & {
   sync(status:SyncV3Status,verifiedHead?:true):Promise<void>;
-  store:Pick<WatchV3Runtime['store'],'resumeV2'> & {businessCommits?:number};
+  store:Pick<WatchV3Runtime['store'],'resumeV2'> & Partial<Pick<WatchV3Runtime['store'],'incompleteWork'>> & {businessCommits?:number};
  };
  changes?:CloudChangeDetection;prepareRestore?():Promise<void>;
  restoreCheckpoint?:{receipt?:(id:number)=>void;guardVersion?:string;stalled?:(value:boolean)=>void;readBatch?:<T>(action:()=>Promise<T>)=>Promise<T>;assertCurrent?:()=>Promise<void>;state:WatchCloudStateStore;cache:WatchCloudCache;codec:WatchCloudCodec};
@@ -203,7 +203,8 @@ export class WatchCloudSyncService {
    this.ports.progress?.stage('compare');
    this.failureStage='sync_v2';
    this.budget.check();
-   const result=await this.ports.syncV2?.(expectedScope,this.migrationStatus);
+   const migration=this.migrationStatus as SyncV3Status|undefined;
+   const result=await this.ports.syncV2?.(expectedScope,migration);
    if(epoch!==this.statusEpoch)return false;
    if(!result)throw Error('cloud_v2_start_unavailable');
    if(result.completionError){
@@ -211,6 +212,14 @@ export class WatchCloudSyncService {
     // A returned terminal round observed the head. A thrown failure may not have.
     headObserved=!v2Chunked&&followsV2Head(result.completionError);
     throw Error(result.completionError);
+   }
+   if(result.migrationOutcome||migration?.migrationState==='migrating'){
+    const attention=result.migrationOutcome==='needs_attention';
+    this.value={...this.value,retryable:!attention,retryAtMillis:attention?undefined:(this.ports.now??Date.now)()+
+     Math.max(1000,migration?.migration?.retryAfterMillis??5000)};
+    if(attention)this.set('error','迁移尚未完成，请在手机上检查云同步');
+    else this.set('waiting',result.migrationOutcome==='activated'?'迁移已激活，正在接入新资料库':'迁移尚未完成，稍后自动继续');
+    return false;
    }
    this.set('complete','云同步完成');
    return true;
@@ -256,6 +265,14 @@ export class WatchCloudSyncService {
   this.set('downloading','正在同步云端资料',member);
   const v3=s.syncV3!;
   await withV3Changes(v3.store,async()=>{await v3.sync(status,verifiedHead);await current();},()=>this.ports.onChanged?.());
+  const work=await v3.store.incompleteWork?.(status.libraryId!);
+  await current();
+  if(work && (work.pending || work.deferred || work.quarantined)){
+   this.value={...this.value,pendingItems:work.pending+work.deferred+work.quarantined};
+   this.set('idle',work.quota?'云空间不足，部分资料待上传':'部分资料仍待同步，已保留本机内容',member);
+   return false;
+  }
+  if(status.writable===false){this.set('idle','云端只读，未上传本机改动',member);return false;}
   this.set('complete','云同步完成',member);
   return true;
  }
@@ -356,13 +373,20 @@ export class WatchCloudSyncService {
    await current();
    if(route&&route.track!=='v2')this.usageRefresh=undefined;
    if(route?.track==='fenced'){
+    if(route.status.libraryId&&member.writable&&bootstrap.syncV2&&this.ports.syncV2&&await sync3V1Enabled()){
+     await current();
+     this.value={...this.value,syncProtocol:2};
+     this.migrationStatus=route.status;
+     this.set('registering','正在继续资料迁移',member);
+     return true;
+    }
     this.value={...this.value,syncProtocol:3,retryable:true,retryAtMillis:(this.ports.now??Date.now)()+Math.max(1000,route.status.migration?.retryAfterMillis??5000)};
     this.set('waiting','云端正在迁移资料，稍后自动继续',member);
     return false;
    }
    if(route?.track==='read_only'){
-    this.set('complete','云同步完成',member);
-    return true;
+    this.set('idle','云端只读，未上传本机改动',member);
+    return false;
    }
    if(route?.track==='v3'){
     const checkedAt=(this.ports.now??Date.now)();

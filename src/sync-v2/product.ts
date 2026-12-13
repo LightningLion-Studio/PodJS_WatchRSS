@@ -13,7 +13,7 @@ import {descriptorOid,type IdentityCrypto,type WatchRecipient} from './identity'
 import {WatchIdentityStore,type IdentityStorage} from './identity-store';
 
 /** The subset of WatchCloudKeyManager the v2 runtime needs (src/cloud/keys.ts). */
-export interface AccountKeyring {currentKeyVersion(userId:string):Promise<number>;accountKey(userId:string,version?:number):Promise<Uint8Array|undefined>}
+export interface AccountKeyring {verifiedFirstVersion?(userId:string):number|undefined;currentKeyVersion(userId:string):Promise<number>;accountKey(userId:string,version?:number):Promise<Uint8Array|undefined>}
 /** P6-1: K_content[v] is the existing account key of version v. New writes use
  * the highest authenticated version; a missing version is `key_unavailable`. */
 export function accountContentKey(keys:AccountKeyring,userId:string){

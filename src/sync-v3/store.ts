@@ -16,6 +16,11 @@ type StoredProjection = {envelope: Pick<Projection['envelope'],'entityType'|'ent
 type Database = Pick<SqlDatabase, 'query' | 'transaction'>;
 type Statement = Parameters<Database['transaction']>[0][number];
 const P = 'sync3_watch_';
+// Earlier versions signed receipts before restoring legacy attachments.
+const receiptSeq = (row: StoredProjection) => row.envelope.entityType==='note' &&
+  Array.isArray(row.payload.attachments) && row.payload.attachments.length
+    ? 'assets-v1:'+row.envelope.lastSeq : row.envelope.lastSeq;
+
 const T_ADOPTED = P + 'adopted', T_ADOPTION = P + 'adoption', T_RECEIPTS = P + 'receipts',
   T_CAS = P + 'cas', T_CURSOR = P + 'cursor', T_ENTITIES = P + 'entities', T_OUTBOX = P + 'outbox',
   T_QUARANTINE = P + 'quarantine', T_OUTBOX_QUARANTINE = P + 'outbox_quarantine', T_HLC = P + 'hlc',
@@ -170,18 +175,39 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
     const [row] = await this.d.query(`${SEL}library_id,epoch,revision FROM ${T_ADOPTION}${WS}`, [this.s]);
     return row ? {libraryId: String(row.library_id), epoch: String(row.epoch), revision: String(row.revision)} : undefined;
   }
-  async markAdopted(libraryId: string, basis: BusinessRevision) {
+  async integrityScanned(libraryId: string) {
+    await this.initialize();
+    return !!(await this.d.query("SELECT 1 FROM "+T_RECEIPTS+WS+" AND library_id=? AND kind='integrity' AND id='assets-v1'",[this.s,libraryId])).length;
+  }
+  async markAdopted(libraryId: string, basis: BusinessRevision, scanned=false) {
     await this.initialize();
     await writeBusiness(this.d, basis, [adoptionStmt(this.s, libraryId),
+      ...(scanned ? [{sql: INS+T_RECEIPTS+" VALUES (?,?,'integrity','assets-v1','1')",params:[this.s,libraryId]}] : []),
       {sql: `INSERT OR IGNORE INTO ${T_ADOPTED} VALUES (?)`, params: [this.s]}]);
   }
   businessCommits = 0;
   async commitBusiness(libraryId: string, basis: BusinessRevision, row: StoredProjection, statements: Statement[], complete: boolean) {
-    const {entityType: kind, entityId: id, lastSeq: seq} = row.envelope;
+    const {entityType: kind, entityId: id} = row.envelope;
     await writeBusiness(this.d, basis, [...await businessProgram(this.d, this.c, this.s, statements), adoptionStmt(this.s, libraryId),
       ...(kind === 'note' && complete ? [{sql: DEL + T_NOTE_OPS + WS + ' AND id=?', params:[this.s,id]}] : []),
-      ...(complete ? [{sql: `${INS}${T_RECEIPTS} VALUES (?,?,?,?,?)`, params: [this.s, libraryId, kind, id, seq]}] : [])]);
+      ...(complete ? [{sql: `${INS}${T_RECEIPTS} VALUES (?,?,?,?,?)`, params: [this.s, libraryId, kind, id, receiptSeq(row)]}] : [])]);
     if (statements.length) this.businessCommits++;
+  }
+  // Include outstanding saves outside the publishable page (quota, retry).
+  async *rssIntents() {
+    await this.initialize();
+    for (const table of [T_OUTBOX_QUARANTINE,T_OUTBOX]) for (const kind of ['channel','bookmark']) {
+      let after = '';
+      for (;;) {
+        const rows = await this.d.query(SEL+'kind,id,value FROM '+table+WS+
+          ' AND kind=? AND id>?'+(table === T_OUTBOX ? ' AND legacy_blocked=0' : '')+' ORDER BY id LIMIT 8',[this.s,kind,after]);
+        if (!rows.length) break;
+        for (const row of rows) {
+          after = String(row.id);
+          yield await readIntent(this.s,this.c,row);
+        }
+      }
+    }
   }
   async *businessRows(kind: EntityType) {
     await this.initialize();
@@ -197,9 +223,9 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
     }
   }
   async businessApplied(libraryId: string, row: StoredProjection) {
-    const {entityType: kind, entityId: id, lastSeq: seq} = row.envelope;
+    const {entityType: kind, entityId: id} = row.envelope;
     return !!(await this.d.query(`${SEL}1 FROM ${T_RECEIPTS}${WS} AND library_id=? AND kind=? AND id=? AND seq=?`,
-      [this.s, libraryId, kind, id, seq])).length;
+      [this.s, libraryId, kind, id, receiptSeq(row)])).length;
   }
   async resumeV2() {
     if (await this.cursor()) await this.invalidateLegacy();
@@ -337,6 +363,15 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
   async hasIntent(kind: EntityType, id: string) {
     await this.initialize();
     return !!(await this.d.query(`${SEL}1 FROM ${T_OUTBOX}${WK}`, [this.s, kind, id])).length;
+  }
+  async blockedIntent(kind: EntityType, id: string) {
+    await this.initialize();
+    const [row] = await this.d.query(SEL+'kind,id,value FROM '+T_OUTBOX+WK+' AND legacy_blocked=1',[this.s,kind,id]);
+    return row ? readIntent(this.s,this.c,row) : undefined;
+  }
+  async previouslyApplied(library: string, kind: EntityType, id: string) {
+    return !!(await this.d.query(SEL+'1 FROM '+T_RECEIPTS+WS+' AND library_id=? AND kind=? AND id=?',
+      [this.s,library,kind,id])).length;
   }
   async intent(kind: EntityType, id: string) {
     await this.initialize();
@@ -494,7 +529,9 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
     await this.initialize();
     return !!(await this.d.query(
       `${SEL}1 FROM ${T_DEFERRED}${WS} AND phase=? AND library_id=? AND kind=? AND id=? AND version_key=?
-       AND NOT (phase='project' AND kind='note' AND reason IN ('blob_missing','not_found','transport_error')) LIMIT 1`,
+       AND NOT (phase='project' AND kind='note' AND reason IN ('blob_missing','not_found','transport_error','legacy_asset_unavailable'))
+       AND NOT (phase='project' AND reason='natural_id_unavailable')
+       AND NOT (phase='capture' AND reason IN ('cloud_note_asset_missing','cloud_note_assets_unavailable','book_body_missing','book_progress_missing','quota_exceeded')) LIMIT 1`,
       [this.s, phase, libraryId, kind, id, versionKey],
     )).length;
   }
@@ -504,6 +541,25 @@ export class WatchSyncV3Store implements SyncStore, Outbox {
       sql: `${DEL}${T_DEFERRED}${WS} AND phase=? AND kind=? AND id=?`,
       params: [this.s, phase, kind, id],
     }]);
+  }
+  // pending() returns a publishable page, not a completion proof.
+  async incompleteWork(libraryId: string) {
+    await this.initialize();
+    const [counts] = await this.d.query(`SELECT
+      (SELECT COUNT(*) FROM ${T_OUTBOX}${WS}) AS pending,
+      (SELECT COUNT(*) FROM ${T_OUTBOX}${WS} AND quota_deferred_at>0) AS quota,
+      (SELECT COUNT(*) FROM ${T_DEFERRED}${WS} AND library_id=?) AS deferred,
+      (SELECT COUNT(*) FROM ${T_QUARANTINE}${WS}) +
+      (SELECT COUNT(*) FROM ${T_OUTBOX_QUARANTINE}${WS}) AS quarantined`,
+      [this.s, this.s, this.s, libraryId, this.s, this.s]);
+    return {pending:Number(counts!.pending), quota:Number(counts!.quota),
+      deferred:Number(counts!.deferred), quarantined:Number(counts!.quarantined)};
+  }
+  async protectsLocal(libraryId: string, kind: EntityType, id: string) {
+    await this.initialize();
+    return !!(await this.d.query(`SELECT 1 FROM ${T_DEFERRED}${WK} AND phase='capture' AND library_id=?
+      UNION ALL SELECT 1 FROM ${T_OUTBOX_QUARANTINE}${WK} LIMIT 1`,
+      [this.s,kind,id,libraryId,this.s,kind,id])).length;
   }
   async deferredEntities(phase?: 'capture' | 'project') {
     await this.initialize();

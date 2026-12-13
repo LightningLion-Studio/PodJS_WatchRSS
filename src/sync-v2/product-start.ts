@@ -5,7 +5,7 @@ import {SyncV2Lifetime} from './lifetime';
  * - on: open once after the v1 account and its keys are ready, then install
  *   the UI port;
  * - the only unmount point is stop() (logout, account switch, dispose). */
-export interface SyncV2RoundResult {completionError:string|null;chunked?:true}
+export interface SyncV2RoundResult {completionError:string|null;chunked?:true;migrationOutcome?:"activated"|"waiting"|"needs_attention"}
 export interface SyncV2ProductSession<Port> {
  ui:Port;
  initialResult?:SyncV2RoundResult;
@@ -20,7 +20,7 @@ export interface SyncV2ProductOptions<Port> {
  drainOnStop?:boolean;
  /** True only when the v1 bootstrap carries the syncV2 announcement (P6-11). */
  announced:()=>Promise<boolean>;
- open:(lifetime:SyncV2Lifetime)=>Promise<SyncV2ProductSession<Port>|null>;
+ open:(lifetime:SyncV2Lifetime,resumeOnly?:boolean)=>Promise<SyncV2ProductSession<Port>|null>;
  install:(port:Port|undefined)=>void;
 }
 export function watchSyncV2Product<Port>(options:SyncV2ProductOptions<Port>){
@@ -36,7 +36,7 @@ export function watchSyncV2Product<Port>(options:SyncV2ProductOptions<Port>){
  };
  const product={
   /** Idempotent per account identity; a new identity first unmounts the old one. */
-  async start(next:string):Promise<Port|null>{
+  async start(next:string,resumeOnly=false):Promise<Port|null>{
    if(options.enabled!==true)return null;
    if(stopping){const ticket=generation;await stopping;if(ticket!==generation)return null;}
    if(identity!==next){if(identity!==null||session){const stopped=stop(),ticket=generation;await stopped;if(ticket!==generation)return null;}identity=next;}
@@ -46,7 +46,7 @@ export function watchSyncV2Product<Port>(options:SyncV2ProductOptions<Port>){
     const current=lifetime=new SyncV2Lifetime();
     try{
      if(!await options.announced()||ticket!==generation)return null;
-     const opened=await options.open(current);if(!opened)return null;
+     const opened=await options.open(current,resumeOnly);if(!opened)return null;
      if(ticket!==generation){await opened.close();return null;}
      session=opened;options.install(opened.ui);return opened.ui;
     }finally{if(ticket===generation)opening=null;}
