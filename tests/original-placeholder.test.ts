@@ -8,6 +8,30 @@ const waiting="火山引擎\n\n正在进行安全检测...\n\n为保障您的访
 const wafPage=`<html><body><article><h1>火山引擎</h1><p>正在进行安全检测...</p><p>为保障您的访问安全，系统正在检测当前网络环境，该过程通常需要几秒钟，请耐心等待</p></article></body></html>`;
 const page="<article><p>富途拟明年初推美股24/7交易服务。</p></article>";
 
+test("cold-load the original reader without browser encoding globals",()=>{
+  // Use a fresh module cache so the import exercises all top-level expressions.
+  const result=Bun.spawnSync([process.execPath,"-e",`
+    delete globalThis.TextEncoder;
+    delete globalThis.TextDecoder;
+    await import("./src/reader/original-cache.ts");
+    const detector=await import("./src/reader/placeholder.ts");
+    if(!detector.isPlaceholderHtml("<p>正在加载</p>"))throw Error("placeholder not detected");
+  `],{cwd:import.meta.dir+"/.."});
+  expect(result.stderr.toString()).toBe("");
+  expect(result.exitCode).toBe(0);
+});
+
+test("placeholder limit is 1536 UTF-8 bytes including malformed surrogate replacements",()=>{
+  const prefix="正在进行安全检测",suffix="请稍候";
+  for(const marker of ["A","é","汉","😀","\ud800","\udfff","\ud800\ud800","\udfff\ud800"]){
+    const length=Buffer.byteLength(prefix+marker+suffix,"utf8");
+    const boundary=prefix+marker+"A".repeat(1536-length)+suffix;
+    expect(isPlaceholderText(boundary)).toBe(true);
+    expect(isPlaceholderText(" "+boundary)).toBe(false);
+  }
+  expect(isPlaceholderText(prefix+" ".repeat(1_000_000)+suffix)).toBe(false);
+});
+
 test("placeholder detector mirrors the backend rule",()=>{
   for(const text of [waiting,"正在进行安全检测","Just a moment...","  请完成安全验证。 "])expect(isPlaceholderText(text)).toBe(true);
   for(const text of ["","36氪获悉，工信部要求防雷安全检测管理办公室推进标准制定。","正在进行安全检测"+"新闻正文".repeat(200),"安全检测".repeat(400)])expect(isPlaceholderText(text)).toBe(false);
