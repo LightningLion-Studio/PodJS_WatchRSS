@@ -26,7 +26,7 @@ const STATIC_ROUTES = new Set([
   '/objects/batch-get', '/objects/have-want', '/objects/reserve', '/recipe-refs', '/refs', '/refs/cas',
   '/repo/descriptor', '/state-refs', '/trees/diff'].map(path => V2 + path),
  BODY + '/carriers', BODY + '/reserve',
- '/functions/v1/account/watch-token/refresh', '/functions/v1/rss/sources/resolve',
+ '/functions/v1/account/watch-token/refresh', '/functions/v1/rss/sources/resolve', '/functions/v1/rss/articles/resolve',
 ]);
 const PARAMETER_ROUTES: ReadonlyArray<readonly [RegExp, string]> = [
  [/^\/functions\/v1\/sync\/v2\/objects\/[^/]+\/parts\/[^/]+$/, V2 + '/objects/{oid}/parts/{offset}'],

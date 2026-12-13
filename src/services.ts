@@ -28,7 +28,7 @@ import {hashJavaText} from './sync/article-export';
 import {createBookFiles} from './books/files-port';
 import {bookFileWork,importBookPackage} from './sync/library-binary/book-import';
 import {isLocalOnlyRssSource} from './cloud/rss-identity';
-import {resolvePoolFeed,poolFeedXml} from './cloud/rss-pool';
+import {resolvePoolFeed,resolvePoolArticle,poolFeedXml} from './cloud/rss-pool';
 import {createCloudAccountTransport,createCloudTransport} from './cloud/transport';
 import {watchAppVersion} from './core/app-version';
 import {LibraryClearOperation,LibraryClearError,type LibraryClearOptions} from './core/library-clear';
@@ -764,7 +764,12 @@ const originalCache=new OriginalContentCache(db,async(sourceUrl,job)=>{
     appLogger.d('Network',`download bytes=${bytes.length}`);
     return decodeUtf8Async(bytes,{cancelled:()=>job.cancelled,yield:()=>delay(1).result});
   }finally{await fileChunks.remove(path).catch(()=>{});}
-},2,id=>emitChannel({id,kind:"original"}));
+},2,id=>emitChannel({id,kind:"original"}),async(sourceUrl,job)=>{
+  if(teenModeEnabled()&&isRestrictedMediaUrl(sourceUrl))return null;
+  const run=<T>(method:string,args:Record<string,unknown>)=>{const task=hostOperation<T>(method,args);job.cancel=()=>task.cancel();if(job.cancelled)task.cancel();return task.result;};
+  const check=()=>{if(job.cancelled)throw new Error("原文请求已取消");};
+  return resolvePoolArticle(summaryAccountStore,createCloudTransport(run,{require:check}),sourceUrl,watchAppVersion,job,createCloudAccountTransport(run,check));
+});
 const originalRequests=new Map<string,Promise<Article>>();
 function originalArticle(id:string):Promise<Article>{
   if(libraryClearOperation.running||libraryWriteBlocked)return Promise.reject(Error("本机资料正在清空"));

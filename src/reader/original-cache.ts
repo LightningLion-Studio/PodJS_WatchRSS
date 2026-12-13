@@ -3,6 +3,7 @@ import type { SqlDatabase } from "../core/types.ts";
 import { resolveUrl } from "../core/parser.ts";
 import { articlePreview } from "../core/preview.ts";
 import { extractReadableHtmlAsync } from "./content.ts";
+import { isPlaceholderHtml } from "./placeholder.ts";
 
 export interface OriginalDownload { cancelled:boolean; cancel?:()=>void; progress?:(ratio:number)=>void }
 export interface OriginalContent { html:string; sourceUrl:string }
@@ -15,7 +16,7 @@ export class OriginalContentCache {
   private active=0;
   private paused=new Set<number>();
   private waiters=new Map<number,Set<()=>void>>();
-  constructor(private db:SqlDatabase,private download:(url:string,job:OriginalDownload)=>Promise<string>,private concurrency=2,private onStored?:(channelId:string)=>void) {}
+  constructor(private db:SqlDatabase,private download:(url:string,job:OriginalDownload)=>Promise<string>,private concurrency=2,private onStored?:(channelId:string)=>void,private fallback?:(url:string,job:OriginalDownload)=>Promise<string|null>) {}
   get(id:string,lifetime?:RequestLifetime,progress?:(ratio:number)=>void):Promise<OriginalContent> {
     return this.request(id,true,undefined,lifetime,progress);
   }
@@ -112,13 +113,20 @@ export class OriginalContentCache {
         this.check(job);const rows=await this.db.query("SELECT body FROM article_original_chunks WHERE article_id=? AND chunk_index=? LIMIT 1",[identity.id,index]);
         if(!rows.length)break;parts.push(String(rows[0].body));
       }
-      if(parts.length)return {html:parts.join(""),sourceUrl:String(meta.source_url)};
-      // An incomplete cache is repaired by a new download below.
+      const cached=parts.join("");
+      if(parts.length&&!isPlaceholderHtml(cached))return {html:cached,sourceUrl:String(meta.source_url)};
+      // An incomplete cache or a stored WAF waiting page is repaired by a new download below.
     }
     const sourceUrl=resolveUrl(identity.link,identity.channelUrl)??"";
     if(!/^https?:\/\//i.test(sourceUrl))throw new Error("文章没有可读取的网页链接");
     this.check(job);const raw=await this.download(sourceUrl,job);this.check(job);
-    const html=await extractReadableHtmlAsync(raw,sourceUrl)??"";
+    let html=await extractReadableHtmlAsync(raw,sourceUrl)??"";
+    if(html&&isPlaceholderHtml(html)){
+      // The site served a WAF waiting page. Only a foreground read asks the backend, which can pass it.
+      const resolved=job.forced&&this.fallback?await this.fallback(sourceUrl,job).catch(()=>null):null;this.check(job);
+      html=resolved?await extractReadableHtmlAsync(resolved,sourceUrl)??resolved:"";
+      if(!html||isPlaceholderHtml(html))throw new Error("原网页要求安全验证，暂时无法读取原文");
+    }
     if(!html)throw new Error("网页没有可读取的正文");
     await this.waitUntilSettled(job);
     const latest=await this.identity(job);
