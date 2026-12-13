@@ -44,7 +44,9 @@ function mockFeedDownload(url:string,path:string) {
 
 // This suite tests local service/SQL behavior; the public-pool protocol has an
 // independent real-client fixture. Keep its deferred feed/cancellation boundary.
-mock.module('../src/cloud/rss-pool',()=>({resolvePoolFeed:async(_accounts:unknown,_transport:unknown,url:string,_version:string,job?:{cancelled:boolean;cancel?:()=>void})=>{poolRequests.push(url);if(poolUnavailable)throw new RssLocalAccess('unbound');const path='feeds/pool-fixture-'+feedRequests.length,request=mockFeedDownload(url,path);if(job)job.cancel=()=>request.cancel();await request.result;return {fixtureXml:new TextDecoder().decode(downloaded.get(path))};},poolFeedXml:(value:{fixtureXml:string})=>value.fixtureXml}));
+mock.module('../src/cloud/rss-pool',()=>({
+  resolvePoolArticle:async()=>{throw new RssLocalAccess('unbound');},
+  resolvePoolFeed:async(_accounts:unknown,_transport:unknown,url:string,_version:string,job?:{cancelled:boolean;cancel?:()=>void})=>{poolRequests.push(url);if(poolUnavailable)throw new RssLocalAccess('unbound');const path='feeds/pool-fixture-'+feedRequests.length,request=mockFeedDownload(url,path);if(job)job.cancel=()=>request.cancel();await request.result;return {fixtureXml:new TextDecoder().decode(downloaded.get(path))};},poolFeedXml:(value:{fixtureXml:string})=>value.fixtureXml}));
 const realWatch=await import('@podjs/framework/watch');
 mock.module('@podjs/framework/watch',()=>({...realWatch,kv:{get:(key:string)=>localKv.get(key),set:(key:string,value:unknown)=>{localKv.set(key,value);},delete:(key:string)=>localKv.delete(key),keys:()=>[...localKv.keys()],batch:(action:()=>unknown)=>action()}}));
 const frameworkServices = await import("@podjs/framework/services");
