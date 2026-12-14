@@ -84,7 +84,7 @@ function ReaderScreenImpl(props:{
  };
 
  const [webWarning,setWebWarning]=createSignal(false);
- const chrome=()=>readerChrome(props.preset);
+ const chrome=createMemo(()=>readerChrome(props.preset));
  const [handle,setHandle]=createSignal<ReaderBodyHandle>();
  const [summary,setSummary]=createSignal<SummaryState>({status:"idle",text:""});
  const [offlineMedia,setOfflineMedia]=createSignal<Record<string,string>>(props.article.offlineMedia??{});
@@ -165,7 +165,7 @@ function ReaderScreenImpl(props:{
  const summaryIcon=(size:number)=>loading()?<Image src={chrome().dark?"../assets/icons/ai-loading.svg":"../assets/icons/ai-loading-light.svg"} style={{width:size,height:size,rotate:rotation()}}/>:<Image src={chrome().dark?"../assets/icons/ai-summary.svg":"../assets/icons/ai-summary-light.svg"} style={{width:size,height:size}}/>;
  const spacer=(height:number):ScrollEntry=>({height,render:()=>null});
  const titleFont=()=>presetContentFont(props.preset,"title");
- const bodyFont=()=>presetContentFont(props.preset,"body");
+ const bodyFont=createMemo(()=>presetContentFont(props.preset,"body"));
  const imported=()=>isImportedContentUrl(props.article.link);
  const [reloaded,setReloaded]=createSignal<Article>(),[bodyRetryFailed,setBodyRetryFailed]=createSignal(false);
  // A body still in the cloud keeps polling while this page is visible; a failed one waits for 重新下载.
@@ -230,14 +230,20 @@ function ReaderScreenImpl(props:{
   const summarySize = () => props.llmEnabled ? 32 : 0;
   const actionGap = 4;
   const chromeContentWidth = () => chromeWidth() - 28;
-  const actionWidth = createMemo(() => {
+  // The circle and the header are fixed during a scroll. Only the chord
+  // intersecting the moving action row changes with the scroll offset.
+  const actionGeometry = createMemo(() => {
     const limit = chromeContentWidth();
-    if (getDisplayMetrics().shape !== "round" || pageMode()) return limit;
-    const top = 28 + titleLayout().height - (handle()?.scroller.offset() ?? 0);
-    const mid = props.height / 2;
-    const distance = Math.max(Math.abs(top - mid), Math.abs(top + actionsHeight - mid));
+    if (getDisplayMetrics().shape !== "round" || pageMode()) return { limit };
     const radius = Math.min(props.width, props.height) / 2 - 4;
-    return Math.floor(Math.min(limit, 2 * Math.sqrt(Math.max(0, radius * radius - distance * distance))));
+    return { limit, top: 28 + titleLayout().height, mid: props.height / 2, radiusSquared: radius * radius };
+  });
+  const actionWidth = createMemo(() => {
+    const geometry = actionGeometry();
+    if (geometry.top === undefined) return geometry.limit;
+    const top = geometry.top - (handle()?.scroller.offset() ?? 0);
+    const distance = Math.max(Math.abs(top - geometry.mid), Math.abs(top + actionsHeight - geometry.mid));
+    return Math.floor(Math.min(geometry.limit, 2 * Math.sqrt(Math.max(0, geometry.radiusSquared - distance * distance))));
   });
   const rawPillWidth = () => (actionWidth() - summarySize() - (props.llmEnabled ? 2 * actionGap : actionGap)) / 2;
   const showActions=createMemo(()=>rawPillWidth()>=32);
@@ -246,21 +252,23 @@ function ReaderScreenImpl(props:{
   const originalLabel = () => source.enabled() ? "阅读RSS" : "阅读原文";
   const pill = (label: () => string, right: boolean, press: () => void) => {
     const labelWidth = createMemo(() => Math.max(1, getOps().measureText(label(), bodyFont().fontSlot)));
-    const preferredScale = () => Math.min(1, 16 / props.fontSize) * bodyFont().scale;
-    const labelScale = () => Math.min(preferredScale(), (pillWidth() - 8) / labelWidth());
-    const lineHeight = () => Math.min(16, 19 * labelScale());
+    const labelStyle = () => {
+      const font = bodyFont(), width = pillWidth();
+      const scale = Math.min(Math.min(1, 16 / props.fontSize) * font.scale, (width - 8) / labelWidth());
+      const lineHeight = Math.min(16, 19 * scale);
+      return {
+        insetL:0, insetT:(actionsHeight - lineHeight) / 2, width:width / scale,
+        fontSlot:font.fontSlot, scale, originX:-.5, originY:-.5,
+        lineHeight:lineHeight / scale, textColor:right ? chrome().active : chrome().content,
+      };
+    };
     return <View ref={node=>{if(!right)bindOriginalButton(node);}} onPress={press} focusable
       accessibilityRole="button" accessibilityLabel={label()}
       class="absolute rounded-[20] active:scale-96"
       style={{ ...(right ? { insetR:0 } : { insetL:0 }), width:pillWidth(), height:actionsHeight,
         bgColor:right ? chrome().activeAction : chrome().action, borderWidth:chrome().dark ? 0 : 1,
         borderColor:right ? chrome().activeBorder : chrome().border }}>
-      <Text class="absolute text-center" accessibilityHidden style={{
-        insetL:0, insetT:(actionsHeight - lineHeight()) / 2, width:pillWidth() / labelScale(),
-        fontSlot:bodyFont().fontSlot, scale:labelScale(), originX:-.5, originY:-.5,
-        lineHeight:lineHeight() / labelScale(),
-        textColor:right ? readerColor(props.preset.accentColorArgb) : readerColor(props.preset.body.colorArgb),
-      }}>{label()}</Text>
+      <Text class="absolute text-center" accessibilityHidden style={labelStyle()}>{label()}</Text>
     </View>;
   };
   const actionRow: ScrollEntry = {
