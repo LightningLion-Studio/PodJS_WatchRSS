@@ -83,6 +83,21 @@ test('older native measurers and incomplete or invalid sample arrays fall back t
   expect(calls).toBe(candidates.size);
  }
 });
+test('batching does not hide a font failure or retry a cancelled host operation',async()=>{
+ for(const code of [undefined,'cancelled','io','internal']){
+  const error=Object.assign(Error('title measurement failed'),{code});
+  const failures:unknown[]=[];
+  let calls=0,updates=0;
+  const task=requestWatchTitleLines('Measure title',42,1,(_text,samples)=>{
+   calls++;
+   return {result:samples?Promise.reject(error):Promise.resolve({widthPx:9}),cancel(){}};
+  },()=>updates++,failure=>failures.push(failure),new Set(['Measure','title']));
+  await task.done;
+  expect(calls).toBe(1);
+  expect(failures).toEqual([error]);
+  expect(updates).toBe(0);
+ }
+});
 test('a host rejecting samples gets one ordinary retry, cancellation suppresses it',async()=>{
  const text='A headline that needs several measurements',w=91,measure=(s:string)=>s.length*8.5;
  const candidates=new Set<string>();
@@ -93,8 +108,8 @@ test('a host rejecting samples gets one ordinary retry, cancellation suppresses 
   const task=requestWatchTitleLines(text,w,1,(t,samples)=>{
    if(samples){
     batches++;
-    if(mode==='sync')throw Error('unknown argument');
-    return {result:Promise.reject(Error('unknown argument')),cancel(){}};
+    if(mode==='sync')throw Object.assign(Error('unknown argument'),{code:'invalid_argument'});
+    return {result:Promise.reject(Object.assign(Error('optional field unsupported'),{code:'unsupported'})),cancel(){}};
    }
    ordinary++;
    return {result:Promise.resolve({widthPx:measure(t)}),cancel(){}};

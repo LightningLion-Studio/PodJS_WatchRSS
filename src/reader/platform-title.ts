@@ -37,8 +37,10 @@ export function requestWatchTitleLines(title:string,width:number,pixelScale:numb
       result=await current.result;
      }catch(error){
       if(cancelled)return;
-      if(!samples)throw error;
-      // Older hosts may reject unknown optional fields instead of ignoring them.
+      // Retry only a schema or capability rejection from an older host.
+      // A real measurement failure must still reach the title fallback.
+      const code=(error as {code?:unknown}|null)?.code;
+      if(!samples||(code!=='invalid_argument'&&code!=='unsupported'))throw error;
       samples=undefined;
       current=measure(text);
       result=await current.result;
