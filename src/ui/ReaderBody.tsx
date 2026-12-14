@@ -1,4 +1,4 @@
-import {takeFirstText} from '../reader/first-text';
+import {hasShapedPrefix,takeFirstText} from '../reader/first-text';
 import {progressiveReaderAllowed,refreshWatchClientFeatures} from '../cloud/client-features-host';
 import {debugGate} from '../debug/gate';
 import {readerTextLineOptions,requiresReaderSystemText} from '../reader/system-text';
@@ -237,8 +237,11 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
       setPrepared({...snapshot,layout:geometry,complete:false,scope:source});
     };
     const first=!untrack(prepared),revision=++preparationRevision;prefixPreparing=true;
+    const previewRows=16;
+    const ready=first&&!props.pageMode&&!!pendingProgress&&!pendingProgress.textAnchor&&
+      pendingProgress.progress<=0&&hasShapedPrefix(input,native,previewRows);
     const task=prepareTextLayout(layoutContent.steps(input,width,size,ratio,preset,native,viewportHeight),{key:readerRowKey,entry:makeEntry,
-      preview:first?{rows:16,publish:publishPrefix}:undefined,
+      preview:first?{rows:previewRows,ready,publish:publishPrefix}:undefined,
       progress:!props.pageMode?{rows:64,publish:publishPrefix}:undefined,
       publish:snapshot=>{
         const progress=pendingProgress;

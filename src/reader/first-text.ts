@@ -14,6 +14,18 @@ type Source=readonly ContentBlock[];
 type Handoff={cache:SystemTextCache;cancel():void;discard():void};
 const pending=new WeakMap<Source,Handoff>();
 
+// Only the consecutive, fully shaped prefix is safe to consume without
+// yielding to the host. An unshaped paragraph can require a full wrap.
+export function hasShapedPrefix(source:Source,layouts:NativeBlockLayouts,rows:number){
+ for(const block of source){
+  const lines=block.type==='text'?layouts.get(block):undefined;
+  if(!lines?.length)return false;
+  rows-=lines.length;
+  if(rows<=0)return true;
+ }
+ return false;
+}
+
 /** The reader's normal cache takes ownership, including any background job.
  * Every bind still checks the framework's full line and font key. */
 export function takeFirstText(source:Source):SystemTextCache|undefined {

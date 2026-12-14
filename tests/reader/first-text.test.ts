@@ -1,9 +1,22 @@
 import {expect,test} from 'bun:test';
-import {prepareFirstText,takeFirstText} from '../../src/reader/first-text';
+import {hasShapedPrefix,prepareFirstText,takeFirstText} from '../../src/reader/first-text';
 import {prepareReaderFirstBatch} from '../../src/reader/platform-layout';
 import type {ContentBlock} from '../../src/reader/content';
 import {defaultReaderPreset} from '../../src/reader/preset';
 import type {SystemTextLineOptions} from '@podjs/framework/text';
+
+test('a shaped preview never crosses an unmeasured paragraph or media',()=>{
+ const blocks:ContentBlock[]=['a','b','c'].map(text=>({type:'text',text,style:'body'}));
+ const line={start:0,end:1,visibleEnd:1};
+ const lines=new Map([[blocks[0]!,[line]],[blocks[2]!,[line]]]);
+ expect(hasShapedPrefix(blocks,lines,1)).toBe(true);
+ expect(hasShapedPrefix(blocks,lines,2)).toBe(false);
+ lines.set(blocks[1]!,[line]);
+ expect(hasShapedPrefix(blocks,lines,3)).toBe(true);
+ expect(hasShapedPrefix(blocks,lines,4)).toBe(false);
+ expect(hasShapedPrefix([blocks[0]!,{type:'image',url:'image'},blocks[2]!],lines,2)).toBe(false);
+ expect(hasShapedPrefix([{...blocks[0]!}],lines,1)).toBe(false);
+});
 
 function fixture(){
  const blocks:ContentBlock[]=[{type:'text',text:'第一行二三四五六七八',style:'body'}];
