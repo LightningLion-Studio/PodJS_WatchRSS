@@ -62,3 +62,33 @@ test('concurrent retries share resolution and a successful empty result does not
  const a=retry({manual:true}),b=retry({manual:true});expect(calls).toBe(1);
  release({...source,durl:[]});await expect(a).rejects.toThrow('未取得新的可播放地址');await expect(b).rejects.toThrow('未取得新的可播放地址');
 });
+
+describe("Bili resume order",()=>{
+ const key="watchrss.bili.playback-progress.v1";
+ const row=(cid:number,updatedAt:number,positionMs=cid)=>({aid:1,bvid:"bvTest",cid,positionMs,durationMs:900,updatedAt});
+ const make=(storage:Kv)=>createBiliPlaybackCheckpoint({storage,target:{bvid:" BVTest ",cid:7},now:()=>5,limit:4,reporter:{async reportHistory(){}}});
+ test("honors stable ties, future checkpoints and replacement at the limit",async()=>{
+  const storage=new Kv(),c=make(storage);
+  await storage.set(key,JSON.stringify([row(7,6,70),row(3,3),row(7,8,71),row(4,5),row(7,8,72),row(5,9),row(6,5)]));
+  const prior=await c.restore();
+  expect(prior?.positionMs).toBe(71);
+  prior!.positionMs=11;
+  expect((await c.restore())?.positionMs).toBe(71);
+  await c.onCheckpoint("pause_or_exit",700,900);
+  const written=JSON.parse((await storage.get(key))!);
+  expect(written.map((v:{cid:number})=>v.cid)).toEqual([5,7,4,6]);
+  expect(written[1]).toEqual({bvid:"BVTest",cid:7,positionMs:700,durationMs:900,updatedAt:5});
+  await storage.set(key,JSON.stringify([row(7,11,200),row(2,12),row(6,10)]));
+  expect((await c.restore())?.positionMs).toBe(200);
+  await c.onCheckpoint("ended",900,900);
+  expect(JSON.parse((await storage.get(key))!)).toEqual([row(2,12),row(6,10)]);
+ });
+ test("keeps legacy coercion and rejects a malformed sibling",async()=>{
+  const storage=new Kv(),c=make(storage);
+  const candidate={...row(7,10),bvid:" bvTEST ",cid:"7",durationMs:"123",positionMs:-2};
+  await storage.set(key,JSON.stringify([null,{},candidate,{cid:-1}]));
+  expect(await c.restore()).toEqual({...row(7,10),bvid:"bvTEST",durationMs:123,positionMs:0});
+  await storage.set(key,JSON.stringify([candidate,{cid:9,bvid:23}]));
+  expect(await c.restore()).toBeUndefined();
+ });
+});
