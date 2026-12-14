@@ -78,6 +78,22 @@ test('confirmed Bili resume starts at the requested point without a second seek'
  }finally{video.prepare=prepare;}
 });
 
+for(const receipt of ['same','changed','missing'] as const)test(`Bili repeat mode honours a ${receipt} native receipt`,async()=>{
+ const prepare=video.prepare,setLoop=video.setLoop;
+ let writes=0;
+ try{
+  video.prepare=options=>{
+   prepares.push(options);
+   const loop=receipt==='same'?options.loop:receipt==='changed'?!options.loop:undefined;
+   return {result:Promise.resolve(current={...nativeState('ready',options.initialPositionMs??0),loop}),cancel(){}};
+  };
+  video.setLoop=async()=>{writes++;return current;};
+  await fixture([]);
+  expect(prepares).toHaveLength(1);expect(plays).toBe(1);
+  expect(writes).toBe(receipt==='same'?0:1);
+ }finally{video.prepare=prepare;video.setLoop=setLoop;}
+});
+
 test('an ignored or inexact Bili start position still seeks before playing',async()=>{
  const prepare=video.prepare;
  try{

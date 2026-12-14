@@ -260,7 +260,9 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   let observedAudio: VideoState | undefined, audioRevision = 0;
   let crownPosition = 0;
   let crownGuard: CrownVolumeGuardState = { lastEventMs: Number.NEGATIVE_INFINITY };
+  let preparedLoop:boolean|undefined;
   const advanceGeneration = () => {
+    preparedLoop=undefined;
     volumeDirty = observedAudio = undefined;
     crownPosition = 0;
     crownGuard = { lastEventMs: Number.NEGATIVE_INFINITY };
@@ -352,7 +354,14 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     const options={key:`douyin:${source.awemeId}`,source:frameSource({...source,maxVideoShortEdge:DOUYIN_MAX_SHORT_EDGE}),sourceGeneration:native};
     try{void (usingSessions()?sessionPool!.captureFrame(options):video.captureFrame(options)).catch(failedCapture);}catch{failedCapture();}
   }
-  createEffect(()=>{const loop=loopMode()==="single";if(ready()&&videoSessionOwner===sessionOwner)void media.setLoop(loop).catch(value=>{if(usingSessions())void degradeSessions(value);else failed(value);});});
+  createEffect(()=>{
+    const loop=loopMode()==="single";
+    if(!ready()||videoSessionOwner!==sessionOwner)return;
+    // Consume the native acknowledgement once. Later user changes must be
+    // sent even when the next poll still has the old repeat mode.
+    const confirmed=preparedLoop;preparedLoop=undefined;
+    if(confirmed!==loop)void media.setLoop(loop).catch(value=>{if(usingSessions())void degradeSessions(value);else failed(value);});
+  });
   createEffect(()=>{const release=props.source.releaseStartupPreview;onCleanup(()=>release?.());});
   const failed = (value: unknown,terminal=false,stage:FailureStage='unknown',checkedNetwork=false) => {
     if(disposed||!props.active||lifecycle()!=='active'||videoSessionOwner!==sessionOwner)return;
@@ -625,6 +634,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
       if (!isCurrent()) return;
       appLogger.i('VideoPlayer', `ready durationMs=${prepared.durationMs}`);
       resumeAfterLifecycle = false;
+      preparedLoop=usingSessions()?undefined:prepared.loop;
       setReady(true);
       if (prepared.hasRenderedFirstFrame || prepared.hasCachedFirstFrame) setFirstFrame(true);
       setState(prepared);
