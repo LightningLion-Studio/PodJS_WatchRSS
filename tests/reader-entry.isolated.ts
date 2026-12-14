@@ -208,9 +208,13 @@ if(!perfText&&!mode.startsWith('windowed')&&mode!=='imported-window')test('produ
 },10000);
 
 if(mode==='windowed')test('a long article can fill spare text rows after its first frame and release them when inactive',async()=>{
- const globals=globalThis as any,host=globals.pod;
+ const globals=globalThis as typeof globalThis&{
+  pod:{memoryBudgetBytes?:()=>number;frameIdleRemainingMs?:()=>number;requestFramePreparation?:(value:boolean)=>void};
+  __podPrepareFrame?:()=>void;
+ };
+ const host=globals.pod;
  host.memoryBudgetBytes=()=>256*1024*1024;
- let dispose!:()=>void,handle:any,waiting=false;
+ let dispose!:()=>void,handle!:import('../src/ui/ReaderBody.tsx').ReaderBodyHandle,waiting=false;
  const errors:string[]=[],[active,setActive]=createSignal(true);
  const root=createRoot(stop=>{
   dispose=stop;
@@ -220,7 +224,7 @@ if(mode==='windowed')test('a long article can fill spare text rows after its fir
  });
  const previous=globals.__podPrepareFrame;
  try{
-  await until(()=>handle.ready()&&pending.size===0&&requests.length===0);
+  await until(()=>!!handle.ready?.()&&pending.size===0&&requests.length===0);
   const textNodes=()=>nodes(root).filter(n=>n.kind==='Text'&&n.props.children);
   const lines=()=>textNodes().map(n=>n.props.children);
   const start=lines(),offset=handle.scroller.offset();
@@ -233,12 +237,12 @@ if(mode==='windowed')test('a long article can fill spare text rows after its fir
   expect(lines()).toEqual(start);
   expect(waiting).toBe(true);
   host.frameIdleRemainingMs=()=>0;
-  globals.__podPrepareFrame();
+  globals.__podPrepareFrame!();
   expect(lines()).toEqual(start);
   host.frameIdleRemainingMs=()=>16;
   for(let i=0;i<7;i++){
    expect(waiting).toBe(true);
-   globals.__podPrepareFrame();
+   globals.__podPrepareFrame!();
    expect(lines().length).toBe(start.length+i+1);
    expect(lines().slice(0,start.length)).toEqual(start);
   }
@@ -256,7 +260,7 @@ if(mode==='windowed')test('a long article can fill spare text rows after its fir
   expect(lines().slice(0,start.length)).toEqual(start);
   expect(lines().length).toBeLessThanOrEqual(start.length+2);
   setActive(true);
-  globals.__podPrepareFrame();
+  globals.__podPrepareFrame!();
   expect(waiting).toBe(true);
   events.push({t:'memory.pressure',level:1});__pumpPodEvents();
   expect(waiting).toBe(false);
@@ -267,7 +271,8 @@ if(mode==='windowed')test('a long article can fill spare text rows after its fir
  }finally{
   dispose();delete host.frameIdleRemainingMs;delete host.requestFramePreparation;delete host.memoryBudgetBytes;
   events.push({t:'memory.pressure',level:0});__pumpPodEvents();
-  globals.__podPrepareFrame=previous;await pump();
+  if(previous)globals.__podPrepareFrame=previous;else delete globals.__podPrepareFrame;
+  await pump();
  }
 },10000);
 
