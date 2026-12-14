@@ -68,7 +68,7 @@ test('same-options reflow keeps options, onCarets and renderFallback stable acro
 
 test('a covered fallback does not relayout recycled rows and reveals the latest text and geometry',()=>{
  const [value,setValue]=createSignal(row),[visible,setVisible]=createSignal(true);
- let dispose!:()=>void,props:any;
+ let dispose!:()=>void,props!:{children:string;style:{opacity:number};accessibilityHidden:boolean};
  createRoot(stop=>{
   dispose=stop;
   const line=raster(ReaderTextRow({get row(){return value();},top:0,style:'body',fontSize:16,width:205}));
