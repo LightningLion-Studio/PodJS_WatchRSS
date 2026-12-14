@@ -161,18 +161,23 @@ function FeedScreen(props: BiliScreenProps) {
           edgeSwipe={{ startX: x => sideMenu?.isEdge(x) ?? false, onSwipe: dx => sideMenu?.edgeSwipe(dx) }}>{card.content()}</SwipeCard> };
     }));
   });
+  const feedHeader = createKeyedMemo<"title" | "notice">();
   const entries = createMemo<ScrollEntry[]>(() => {
     const values = feed.state().items, loggedIn = authenticated(session.value());
     const align = headerAlignment();
     // Native BiliFeedHeader: "哔哩哔哩 ⓘ" (19sp bold #BDBDBD hint) then 6dp gap and the 9sp login caption.
-    const contentWidth = (props.width ?? 233) - 36, titleWidth = measureFor(21)("哔哩哔哩"), hintGap = 7, hintBox = 19.2;
-    const groupLeft = headerOffsetX(contentWidth, titleWidth + hintGap + 16);
-    return [{ height: 49, render: () => <View onPress={() => props.onNavigate({ name: "channel-info" })} focusable accessibilityRole="button" accessibilityLabel="哔哩哔哩频道信息" class="absolute inset-0">
-      <Text style={{ insetL: groupLeft }} class="absolute top-[1] text-[21px] leading-[26] text-white">哔哩哔哩</Text>
-      <Image src="../assets/icons/info-hint.svg" style={{ insetL: groupLeft + titleWidth + hintGap - 3.6, width: hintBox, height: hintBox }} class="absolute top-[3.9]" />
-      <Text class={align.round ? "absolute left-[0] right-[0] top-[32.5] text-[9px] leading-[17] text-[#b6b6b6] text-center" : "absolute left-[0] right-[0] top-[32.5] text-[9px] leading-[17] text-[#b6b6b6] text-left"}>{loggedIn ? "已登录" : "未登录"}</Text>
-    </View> } as ScrollEntry,
-      platformNoticeEntry(contentWidth, platformNotice("哔哩哔哩", true)),
+    const contentWidth = (props.width ?? 233) - 36;
+    const title = feedHeader.get<ScrollEntry>("title", [contentWidth, align.round, loggedIn], () => {
+      const titleWidth = measureFor(21)("哔哩哔哩"), hintGap = 7, hintBox = 19.2;
+      const groupLeft = headerOffsetX(contentWidth, titleWidth + hintGap + 16);
+      return { height: 49, render: () => <View onPress={() => props.onNavigate({ name: "channel-info" })} focusable accessibilityRole="button" accessibilityLabel="哔哩哔哩频道信息" class="absolute inset-0">
+        <Text style={{ insetL: groupLeft }} class="absolute top-[1] text-[21px] leading-[26] text-white">哔哩哔哩</Text>
+        <Image src="../assets/icons/info-hint.svg" style={{ insetL: groupLeft + titleWidth + hintGap - 3.6, width: hintBox, height: hintBox }} class="absolute top-[3.9]" />
+        <Text class={align.round ? "absolute left-[0] right-[0] top-[32.5] text-[9px] leading-[17] text-[#b6b6b6] text-center" : "absolute left-[0] right-[0] top-[32.5] text-[9px] leading-[17] text-[#b6b6b6] text-left"}>{loggedIn ? "已登录" : "未登录"}</Text>
+      </View> };
+    });
+    const notice = feedHeader.get("notice", [contentWidth], () => platformNoticeEntry(contentWidth, platformNotice("哔哩哔哩", true)));
+    return [title, notice,
       ...(!session.loading() && !loggedIn ? [buttonEntry("登录", () => props.onNavigate({ name: "login" }), true)] : []),
       ...(!session.loading() && loggedIn && !feed.state().loading && !values.length ? [emptyStateEntry("暂无内容", feed.state().error ? String(feed.state().error instanceof Error ? (feed.state().error as Error).message : feed.state().error) : "稍后再试或刷新", props.width ?? 233)] : []),
       ...(!session.loading() && !loggedIn ? [emptyStateEntry("需要登录", "登录后获取推荐内容", props.width ?? 233)] : []),
