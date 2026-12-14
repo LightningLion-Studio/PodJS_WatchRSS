@@ -20,11 +20,12 @@ function generate(i:number){
  if(i%7===0)runs.push({text:'接续形状 AV'});
  return {runs,width:1+pick(240)+pick(16)/16};
 }
-const host=(globalThis as any).pod;
+type Run=(text:string,slot:number,width:number,left:number)=>unknown;
+const host=(globalThis as typeof globalThis&{pod:{measureAtlasRun:Run}}).pod;
 const original=host.measureAtlasRun;
 if(typeof original!=='function')throw Error('missing inline provider');
 let calls=0,accepted=0;
-host.measureAtlasRun=(...args:unknown[])=>{calls++;const result=original(...args);if(result)accepted++;return result;};
+host.measureAtlasRun=(...args:Parameters<Run>)=>{calls++;const result=original(...args);if(result)accepted++;return result;};
 let direct=0;
 const measure=(text:string)=>{direct++;return ui.measureText(text,22);};
 const sample=Array.from({length:20},(_,i)=>generate(i*4));

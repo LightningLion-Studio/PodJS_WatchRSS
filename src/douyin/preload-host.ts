@@ -36,8 +36,11 @@ type ReloadPublication={
 type ReloadBinding=PlaybackBinding&{commit:(publication:ReloadPublication)=>Promise<void>;discard:()=>Promise<void>;settled:Promise<void>};
 type RegisteredBinding={uri:string;playUrl:string;mirrors:string[];audioUrl?:string;authorization:number;headersKey:string;expires:number};
 
+type PreloadClient=Pick<DouyinClient,'resolvePlayback'|'buildPlaybackHeaders'>&
+ Partial<Pick<DouyinClient,'playbackAuthorizationVersion'|'removePlaybackSource'|'subscribeAuth'|'resetPrefetchFailures'>>;
+
 /** Business window/consent only. Range transport, storage bounds and cancellation live in PodJS. */
-export function createHostDouyinPreload(client:DouyinClient,stock?:import('./stock.ts').DouyinStockService) {
+export function createHostDouyinPreload(client:PreloadClient,stock?:import('./stock.ts').DouyinStockService) {
  let owner:unknown,plan:{items:readonly DouyinItem[];anchor?:string;mode:'active'|'entry';hooks?:DouyinPrefetchHooks}|undefined;
  type Target={uri:string;prefetchBytes:number;captureBytes:number;itemToken:string;generation:number;preStore?:boolean};
  const published=new Map<string,Target>();

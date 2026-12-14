@@ -722,17 +722,20 @@ test('a successful prefix writes failure history only when it clears a recorded 
  }finally{host.stop(owner);(globalThis as any).pod=original;}
 });
 
-const probeClient={resolvePlayback:async(id:string)=>({ok:true,data:items.find(x=>x.awemeId===id)}),buildPlaybackHeaders:async()=>({})};
+const probeClient:Parameters<typeof createHostDouyinPreload>[0]={
+ resolvePlayback:async id=>({ok:true,data:items.find(x=>x.awemeId===id)!}),
+ buildPlaybackHeaders:async()=>({}),
+};
 test('overlapping windows share a pending network read, never a completed decision',async()=>{
- const host=createHostDouyinPreload(probeClient as any),owner={};
+ const host=createHostDouyinPreload(probeClient),owner={};
  let calls=0;const old=snapshot;
  try{
   windows=[];snapshot=async()=>{calls++;return bt;};
   host.allowBluetooth(true,owner);
-  for(const item of items)host.start(owner,items as any,item.awemeId,'active');
+  for(const item of items)host.start(owner,items,item.awemeId,'active');
   await flush();expect(calls).toBe(1);
   expect(windows.at(-1).items[0].uri).toContain('/d.mp4');
-  host.start(owner,items as any,'b','active');await flush();
+  host.start(owner,items,'b','active');await flush();
   expect(calls).toBe(2);expect(windows.at(-1).items[0].uri).toContain('/b.mp4');
   for(let i=0;i<10;i++)change();
   await flush();expect(calls).toBe(3);
@@ -742,11 +745,11 @@ test('overlapping windows share a pending network read, never a completed decisi
 });
 
 test('a stale Wi-Fi probe cannot reopen a window after the route loses consent',async()=>{
- const host=createHostDouyinPreload(probeClient as any),owner={};
+ const host=createHostDouyinPreload(probeClient),owner={};
  const old=snapshot;let unblock!:(value:typeof bt)=>void;
  try{
   windows=[];snapshot=()=>new Promise(resolve=>{unblock=resolve;});
-  host.allowBluetooth(true,owner);host.start(owner,items as any,'a','active');
+  host.allowBluetooth(true,owner);host.start(owner,items,'a','active');
   snapshot=async()=>bt;host.allowBluetooth(false,owner);await flush();
   expect(windows.at(-1).items).toEqual([]);
   unblock({...bt,bluetooth:false,wifi:true});await flush();
@@ -757,15 +760,15 @@ test('a stale Wi-Fi probe cannot reopen a window after the route loses consent',
 });
 
 test('network read failure, stop and owner rotation never pin a stale probe',async()=>{
- const host=createHostDouyinPreload(probeClient as any),owner={},other={};
+ const host=createHostDouyinPreload(probeClient),owner={},other={};
  const old=snapshot;let calls=0,finish!:(value:typeof bt)=>void;
  try{
   windows=[];snapshot=async()=>{calls++;throw Error('unavailable');};
-  host.start(owner,items as any,'a','active');await flush();
+  host.start(owner,items,'a','active');await flush();
   snapshot=()=>{calls++;return new Promise(resolve=>{finish=resolve;});};
-  host.start(owner,items as any,'a','active');
+  host.start(owner,items,'a','active');
   snapshot=async()=>{calls++;return bt;};
-  host.start(other,items as any,'b','active');await flush();
+  host.start(other,items,'b','active');await flush();
   expect(calls).toBe(3);expect(windows.at(-1).items).toEqual([]);
   host.stop(other);finish({...bt,bluetooth:false,wifi:true});await flush();
   expect(windows.every(win=>!win.items.length)).toBe(true);
