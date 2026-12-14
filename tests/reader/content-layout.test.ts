@@ -81,3 +81,20 @@ test("an empty native hard-wrap result falls back to bounded visible lines",()=>
  expect(fallback.rows.length).toBeGreaterThan(1);
  expect(Math.max(...fallback.rows.map(row=>row.kind==="text"?new TextEncoder().encode(row.text).length:0))).toBeLessThan(4096);
 });
+
+test('native lines reuse successful atlas measurements only within their current layout',()=>{
+ const a:ContentBlock={type:'text',style:'body',text:'ab'},b:ContentBlock={...a,text:'cd'};
+ const native=new Map([a,b].map(block=>[block,[0,1].map(start=>({
+  start,end:start+1,visibleEnd:start+1,height:20,baseline:14,
+ }))] as const));
+ let reads=0,baseline=12;
+ const run=()=>layoutContent([a,b],128,14,measure,{},undefined,undefined,undefined,native,()=>{
+  reads++;return reads===1?undefined:{cellHeight:18,baseline};
+ });
+ const first=run();
+ expect(first.rows.map(row=>row.kind==='text'?row.textOffsetY:null)).toEqual([0,1,1,1]);
+ expect(reads).toBe(2);
+ baseline=10;
+ expect(run().rows.map(row=>row.kind==='text'?row.textOffsetY:null)).toEqual([3,3,3,3]);
+ expect(reads).toBe(3);
+});

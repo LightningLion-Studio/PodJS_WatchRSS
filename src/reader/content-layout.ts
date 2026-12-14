@@ -67,11 +67,20 @@ function finishContentLayout(steps:Generator<ReaderRow,ContentLayout>):ContentLa
 /** The synchronous and sliced paths share every geometry calculation. */
 export function* contentLayoutSteps(blocks:readonly ContentBlock[],width:number,fontSize:number,measure:(text:string,slot:number)=>number,ratios:Readonly<Record<number,number>>={},textCache?:WeakMap<object,TextBlockLayout>,wrap?:(text:string,slot:number,width:number)=>number[]|undefined,preset?:ReaderPreset,native?:NativeBlockLayouts,atlasMetrics?:(slot:number)=>AtlasLineMetrics|undefined,viewportHeight=width):Generator<ReaderRow,ContentLayout> {
  const rows:ReaderRow[]=[];let top=0,character=0;
+ // Font slots and the preset are fixed for this layout pass. An unloaded
+ // atlas can become available between slices, so never cache a miss.
+ const fonts=new Map<ContentStyle,ReturnType<typeof presetContentFont>>();
+ let atlases:Map<number,AtlasLineMetrics>|undefined;
  for(let blockIndex=0;blockIndex<blocks.length;blockIndex++){
   const block=blocks[blockIndex]!;
   const gap=blockIndex?6:0;
   if(block.type==="text"){
-   const font=preset?presetContentFont(preset,block.style):{...contentFont(fontSize,block.style),tracking:0,textAlign:0};let cached=textCache?.get(block);
+   let font=fonts.get(block.style);
+   if(!font){
+    font=preset?presetContentFont(preset,block.style):{...contentFont(fontSize,block.style),tracking:0,textAlign:0};
+    fonts.set(block.style,font);
+   }
+   let cached=textCache?.get(block);
    const platformLines=native?.get(block);
    const fontKey=`${font.fontSlot}:${font.scale}:${font.tracking}`;
    const normalized=cached?.text===block.text?cached.normalized:block.text.replace(/\r\n?/g,"\n");
@@ -99,9 +108,21 @@ export function* contentLayoutSteps(blocks:readonly ContentBlock[],width:number,
      rawOffset=Math.min(rawOffset,block.text.length);
     }
     const rowGap=i?0:gap,lineHeight=metrics?.height??font.lineHeight,height=rowGap+lineHeight;
-    const atlas=metrics?.baseline===undefined?undefined:atlasMetrics?.(font.fontSlot);
+    let atlas:AtlasLineMetrics|undefined;
+    if(metrics?.baseline!==undefined&&atlasMetrics){
+     atlas=atlases?.get(font.fontSlot);
+     if(!atlas){
+      atlas=atlasMetrics(font.fontSlot);
+      if(atlas)(atlases??=new Map()).set(font.fontSlot,atlas);
+     }
+    }
     const textOffsetY=atlas?metrics!.baseline!-((lineHeight-atlas.cellHeight*font.scale)/2+atlas.baseline*font.scale):0;
-    rows.push({kind:"text",text,blockIndex,sourceStart:rawOffset,character:character+start,top,height,gap:rowGap,...font,lineHeight,textOffsetY,...(metrics?.baseline!==undefined?{nativeBaseline:metrics.baseline}:{}),...(metrics?.paragraph?{nativeParagraph:metrics.paragraph}:{})});top+=height;yield rows[rows.length-1]!;}
+    const row:ReaderRow={kind:"text",text,blockIndex,sourceStart:rawOffset,character:character+start,top,height,gap:rowGap,
+     fontSlot:font.fontSlot,scale:font.scale,lineHeight,color:font.color,tracking:font.tracking,textAlign:font.textAlign,textOffsetY};
+    if(metrics?.baseline!==undefined)row.nativeBaseline=metrics.baseline;
+    if(metrics?.paragraph)row.nativeParagraph=metrics.paragraph;
+    rows.push(row);top+=height;yield row;
+   }
    character+=normalized.length+1;
   }else{
    const height=gap+readerMediaHeight(block,width,ratios[blockIndex],viewportHeight);
