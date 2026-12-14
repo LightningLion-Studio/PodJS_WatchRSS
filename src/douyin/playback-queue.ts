@@ -100,6 +100,9 @@ export class DouyinPlaybackQueue {
   get canFetchNextPage(){return this.hasMore;}
   /** Relative lookup in the published window. Pending feed pages are private until selection. */
   itemAtOffset(offset=0):DouyinItem|undefined{return this.items[this.index+offset];}
+  matchesPublishedTail(count:number,lastId:string|undefined){
+    return this.items.length===count&&this.items.at(-1)?.awemeId===lastId;
+  }
   snapshot():Omit<DouyinPlaybackQueueState,"item">&{item:DouyinItem|null}{return {item:this.items[this.index]??null,playlist:[...this.items],index:this.index,cursor:this.cursor,hasMore:this.hasMore};}
   /** Actual session-local removal set; native reason/count/timestamps are not recorded here. */
   /** Foreground reloads ignore metadata-only changes to other queue items. */
@@ -145,7 +148,17 @@ export class DouyinPlaybackQueue {
     const history=this.write(async()=>{await this.client.recordPresented?.(item);await this.client.recordHistory(item);});
     return Promise.all([history,this.saveSnapshot('recent',state as QueueSnapshot),this.saveSnapshot('queue',state as QueueSnapshot)]).then(()=>{});
   }
-  async prefetch():Promise<void>{if(this.fixedSources)return;const op=this.generation;for(const item of this.queued().slice(this.index+1,this.index+3)){if(op!==this.generation)return;await this.client.resolvePlayback(item.awemeId,{prefetch:true,feedItem:item,allowDetail:false});}}
+  async prefetch():Promise<void>{
+    if(this.fixedSources)return;
+    const op=this.generation;
+    // Keep both references stable across the first await, including a page
+    // boundary, without copying the rest of the published and pending items.
+    const next=this.queuedItem(this.index+1),following=this.queuedItem(this.index+2);
+    for(const item of [next,following]){
+      if(!item||op!==this.generation)return;
+      await this.client.resolvePlayback(item.awemeId,{prefetch:true,feedItem:item,allowDetail:false});
+    }
+  }
   /** Resolve one adjacent pager item without moving the persisted playback anchor. */
   async preview(direction:"next"|"previous",distance:1|2|3|4|5=1):Promise<DouyinResult<DouyinPlaybackQueueState>>{
     const epoch=this.previewGeneration,op=++this.previewRevisions[direction][distance-1],nav=this.generation;

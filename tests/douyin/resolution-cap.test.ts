@@ -36,6 +36,18 @@ test('portrait short edge overrides misleading labels and rejects a stale mirror
   }}}))).toBeNull();
 });
 
+test('admission deduplicates canonical addresses and preserves signed queries for transport',()=>{
+  const denied='https://fixture.invalid/video?sign=x%26y';
+  const alias='HTTPS://FIXTURE.INVALID:443/old/%2E%2e/video?sign=x%26y#time';
+  const other='https://fixture.invalid/video?sign=X%26y#time';
+  const low=variant('low',480,640,{playUrls:[alias,other,other]});
+  const oversized={...high,playUrl:denied};
+  const result=admitDouyinItem(old([oversized,low],alias));
+  expect(result?.variants).toEqual([{...low,playUrls:[other]}]);
+  expect(result?.playUrl).toBe('');
+  expect(admitDouyinItem(old([oversized,{...low,playUrl:alias}]))).toBeUndefined();
+});
+
 test('playback and storage share 480, 360, 540, 720, low and unknown ordering',()=>{
   const tiers=[
     variant('480',0,0,{definition:'480p',codec:'unknown'}),variant('360',0,0,{gearName:'normal_360p'}),

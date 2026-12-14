@@ -1,5 +1,5 @@
 import {PlaybackCache,playbackPayloadBytes} from './cache-budget.ts';
-import {applyPreferredDouyinPlayback,prefersLowMemoryDouyinRendition} from './playback-selector.ts';
+import {applyPreferredDouyinPlayback,douyinCodecRuntimePolicy,prefersLowMemoryDouyinRendition} from './playback-selector.ts';
 import {admitDouyinItem,withoutDouyinSource} from './playback-ingress.ts';
 import {projectJsonAsync} from "@podjs/framework/json";
 import {yieldWorkTurn} from "@podjs/framework/text-layout";
@@ -13,9 +13,21 @@ export interface RecentFeed extends DouyinFeedSnapshot { anchorAwemeId: string |
 export const emptyRecentFeed = (): RecentFeed => ({ items: [], cursor: null, hasMore: false, anchorAwemeId: null, savedAtMillis: 0, resolved: {} });
 export const QUEUE_KEY = "douyin.playback-queue.v1";
 export const FEED_KEY = "douyin.feed.v1", RECENT_KEY = "douyin.recent-window.v1";
+function normalizeItem(item:DouyinItem,seen:Set<string>){
+  const id=typeof item?.awemeId==='string'?item.awemeId.trim():'';
+  if(!id||typeof item.playUrl!=='string'||seen.has(id))return;
+  const url=item.playUrl.trim();
+  if(!url)return;
+  seen.add(id);
+  return id===item.awemeId&&url===item.playUrl?item:{...item,awemeId:id,playUrl:url};
+}
 export function normalizeItems(items: DouyinItem[]): DouyinItem[] {
-  const seen = new Set<string>();
-  return items.map(preferredItem).filter(item => { const id = typeof item?.awemeId === "string" ? item.awemeId.trim() : ""; if (!id || typeof item.playUrl !== "string" || !item.playUrl.trim() || seen.has(id)) return false; seen.add(id); return true; }).map(item => item.awemeId===item.awemeId.trim()&&item.playUrl===item.playUrl.trim()?item:{ ...item, awemeId: item.awemeId.trim(), playUrl: item.playUrl.trim() });
+  const seen=new Set<string>(),result:DouyinItem[]=[];
+  for(const input of items){
+    const item=normalizeItem(preferredItem(input),seen);
+    if(item)result.push(item);
+  }
+  return result;
 }
 /** Persistence must yield even when every item is already durable. */
 export async function normalizeItemsInTurns(input:DouyinItem[],limit=input.length):Promise<DouyinItem[]>{
@@ -70,14 +82,31 @@ function itemFields(item:DouyinItem):unknown[]{
   visit(item);return fields;
 }
 function sameFields(a:unknown[],b:unknown[]):boolean{return a.length===b.length&&a.every((value,i)=>value===b[i]);}
-const preferredItems=new PlaybackCache<DouyinItem,{fields:unknown[];item:DouyinItem;lowMemory:boolean}>(2*1024*1024,128,(value,key)=>playbackPayloadBytes([key,value]));
-function preferredItem(item:DouyinItem):DouyinItem{
+// Compare the live DTO to a committed record without allocating another
+// flattened copy. Keep array order, own keys and types, including nested URLs.
+function matchesItemFields(item:DouyinItem,fields:unknown[]){
+  let at=0;
+  const visit=(value:unknown):boolean=>{
+    if(Array.isArray(value)){
+      if(fields[at++]!=='array'||fields[at++]!==value.length)return false;
+      for(const member of value)if(!visit(member))return false;
+    }else if(value!==null&&typeof value==='object'){
+      const keys=Object.keys(value);
+      if(fields[at++]!=='object'||fields[at++]!==keys.length)return false;
+      for(const key of keys)if(fields[at++]!==key||!visit((value as Record<string,unknown>)[key]))return false;
+    }else return fields[at++]===typeof value&&fields[at++]===value;
+    return true;
+  };
+  return visit(item)&&at===fields.length;
+}
+const selectionPolicy=()=>douyinCodecRuntimePolicy.selectionVersion*2+Number(prefersLowMemoryDouyinRendition());
+const preferredItems=new PlaybackCache<DouyinItem,{fields:unknown[];item:DouyinItem;policy:number}>(2*1024*1024,128,(value,key)=>playbackPayloadBytes([key,value]));
+function preferredItem(item:DouyinItem,policy=selectionPolicy()):DouyinItem{
   if(!item||typeof item!=='object')return item;
-  const fields=itemFields(item),prior=preferredItems.get(item);
-  const lowMemory=prefersLowMemoryDouyinRendition();
-  if(prior&&prior.lowMemory===lowMemory&&sameFields(prior.fields,fields))return prior.item;
+  const prior=preferredItems.get(item);
+  if(prior&&prior.policy===policy&&matchesItemFields(item,prior.fields))return prior.item;
   const selected=applyPreferredDouyinPlayback(item);
-  preferredItems.set(item,{fields,item:selected,lowMemory});
+  preferredItems.set(item,{fields:itemFields(item),item:selected,policy});
   return selected;
 }
 export class DouyinFeedStore {
@@ -88,7 +117,7 @@ export class DouyinFeedStore {
   private readonly persisted=new PlaybackCache<string,{resolvedAtMillis:number;fields:unknown[]}>(4*1024*1024,200,(value,key)=>2*key.length+playbackPayloadBytes(value.fields));
   // Weak keys do not retain old pagers. A live unchanged DTO can outlast the
   // byte memo without forcing every bounded-queue save to parse it again.
-  private readonly durableItems=new WeakMap<DouyinItem,{fields:unknown[];resolvedAtMillis:number;revision:object}>();
+  private readonly durableItems=new WeakMap<DouyinItem,{fields:unknown[];resolvedAtMillis:number;revision:object;policy?:number}>();
   private readonly revisions=new Map<string,object>();
   private revision(id:string,replace=false){
     let value=this.revisions.get(id);if(!value||replace){value={};this.revisions.delete(id);this.revisions.set(id,value);}
@@ -99,7 +128,13 @@ export class DouyinFeedStore {
   constructor(private storage:DouyinStateStorage) {}
   memoryStats(){return {preferredEntries:preferredItems.size,preferredBytes:preferredItems.bytes,encodedEntries:0,encodedBytes:0,persistedEntries:this.persisted.size,persistedBytes:this.persisted.bytes};}
   private enqueue<T>(work:()=>Promise<T>):Promise<T>{const pending=this.writes.catch(()=>{}).then(work);this.writes=pending;return pending;}
-  private async metadata(key:string):Promise<SnapshotRecord|null>{const raw=await this.storage.get(snapshotRecordKey(key));if(raw===null)return null;const value=JSON.parse(raw);if(!Array.isArray(value?.ids)||value.ids.length>(key===QUEUE_KEY?200:40)||value.ids.some((id:unknown)=>typeof id!=='string'))throw Error('Invalid Douyin snapshot');return value;}
+  private decodeMetadata(key:string,raw:string|null):SnapshotRecord|null{
+    if(raw===null)return null;
+    const value=JSON.parse(raw);
+    if(!Array.isArray(value?.ids)||value.ids.length>(key===QUEUE_KEY?200:40)||value.ids.some((id:unknown)=>typeof id!=='string'))throw Error('Invalid Douyin snapshot');
+    return value;
+  }
+  private async metadata(key:string){return this.decodeMetadata(key,await this.storage.get(snapshotRecordKey(key)));}
   private async readLegacy(key:string):Promise<RecentFeed|undefined>{
     const raw=await traceServiceWork('douyin.store.get',()=>this.storage.get(key));
     if(raw===null)return;
@@ -158,13 +193,44 @@ export class DouyinFeedStore {
     const copy={...snapshot,items:[...snapshot.items]};return this.enqueue(()=>this.saveNow(key,copy));
   }
   private async saveNow(key:string,snapshot:RecentFeed,cleaning=false):Promise<void>{
-    const items=await normalizeItemsInTurns(snapshot.items,key===QUEUE_KEY?200:40),ids=items.map(item=>item.awemeId);
-    const originals=new Map(snapshot.items.filter(item=>typeof item?.awemeId==="string").map(item=>[item.awemeId.trim(),item]));
-    const knownRaw=await this.storage.get(PLAYBACK_ITEMS_KEY),known=new Set<string>(knownRaw?JSON.parse(knownRaw):[]);
+    // These keys share the store's serialized write lane. Fetch one coherent
+    // ownership view, then keep the existing commit-before-publication order.
+    const others=SNAPSHOTS.filter(other=>other!==key);
+    const [knownRaw,...otherRows]=await readDouyinState(this.storage,[PLAYBACK_ITEMS_KEY,...others.map(snapshotRecordKey)]);
+    const known=new Set<string>(knownRaw?JSON.parse(knownRaw):[]);
+    const shared=others.map((other,i)=>this.decodeMetadata(other,otherRows[i]??null));
+    const items:DouyinItem[]=[],seen=new Set<string>(),limit=key===QUEUE_KEY?200:40;
+    const compare:{original:DouyinItem;item:DouyinItem;resolvedAtMillis:number;policy:number}[]=[];
+    // On a move most rows already have a committed revision. Normalize and
+    // validate each such row in one pass. New/changed DTOs still use the
+    // bounded comparison, encoding and failure handling below.
+    let cursor=0;
+    while(cursor<snapshot.items.length&&items.length<limit){
+      await yieldWorkTurn().result;
+      traceServiceWork('douyin.store.normalize',()=>{
+        const start=cursor,deadline=Date.now()+2,priorCount=compare.length,policy=selectionPolicy();
+        do{
+          const original=snapshot.items[cursor++]!;
+          const live=this.durableItems.get(original);
+          // Matching committed fields already include the chosen URL and
+          // trimmed ID. Re-select when codec support or memory policy changes.
+          const unchanged=live&&live.policy===policy&&matchesItemFields(original,live.fields);
+          const selected=unchanged?original:live?applyPreferredDouyinPlayback(original):preferredItem(original,policy);
+          const item=normalizeItem(selected,seen);
+          if(!item)continue;
+          items.push(item);
+          const resolvedAtMillis=Number(snapshot.resolved[item.awemeId])||0;
+          if(live&&known.has(item.awemeId)&&live.revision===this.revisions.get(item.awemeId)&&
+            live.resolvedAtMillis===resolvedAtMillis&&(unchanged||matchesItemFields(item,live.fields))){live.policy=policy;continue;}
+          compare.push({original,item,resolvedAtMillis,policy});
+        }while(cursor<snapshot.items.length&&items.length<limit&&cursor-start<16&&compare.length-priorCount<4&&Date.now()<deadline);
+      });
+    }
+    const ids=items.map(item=>item.awemeId);
     // Commit small groups and their ownership index together. Larger legacy DTOs
     // remain supported as single-row batches. Publish memo state only after commit.
     const pending:{
-      id:string;original:DouyinItem;fields:unknown[];resolvedAtMillis:number;change:DouyinStateChange;
+      id:string;original:DouyinItem;fields:unknown[];resolvedAtMillis:number;policy:number;change:DouyinStateChange;
     }[]=[];
     let pendingBytes=0;
     const flush=async()=>{
@@ -177,22 +243,20 @@ export class DouyinFeedStore {
       for(const row of pending){
         const memo={fields:row.fields,resolvedAtMillis:row.resolvedAtMillis};
         this.persisted.set(row.id,memo);
-        this.durableItems.set(row.original,{...memo,revision:this.revision(row.id,true)});
+        this.durableItems.set(row.original,{...memo,policy:row.policy,revision:this.revision(row.id,true)});
       }
       pending.length=0;pendingBytes=0;
     };
     let compared=0;
-    for(const item of items){
+    for(const {original,item,resolvedAtMillis,policy} of compare){
       if(compared++%4===0)await yieldWorkTurn().result;
-      const fields=itemFields(item),resolvedAtMillis=Number(snapshot.resolved[item.awemeId])||0;
-      const original=originals.get(item.awemeId)??item,live=this.durableItems.get(original);
-      if(known.has(item.awemeId)&&live&&live.revision===this.revisions.get(item.awemeId)&&live.resolvedAtMillis===resolvedAtMillis&&sameFields(live.fields,fields))continue;
+      const fields=itemFields(item);
       let prior=this.persisted.get(item.awemeId);
       if(!prior&&known.has(item.awemeId)){const raw=await this.storage.get(playbackItemKey(item.awemeId));if(raw){const stored=JSON.parse(raw);prior={fields:itemFields(stored.item),resolvedAtMillis:Number(stored.resolvedAtMillis)||0};this.persisted.set(item.awemeId,prior);}}
       // Compare unchanged DTO fields before encoding. A byte-limited JSON memo
       // must not turn every 40-item save into 40 yields and re-encodes.
       if(prior&&known.has(item.awemeId)&&(!cleaning&&prior.resolvedAtMillis>resolvedAtMillis||prior.resolvedAtMillis===resolvedAtMillis&&sameFields(prior.fields,fields))){
-        this.durableItems.set(original,{fields,resolvedAtMillis,revision:this.revision(item.awemeId)});continue;
+        this.durableItems.set(original,{fields,resolvedAtMillis,policy,revision:this.revision(item.awemeId)});continue;
       }
       await yieldWorkTurn().result;
       const value=traceServiceWork('douyin.store.itemEncode',()=>JSON.stringify(item));
@@ -201,17 +265,20 @@ export class DouyinFeedStore {
       const bytes=3*(encoded.length+item.awemeId.length);
       if(pending.length&&(pendingBytes+bytes>96*1024||pending.length>=8))await flush();
       known.add(item.awemeId);
-      pending.push({id:item.awemeId,original,fields,resolvedAtMillis,change:{key:playbackItemKey(item.awemeId),value:encoded}});
+      pending.push({id:item.awemeId,original,fields,resolvedAtMillis,policy,change:{key:playbackItemKey(item.awemeId),value:encoded}});
       pendingBytes+=bytes;
       if(pendingBytes>=96*1024)await flush();
     }
     await flush();
     const {items:_,...fields}=snapshotWithItems(snapshot,items,[]),metadata:SnapshotRecord={...fields,ids};
     const referenced=new Set(ids);
-    for(const other of SNAPSHOTS)if(other!==key)for(const id of (await this.metadata(other))?.ids??[])referenced.add(id);
+    for(const record of shared)for(const id of record?.ids??[])referenced.add(id);
     const obsolete=[...known].filter(id=>!referenced.has(id));
-    await applyDouyinState(this.storage,[...obsolete.map(id=>({key:playbackItemKey(id),value:null})),
-      {key:snapshotRecordKey(key),value:JSON.stringify(metadata)},{key:PLAYBACK_ITEMS_KEY,value:JSON.stringify([...referenced])}]);
+    const ownership=JSON.stringify([...referenced]);
+    const changes:DouyinStateChange[]=[...obsolete.map(id=>({key:playbackItemKey(id),value:null})),
+      {key:snapshotRecordKey(key),value:JSON.stringify(metadata)}];
+    if(ownership!==knownRaw)changes.push({key:PLAYBACK_ITEMS_KEY,value:ownership});
+    await applyDouyinState(this.storage,changes);
     for(const id of obsolete){this.persisted.delete(id);this.revisions.delete(id);}
   }
   removeSource(id:string,url:string):Promise<void>{

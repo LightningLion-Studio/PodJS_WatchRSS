@@ -457,6 +457,10 @@ test('DYINTENT selects through delayed URL registration and rejects every stale 
  for(const [id,finish] of pending)if(id!=='50')finish('https://local/'+id);
  for(let k=0;k<30;k++)await Promise.resolve();expect(f.source()).toMatchObject({awemeId:'50',previewOnly:true,url:undefined});
  pending.get('50')!('https://local/50');for(let k=0;k<30;k++)await Promise.resolve();expect(f.source()).toMatchObject({awemeId:'50',previewOnly:false,url:'https://local/50'});expect(f.requests()).toBe(0);
+ // This suite swaps the client behind a shared proxy at the next fixture.
+ // Finish the coalesced save and check the durable selection before that swap.
+ await entry.queue!.persist();
+ expect((await client.restorePlaybackQueue()).anchorAwemeId).toBe('50');
 });
 
 for(const path of ['intent','legacy'] as const)test(`DYBACK ${path} reverse boundary exits once to the cover`,async()=>{
@@ -539,7 +543,10 @@ test('DYSWAP selecting a decoded neighbour publishes its authorized source synch
  f.controller.douyinPlay({item:a,playback:a,playlist:[a,b],immersive:true,hasMore:false});await f.controller.douyinNavigate({name:'player',awemeId:'a'});
  const entry=f.stack().at(-1)!,prepared=await f.controller.prepareDouyinAdjacent(entry,'next');expect(prepared).toBeDefined();
  lookupOverride=()=>new Promise(()=>{});proxyOverride=()=>new Promise(()=>{});
+ const queue=entry.queue!,fillAhead=queue.fillAhead.bind(queue);let fills=0;
+ queue.fillAhead=minimum=>{fills++;return fillAhead(minimum);};
  (f.controller.selectDouyinTarget as any)(entry,'next',1,prepared);
+ expect(fills).toBe(1);
  expect(entry.queue!.snapshot().index).toBe(1);expect(f.source()).toBe(prepared!.source);
  expect(f.source().previewOnly).not.toBe(true);expect(f.requests()).toBe(0);
  lookupOverride=undefined;proxyOverride=undefined;

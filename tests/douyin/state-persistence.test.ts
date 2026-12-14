@@ -168,3 +168,31 @@ test('short playback rows share bounded SQL transactions; history lookup reads o
   expect(reads.filter(key=>key.includes('history.row'))).toHaveLength(1);
  }finally{f.raw.close();}
 });
+
+test('a playback anchor change reads ownership once and leaves unchanged item and ownership rows untouched',async()=>{
+ const f=fixture();try{
+  const store=new DouyinFeedStore(f.storage);
+  const items=Array.from({length:40},(_,i)=>item(String(i)));
+  const snapshot={items,cursor:'after',hasMore:true,anchorAwemeId:'1',savedAtMillis:1,resolved:Object.fromEntries(items.map(x=>[x.awemeId,2]))};
+  await store.save(QUEUE_KEY,snapshot);
+  await store.save(FEED_KEY,{...snapshot,items:[...items.slice(0,3),item('kept')]});
+  await store.save(QUEUE_KEY,snapshot);
+  f.changes.length=0;
+  const read=f.storage.getMany.bind(f.storage);let reads=0;
+  f.storage.getMany=keys=>{reads++;return read(keys);};
+  await store.save(QUEUE_KEY,{...snapshot,anchorAwemeId:'7',savedAtMillis:4});
+  expect(reads).toBe(1);
+  expect(f.changes.map(chunk=>chunk.map(c=>c.key))).toEqual([[snapshotRecordKey(QUEUE_KEY)]]);
+  const fresh=new DouyinFeedStore(f.storage);
+  expect((await fresh.read(QUEUE_KEY))).toMatchObject({anchorAwemeId:'7',savedAtMillis:4});
+  expect((await fresh.read(FEED_KEY)).items.at(-1)?.awemeId).toBe('kept');
+  items[3]!.variants[0]!.playUrls=['https://video/3','https://video/mirror'];
+  await store.save(QUEUE_KEY,snapshot);
+  items[3]!.variants[0]!.playUrls![1]='https://video/updated';
+  await store.save(QUEUE_KEY,snapshot);
+  expect((await fresh.read(QUEUE_KEY)).items[3]!.variants[0]!.playUrls![1]).toBe('https://video/updated');
+  f.failNext();
+  await expect(store.save(QUEUE_KEY,{...snapshot,anchorAwemeId:'3'})).rejects.toThrow();
+  expect((await fresh.read(QUEUE_KEY)).anchorAwemeId).toBe('1');
+ }finally{f.raw.close();}
+});

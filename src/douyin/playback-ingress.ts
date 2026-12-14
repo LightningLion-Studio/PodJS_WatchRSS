@@ -2,9 +2,16 @@ import {DOUYIN_MAX_SHORT_EDGE,labeledResolution,normalizedDouyinResolution,apply
 import type {DouyinItem,DouyinVideoVariant} from './types.ts';
 
 /** Use canonical HTTP address identity for ownership; preserve signed transport URLs. */
-function address(value:unknown):string {
+function canonicalAddress(value:unknown):string {
   if(typeof value!=='string')return '';
-  const url=value.trim().split('#',1)[0]!;
+  const trimmed=value.trim(),hash=trimmed.indexOf('#');
+  const url=hash<0?trimmed:trimmed.slice(0,hash);
+  // A lower-case ASCII host, explicit path and no possible dot segment
+  // already have the identity produced below. Keep the signed query intact.
+  const start=url.startsWith('https://')?8:url.startsWith('http://')?7:0;
+  const slash=start?url.indexOf('/',start):-1;
+  if(slash>start&&/^[a-z0-9.-]+$/.test(url.slice(start,slash))&&
+    !url.includes('/.',slash)&&!url.includes('/%',slash))return url;
   const parts=/^(https?):\/\/([^/?]+)([^?]*)(.*)$/i.exec(url);
   if(!parts)return url;
   const scheme=parts[1]!.toLowerCase();
@@ -25,6 +32,20 @@ function address(value:unknown):string {
   return scheme+'://'+host+path.join('/')+parts[4];
 }
 
+// Canonicalize a repeated primary/mirror only once for this operation.
+// Never retain signed URLs across playback or account changes.
+function sourceAddresses(){
+  const keys=new Map<string,string>();
+  return (value:unknown)=>{
+    if(typeof value!=='string')return '';
+    const old=keys.get(value);
+    if(old!==undefined)return old;
+    const key=canonicalAddress(value);
+    if(keys.size<64)keys.set(value,key);
+    return key;
+  };
+}
+
 function oversized(variant:DouyinVideoVariant):boolean {
   const sides=[variant.width,variant.height].filter(n=>Number.isFinite(n)&&n>0);
   const label=labeledResolution(variant);
@@ -35,6 +56,7 @@ function oversized(variant:DouyinVideoVariant):boolean {
 /** Shared by wire DTOs and legacy playback records before they enter the app. */
 export function admitDouyinItem<T extends DouyinItem>(item:T):T|undefined {
   if(!item||typeof item.playUrl!=='string'||!Array.isArray(item.variants)||!item.variants.length)return item;
+  const address=sourceAddresses();
   const variants=item.variants.filter(v=>!!address(v?.playUrl));
   if(!variants.length)return item;
   const unsafe=variants.filter(oversized),unsafePrimary=new Set(unsafe.map(v=>address(v.playUrl)));
@@ -79,7 +101,7 @@ export function admitDouyinItem<T extends DouyinItem>(item:T):T|undefined {
 
 /** Remove the native-tested primary or the exact mirror that supplied the bytes. */
 export function withoutDouyinSource(item:DouyinItem,url:string):DouyinItem|undefined {
-  const key=address(url);
+  const address=sourceAddresses(),key=address(url);
   if(!key)return item;
   const variants=Array.isArray(item.variants)?item.variants:[];
   const remaining=variants.flatMap(v=>{
@@ -87,10 +109,10 @@ export function withoutDouyinSource(item:DouyinItem,url:string):DouyinItem|undef
     const mirrors=Array.isArray(v?.playUrls)?v.playUrls.filter(mirror=>address(mirror)!==key):undefined;
     return [mirrors&&mirrors.length!==v.playUrls?.length?{...v,playUrls:mirrors}:v];
   });
-  const selected=address(item.playUrl)===key;
+  const current=address(item.playUrl),selected=current===key;
   if(!selected&&remaining.length===variants.length&&remaining.every((v,i)=>v===variants[i]))return item;
   if(!remaining.length)return;
-  const retained=remaining.some(v=>address(v?.playUrl)===address(item.playUrl)
-    ||Array.isArray(v?.playUrls)&&v.playUrls.some(mirror=>address(mirror)===address(item.playUrl)));
+  const retained=remaining.some(v=>address(v?.playUrl)===current
+    ||Array.isArray(v?.playUrls)&&v.playUrls.some(mirror=>address(mirror)===current));
   return retained?{...item,variants:remaining}:applyPreferredDouyinPlayback({...item,playUrl:'',variants:remaining});
 }

@@ -121,6 +121,12 @@ framework `service-bench` example on that bundle. It compares raw JSON projectio
 and async feed mapping with the existing parser, including malformed values,
 duplicates, numeric edge cases, Unicode and cancellation.
 
+Run `bun build scripts/bench/playback-queue.ts --target=browser --format=iife --outfile=/tmp/queue.js`
+and then `cargo run --release -p podjs-runtime --example service-bench -- /tmp/queue.js` in the framework checkout.
+The synthetic 40- and 200-item queues exercise repeat saves and cold restore with production selection,
+normalization and serialization. Compare the checksums before comparing storage calls, yields and CPU time.
+The in-memory store and immediate timer responses exclude device I/O and scheduler delays.
+
 K23 full Douyin navigation: `bun scripts/bench/douyin-entry.ts --framework=<framework wt> --out=/tmp/entry.js`, then `PODJS_BENCH_KV_DIR=<new private scratch directory> cargo run -p podjs-runtime --example service-bench -- /tmp/entry.js` in the framework worktree. `--source-ref=dc26f46 --framework-ref=872698b` compiles the K23 baseline, `--original=false` covers RSS mode, and `--trace=false` checks default-off diagnostics. The runner mounts production WatchRSS/Solid routes, presses the actual connected home card, completes restore, BACKs, and checks the restored home route in the state written to the host Activity, and validates telemetry. Compare the `durable` objects between variants. Renderer/font/network/secure IO is synthetic; scratch KV uses real Rust lock/fsync/rename. Lifecycle clocks are deterministic while CPU profiling uses native `__benchNow`. There is no device/FPS assertion.
 
 `bun scripts/bench/feed-restore.ts --framework=<framework wt> --out=/tmp/restore.js` + the same `service-bench` command (scratch KV not needed) checks cached feed restoration against the old mapper on native QuickJS: 618 cases, preserving all item fields, own `__proto__`, key order, negative zero, nonfinite numbers, surrogate strings, malformed/mixed shapes, and feed/queue limits. It uses the production default host scheduler.

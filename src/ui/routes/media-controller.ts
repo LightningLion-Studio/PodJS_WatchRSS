@@ -802,7 +802,6 @@ export function createMediaRouteController(
       return;
     }
     startDouyinWindow(entry);
-    void queue.fillAhead(16).catch(()=>{});
     const item=result.data.item,old=entry.playback!;
     // The player supplies a decoded neighbour from this authorized route.
     // Selection still commits synchronously; no second cache/URL lookup gates it.
@@ -1100,8 +1099,8 @@ export function createMediaRouteController(
       appLogger.i('DouyinTiming',`persistenceBegin committed=${result.committed}`);
       await queue.settled();
     }).catch(error=>{if(dependencies.current()===entry)if(!isNetworkRecoveryCancellation(error))dependencies.setError(String(error));});
-    const state=entry.queue.snapshot();
-    if(state.item)douyinStock.consume(state.item.awemeId);
+    const item=entry.queue.itemAtOffset();
+    if(item)douyinStock.consume(item.awemeId);
     startDouyinWindow(entry);
   };
 
@@ -1114,10 +1113,9 @@ export function createMediaRouteController(
     const queue=entry.queue,anchor=state.item?.awemeId,count=state.playlist.length,tail=state.playlist.at(-1)?.awemeId;
     void queue.fillAhead(16).then(()=>{
       if(dependencies.current()!==entry||entry.queue!==queue)return;
-      const fresh=queue.snapshot();
       // A full bounded pager evicts its head on refill, so its length stays
       // unchanged. Publish the new tail before the next gesture needs it.
-      if(fresh.item?.awemeId===anchor&&(fresh.playlist.length!==count||fresh.playlist.at(-1)?.awemeId!==tail))startDouyinWindow(entry);
+      if(queue.itemAtOffset()?.awemeId===anchor&&!queue.matchesPublishedTail(count,tail))startDouyinWindow(entry);
     }).catch(()=>{});
     if(entry.playback?.immersive)douyinPreload.start(entry,state.playlist,state.item?.awemeId,'active',{
       isForeground:id=>dependencies.current()===entry&&entry.queue?.itemAtOffset()?.awemeId===id,

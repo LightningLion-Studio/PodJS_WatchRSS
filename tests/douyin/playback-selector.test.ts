@@ -50,3 +50,17 @@ test('cap admission rejects physical 4K despite misleading labels before watch r
 test('resolution labels remain useful when encoded dimensions are absent',()=>{
  expect(normalizedDouyinResolution({width:0,height:0,definition:'540p'} as DouyinVideoVariant)).toBe(540);
 });
+
+test('an unchanged item follows later HEVC hardware confirmations and withdrawals',()=>{
+ const hw={codec:'h265',width:480,height:832,playUrl:'https://example.invalid/hevc',bitrate:500} as const;
+ const avc={codec:'h264',width:360,height:640,playUrl:'https://example.invalid/avc',bitrate:500} as const;
+ const clip={awemeId:'memo',playUrl:avc.playUrl,variants:[avc,hw]} as DouyinItem;
+ try{
+  douyinCodecRuntimePolicy.confirmHevcSize(hw,false);
+  expect(normalizeItems([clip])[0]?.playUrl).toBe(avc.playUrl);
+  douyinCodecRuntimePolicy.confirmHevcSize(hw,true,true);
+  expect(normalizeItems([clip])[0]?.playUrl).toBe(hw.playUrl);
+  douyinCodecRuntimePolicy.confirmHevcSize(hw,true,false);
+  expect(normalizeItems([clip])[0]?.playUrl).toBe(avc.playUrl);
+ }finally{douyinCodecRuntimePolicy.confirmHevcSize(hw,false);}
+});

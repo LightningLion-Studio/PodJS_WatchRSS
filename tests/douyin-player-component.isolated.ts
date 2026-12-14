@@ -1495,6 +1495,11 @@ test('PERFVIDEO reports the real frame for its native generation after cached pi
   emit({hasRenderedFirstFrame:true,hasCachedFirstFrame:true});await flush();expect(live()).toHaveLength(0);expect(captured).toBe(0);
   emit({hasRenderedFirstFrame:true,hasCachedFirstFrame:false});await flush();
   emit({hasRenderedFirstFrame:true,hasCachedFirstFrame:false});await flush();
+  // The held prepare cannot complete the capture. Advance the fixture's
+  // deferred startup work and verify duplicate receipts only capture once.
+  expect(captured).toBe(0);
+  for(const tick of [...ticks])tick();
+  await flush();
   console.info('PERFVIDEO actual-frame receipts',live().length);
   expect(live()).toHaveLength(1);expect(captured).toBe(1);
   expect(live()[0]).toMatchObject({seq:17,source_generation:71});
