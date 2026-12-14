@@ -1,4 +1,5 @@
 import {measuredLines} from '../reader/measured-text.ts';
+import {tryAtlasLines} from '@podjs/framework/text-lines';
 import type {Article} from './service.ts';
 
 type Measure = (size: number) => (text: string) => number;
@@ -56,7 +57,7 @@ interface CardLayout {
   geometry:FeedCardGeometry;
 }
 
-export function createFeedCardLayouts(measure: Measure) {
+export function createFeedCardLayouts(measure: Measure, atlasSlot?: (size:number)=>number) {
   const cache=new Map<string,CardLayout>();
   const titleWidth=measure(14);
   const titles=probeWidths(titleWidth),summaries=probeWidths(measure(9));
@@ -76,9 +77,13 @@ export function createFeedCardLayouts(measure: Measure) {
         resetWidths();lastWidth=width;lastFont=fontRevision;
       }
       const padding=image?8:9,available=width-2*padding-badgeSpace;
-      const title=sameTitle?last.geometry.title:measuredLines(article.title,available,titles.measure,2,firstIndent);
+      const title=sameTitle?last.geometry.title:
+        (atlasSlot && tryAtlasLines(article.title,available,atlasSlot(14),2,firstIndent)) ??
+        measuredLines(article.title,available,titles.measure,2,firstIndent);
       // The unread dot changes the title indent only.
-      const lines=sameSummary?undefined:measuredLines(excerpt,available,summaries.measure,2);
+      const lines=sameSummary?undefined:
+        (atlasSlot && tryAtlasLines(excerpt,available,atlasSlot(9),2)) ??
+        measuredLines(excerpt,available,summaries.measure,2);
       const summary=lines?lines.join('\n'):last!.geometry.summary;
       const summaryLines=lines?lines.length:last!.summaryLines;
       const textHeight=title.length*18+2+summaryLines*9.9;

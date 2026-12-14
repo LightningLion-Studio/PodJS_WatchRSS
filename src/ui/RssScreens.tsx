@@ -16,7 +16,8 @@ import {createFontGeometryRevision} from "@podjs/framework/font-geometry";
 import {onMemoryTrim} from "@podjs/framework/memory";
 import type { Article } from "./service.ts";
 
-const measureFor=(size:number)=>(text:string)=>getOps().measureText(text,size===21?23:size===14?1:size===9?19:size===12?0:20);
+const fontSlot=(size:number)=>size===21?23:size===14?1:size===9?19:size===12?0:20;
+const measureFor=(size:number)=>(text:string)=>getOps().measureText(text,fontSlot(size));
 /** Native EmptyStateCard: 14dp surface card, titleLarge 21/26 + bodySmall 12/14 subtitle. */
 export function feedEmptyStateEntry(title:string,subtitle:string,width:number):ScrollEntry {
   const wrapped=measuredLines(subtitle,width-36-24,measureFor(12));
@@ -80,7 +81,7 @@ export function RssFeedScreen(props:{width:number;height:number;title:string;act
     ...(props.leading??[]),
   ]);
   type ArticleRowData = {article: Article; geometry: FeedCardGeometry; imageUrl: Article["imageUrl"]};
-  const articleGeometry=createFeedCardLayouts(measureFor);
+  const articleGeometry=createFeedCardLayouts(measureFor,fontSlot);
   const articleGap=8;
   const articleScope={};
   onCleanup(onMemoryTrim(4,level=>{if(level>0)articleGeometry.clear();}));
