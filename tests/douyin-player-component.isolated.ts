@@ -261,8 +261,15 @@ test('an old prepare completing after a new owner cannot start or stop that owne
  mountRetained('bili');await flush();resolve(state('ready'));await flush();expect(plays).toBe(1);expect(legacyStops).toBe(0);
 });
 test('real session playback releases sessions without stopping the shared legacy player',async()=>{
- sessionsCapable=true;decoderLimit=2;const f=mountRetained();await flush();expect(prepares).toHaveLength(0);
- f.dispose();await flush();expect(sessionReleases).toBeGreaterThanOrEqual(2);expect(legacyStops).toBe(0);
+ sessionsCapable=true;decoderLimit=2;sessionCalls.length=0;
+ const release=sessionPort.release,released:string[]=[];
+ sessionPort.release=async(...args:string[])=>{released.push(args[0]);return release();};
+ try{
+  const f=mountRetained();await flush();expect(prepares).toHaveLength(0);
+  const owned=sessionCalls.filter(c=>c.method==='prepare').map(c=>c.sessionId);
+  expect(owned).toHaveLength(1);
+  f.dispose();await flush();expect(released).toEqual(owned);expect(legacyStops).toBe(0);
+ }finally{sessionPort.release=release;}
 });
 test('returning to the retained Douyin page prepares again at the observed position',async()=>{
  const f=mountRetained();await flush();f.setActive(false);await flush();f.setActive(true);await flush();
@@ -719,8 +726,10 @@ test('DYDRAG native strip owns bounds during drag, including adoption of a late 
  try{
   const source=(id:string)=>({platform:'douyin' as const,immersive:true,awemeId:id,url:'managed/'+id,title:id});
   createRoot(stop=>{stops.push(stop);return VideoPlayerScreen({source:source('a'),width:233,height:233,active:true,offset:0,round:true,onNext:()=>{},onPrevious:()=>{},onSelectTarget:()=>{},onPrepareAdjacent:async d=>({key:d==='next'?'b':'z',source:source(d==='next'?'b':'z')})});});
-  await flush();await flush();const g=gestures[0];g.onPanStart({dy:-12});g.onPanMove({dy:-90});await flush();sessionCalls.length=0;
-  g.onPanMove({dy:-120});await flush();
+  await flush();await flush();const g=gestures[0];sessionCalls.length=0;
+  g.onPanStart({dy:-12});g.onPanMove({dy:-90});await flush();
+  expect(sessionCalls.filter(c=>c.method==='setBounds')).toHaveLength(0);
+  sessionCalls.length=0;g.onPanMove({dy:-120});await flush();
   expect(sessionCalls.some(c=>c.method==='transition'&&c.progress===120/233)).toBe(true);
   expect(sessionCalls.filter(c=>c.method==='setBounds')).toHaveLength(0);
  }finally{sessionPort.setBounds=saved;}

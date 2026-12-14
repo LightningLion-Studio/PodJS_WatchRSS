@@ -1040,8 +1040,15 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     if(deferredPan&&!replayingDeferred){deferredPan.distanceY=distanceY;return;}
     if(props.source.platform!=="douyin"||dragSettling||distanceY===0)return;
     const direction:DouyinPagerDirection=distanceY<0?"up":"down",progress=douyinPagerProgress(distanceY,pagerLength()),revision=dragRevision;
-    setDragProgress(progress);
-    if(direction!==dragDirection){setNativeDrag(false);dragDirection=direction;setDragAxis(direction);dragTarget=undefined;dragTargetPromise=ensureDragTarget(direction,revision);}
+    if(direction!==dragDirection){
+      // Publish the axis and its surface owner together. An intermediate
+      // translated setBounds would otherwise interrupt the native strip.
+      batch(()=>{
+        setDragProgress(progress);setNativeDrag(false);dragDirection=direction;
+        setDragAxis(direction);dragTarget=undefined;
+        dragTargetPromise=ensureDragTarget(direction,revision);
+      });
+    }else setDragProgress(progress);
     if(usingSessions()&&dragTarget&&sessionPool!.selectStandby(dragTarget.key,true)){setNativeDrag(true);setDragPoster(null);
       void transitionPages(progress,direction).catch(value=>{if(revision===dragRevision&&!cancelledSessionError(value))void degradeSessions(value);});
     }
