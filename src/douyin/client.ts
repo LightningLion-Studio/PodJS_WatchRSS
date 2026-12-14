@@ -51,6 +51,20 @@ interface FeedRequestOptions {
   background?:import('../cloud/types.ts').RequestLifetime;
 }
 export interface DouyinPlaybackOptions {/** A reload owns a new request even if an abandoned resolution is still pending. */freshRequest?:boolean;forceRefresh?:boolean;prefetch?:boolean;feedItem?:DouyinItem;allowDetail?:boolean}
+// A bounded, unique pager cannot lose a later row to a duplicate before
+// the anchor. Imported or edited lists still deduplicate from the start.
+function recentStart(items:DouyinItem[],anchor:string){
+  if(items.length>200)return -1;
+  const seen=new Set<string>();
+  let start=-1;
+  for(let i=0;i<items.length;i++){
+    const id=items[i]?.awemeId;
+    if(typeof id!=='string'||!id||id.trim()!==id||seen.has(id))return -1;
+    seen.add(id);
+    if(id===anchor)start=i;
+  }
+  return start;
+}
 export class DouyinClient {
   private reloadSequence=0;
   private detailCacheTokens=new Map<string,object>();
@@ -492,7 +506,10 @@ export class DouyinClient {
   restoreFeed(){return this.restoreSnapshot('feed');}
   async saveRecentWindow(items:DouyinItem[],anchorAwemeId:string,cursor:string|null,hasMore:boolean){
     const generation=this.authGeneration;
-    const normalized=await normalizeItemsInTurns(items),index=normalized.findIndex(x=>x.awemeId===anchorAwemeId);if(index<0||generation!==this.authGeneration)return;
+    const start=recentStart(items,anchorAwemeId);
+    const normalized=start<0?await normalizeItemsInTurns(items):await normalizeItemsInTurns(items.slice(start),40);
+    const index=normalized.findIndex(item=>item.awemeId===anchorAwemeId);
+    if(index<0||generation!==this.authGeneration)return;
     const bootstrap=normalized.slice(index,index+40),window=bootstrap.slice(0,4);
     const snapshot={anchorAwemeId,cursor,hasMore,savedAtMillis:this.now(),resolved:Object.fromEntries(bootstrap.map(item=>[item.awemeId,this.feedCache.get(item.awemeId)?.resolvedAtMillis??0]))};
     await this.feedStore.save(RECENT_KEY,{...snapshot,items:window});

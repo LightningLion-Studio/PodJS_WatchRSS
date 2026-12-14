@@ -88,6 +88,31 @@ test("persistent cache tolerates corruption, deduplicates, bounds windows and pr
   const queue=new DouyinPlaybackQueue(client,{items,selectedAwemeId:"80"});expect(queue.snapshot().playlist).toHaveLength(40);expect(queue.snapshot().item?.awemeId).toBe("80");
 });
 
+test("saving a unique pager only examines variants inside its upcoming 40 playable items",async()=>{
+  const f=fixture(),client=f.make(),visited=new Set<number>();
+  const rows=Array.from({length:200},(_,i)=>{
+    const row=item(String(i)),variants=row.variants;
+    return {...row,get variants(){visited.add(i);return variants;}};
+  });
+  rows[127]!.playUrl="";
+  await client.saveRecentWindow(rows,"120","end",false);
+  const stored=await new DouyinFeedStore(f.store).read(FEED_KEY);
+  expect(stored.items.map(row=>row.awemeId)).toEqual(rows.slice(120,161).filter(row=>row.playUrl).map(row=>row.awemeId));
+  expect(stored.anchorAwemeId).toBe("120");
+  expect(Math.min(...visited)).toBe(120);
+  expect(Math.max(...visited)).toBeLessThan(164);
+});
+
+test("a recent window preserves the first valid occurrence across the anchor and leaves a missing anchor alone",async()=>{
+  const f=fixture(),client=f.make();
+  const rows=[item(" a "),{...item("b"),playUrl:""},item("c"),item("a"),item("b"),item(" d "),item("c")];
+  await client.saveRecentWindow(rows,"c","next",true);
+  await client.saveRecentWindow(rows,"missing","lost",false);
+  const stored=await new DouyinFeedStore(f.store).read(FEED_KEY);
+  expect(stored.items.map(row=>row.awemeId)).toEqual(["c","b","d"]);
+  expect(stored).toMatchObject({cursor:"next",hasMore:true,anchorAwemeId:"c"});
+});
+
 test("logout clears feed/recent cache but preserves local watch history",async()=>{
   const f=fixture(),client=f.make();await client.fetchFeedPage();await client.recordHistory(item("2"));await client.saveRecentWindow([item("2")],"2",null,false);await client.logout();
   expect((await f.make().restoreFeed()).items).toEqual([]);expect(await client.listHistory()).toHaveLength(1);
