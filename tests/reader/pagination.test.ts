@@ -114,3 +114,34 @@ test('idle pagination groups cheap rows with a hard cap and respects a short fra
   if(!tick)expect(turns).toBeLessThan(rows/8);
  }
 });
+
+test('batching line ends keeps the first partial page, repeated chords, CRLF offsets and cached pages',async()=>{
+ const {createBookPaginator}=await import('../../src/reader/pagination.ts');
+ const blocks:ContentBlock[]=[
+  {type:'text',style:'body',text:'起点'},
+  {type:'text',style:'body',text:'每行文字测试内容甲乙丙丁戊己庚辛\r\n第一行甲乙丙丁戊己庚辛壬癸'.repeat(16)},
+  {type:'text',style:'body',text:'保持原有回退路径 😀'.repeat(3)},
+ ];
+ const expected=paginateBook(blocks,options);
+ const restarts:number[]=[];
+ const paginate=createBookPaginator(options.measure,(text,_slot,scale,tracking,widths,restart)=>{
+  if(text.includes('😀'))return;
+  restarts.push(restart);
+  const ends:number[]=[];
+  for(let at=0,row=0;at<text.length;){
+   let end=at;
+   while(end<text.length&&text[end]!=='\n'&&options.measure(text.slice(at,end+1))*scale+(end-at)*tracking<=widths[row]!)end++;
+   if(text[end]==='\n')end++;
+   if(end===at)throw Error('test needs a usable chord');
+   ends.push(end);at=end;
+   if(++row===widths.length)row=restart;
+  }
+  return ends;
+ });
+ const work=paginate.prepare(blocks,options,{rowLimit:512});
+ await work.done;
+ expect(restarts).toHaveLength(1);
+ expect(restarts[0]).toBeGreaterThan(0);
+ expect(paginate(blocks,options)).toEqual(expected);
+ expect(restarts).toHaveLength(1);
+});

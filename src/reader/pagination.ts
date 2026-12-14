@@ -1,4 +1,4 @@
-import {preparePageWindow,type MeasureTextBatch} from '@podjs/framework/progressive-pages';
+import {preparePageWindow,type MeasureAtlasBreaks,type MeasureTextBatch} from '@podjs/framework/progressive-pages';
 import type {TextLayoutSliceOptions} from '@podjs/framework/text-layout';
 import {readerMediaRatio} from './media-geometry.ts';
 import type {ContentBlock} from './content.ts';
@@ -9,7 +9,7 @@ import type {ReaderPreset} from './preset.ts';
 export interface PageAnchor {section:'header'|'body'|'footer';character:number;blockIndex:number;sourceStart:number;sectionOffset:number}
 export interface PageLine {row:ReaderRow;left:number;top:number;width:number}
 export interface BookPage {anchor:PageAnchor;lines:PageLine[];controls?:{index:number;offset:number;height:number}[];loading?:number;sourceByteStart?:number}
-export interface PaginationOptions {width:number;height:number;round:boolean;fontSize:number;preset?:ReaderPreset;measure:(text:string,slot:number)=>number;measureBatch?:MeasureTextBatch;measureWithHint?:(first:string,hint:string,slot:number)=>number;ratios?:Readonly<Record<number,number>>;header?:readonly number[];footer?:readonly number[];unloaded?:(index:number)=>boolean}
+export interface PaginationOptions {width:number;height:number;round:boolean;fontSize:number;preset?:ReaderPreset;measure:(text:string,slot:number)=>number;measureBatch?:MeasureTextBatch;measureBreaks?:MeasureAtlasBreaks;measureWithHint?:(first:string,hint:string,slot:number)=>number;ratios?:Readonly<Record<number,number>>;header?:readonly number[];footer?:readonly number[];unloaded?:(index:number)=>boolean}
 /** The entire line rectangle, including its top and bottom corners, fits the circle. */
 export function circleLineBounds(width:number,height:number,top:number,lineHeight:number,round:boolean,margin=6){
  if(!round)return {left:14,width:Math.max(1,width-28)};
@@ -61,6 +61,24 @@ function* controlPages(width:number,height:number,round:boolean,section:'header'
   }
  if(page)yield page;
 }
+// A block may start partway down a page. Measure that suffix once, then
+// repeat the same chord widths as each new page starts. The paginator still
+// owns every anchor, paragraph gap and cooperative yield.
+function atlasBreaks(text:string,startY:number,font:{lineHeight:number;fontSlot:number;scale:number;tracking:number},options:PaginationOptions){
+ const {measureBreaks,width,height,round}=options;
+ if(!measureBreaks||text.length<16||text.length>1024||!(font.lineHeight>=1))return;
+ const widths:number[]=[];
+ const add=(top:number)=>{
+  for(;top+font.lineHeight<=height-34&&widths.length<=64;top+=font.lineHeight)
+   widths.push(circleLineBounds(width,height,top,font.lineHeight,round).width);
+ };
+ if(startY!==12)add(startY);
+ const restart=widths.length;
+ add(12);
+ if(widths.length===restart||widths.length>64)return;
+ return measureBreaks(text,font.fontSlot,font.scale,font.tracking,widths,restart);
+}
+
 /** Build discrete pages from source text. No continuous-scroll offsets or viewport cropping. */
 export function* paginateBookSteps(blocks:readonly ContentBlock[],options:PaginationOptions):Generator<void,BookPage[]>{
  const {width,height,round}=options,pages:BookPage[]=[];
@@ -84,27 +102,35 @@ export function* paginateBookSteps(blocks:readonly ContentBlock[],options:Pagina
   // Progress addresses the original UTF-16 text. Output rows advance in
   // order, so only the next removed CR and the accumulated shift are needed.
   let nextPair=block.text.indexOf('\r\n'),removed=0;
-  const units=text.split(/(\n)/).flatMap(part=>part==='\n'?['\n']:breakUnits(part));
+  if(page?.lines.length)y+=6;
+  const cuts=atlasBreaks(text,page?y:12,font,options);
+  let cut=0;
+  const units=cuts?[]:text.split(/(\n)/).flatMap(part=>part==='\n'?['\n']:breakUnits(part));
   // Each unit covers a contiguous range in the normalized source. The end
   // stays fixed even when only part of a long word fits on this row.
   let end=0;
   const ends=units.map(unit=>end+=unit.length);
-  const simple=!/[\uD800-\uDFFF]/.test(text)&&!MARK.test(text);
+  const simple=!!cuts||!/[\uD800-\uDFFF]/.test(text)&&!MARK.test(text);
   let unit=0,position=0,paragraphEnd=units.indexOf("\n"),lastCount=8;
   if(paragraphEnd<0)paragraphEnd=units.length;
   const scaled=(value:string,width:number)=>width*font.scale+(font.tracking?Math.max(0,(simple?value.length:graphemes(value).length)-1)*font.tracking:0);
   const measure=(value:string)=>scaled(value,options.measure(value,font.fontSlot));
-  if(page?.lines.length)y+=6;
-  while(unit<units.length){
+  while(cuts?cut<cuts.length:unit<units.length){
    let sourceStart=position+removed;
    while(nextPair>=0&&nextPair<sourceStart){removed++;sourceStart++;nextPair=block.text.indexOf('\r\n',nextPair+2);}
    if(!page||y+lineHeight>height-34)newPage(anchor('body',character+position,blockIndex,sourceStart));
    let bounds=circleLineBounds(width,height,y,lineHeight,round);
    // A tall font can make the first polar chord too narrow. Move down to a usable chord.
-   const first=simple?text[position]!:(graphemes(units[unit]!)[0]??'');
-   while(bounds.width<measure(first)&&y+lineHeight<height/2){y+=2;bounds=circleLineBounds(width,height,y,lineHeight,round);}
+   if(!cuts){
+    const first=simple?text[position]!:(graphemes(units[unit]!)[0]??'');
+    while(bounds.width<measure(first)&&y+lineHeight<height/2){y+=2;bounds=circleLineBounds(width,height,y,lineHeight,round);}
+   }
    let line='',consumed=0;
-   if(unit===paragraphEnd){unit++;consumed=1;}
+   if(cuts){
+    const end=cuts[cut++]!;
+    line=text.slice(position,text[end-1]==='\n'?end-1:end);
+    consumed=end-position;
+   }else if(unit===paragraphEnd){unit++;consumed=1;}
    else {
     const fits=(count:number)=>measure(text.slice(position,ends[unit+count-1]))<=bounds.width;
     let low=0,high=Math.min(paragraphEnd-unit,256),estimated=Math.min(high,lastCount);
@@ -369,7 +395,7 @@ export function bookPageForAnchor(pages:readonly BookPage[],target:PageAnchor):n
 }
 
 /** Cache body geometry across mode switches and header/action updates. Native measurement is expensive. */
-export function createBookPaginator(measure:PaginationOptions['measure']){
+export function createBookPaginator(measure:PaginationOptions['measure'],measureBreaks?:MeasureAtlasBreaks){
  let resized=new WeakMap<BookPage[],{ratios:PaginationOptions["ratios"];pages:BookPage[]}>();
  let bodies=new WeakMap<readonly ContentBlock[],Map<string,BookPage[]>>(),compositions=new WeakMap<BookPage[],Map<string,BookPage[]>>();const widths=new Map<string,number>();
  const measured=(text:string,slot:number)=>{
@@ -381,7 +407,7 @@ export function createBookPaginator(measure:PaginationOptions['measure']){
   const key=configurationKey(options);
   let configurations=bodies.get(blocks);if(!configurations){configurations=new Map();bodies.set(blocks,configurations);}
   let body=configurations.get(key);
-  if(!body){body=paginateBook(blocks,{...options,ratios:undefined,measure:measured,header:undefined,footer:undefined});if(configurations.size>=2)configurations.delete(configurations.keys().next().value!);configurations.set(key,body);}
+  if(!body){body=paginateBook(blocks,{...options,ratios:undefined,measure:measured,measureBreaks,header:undefined,footer:undefined});if(configurations.size>=2)configurations.delete(configurations.keys().next().value!);configurations.set(key,body);}
   // Media occupy separate pages. Updating decoded ratios must not measure or
   // paginate the article text again, or change any source page anchor.
   const cached=resized.get(body);
@@ -410,7 +436,7 @@ export function createBookPaginator(measure:PaginationOptions['measure']){
   if(configurations.has(key))return {done:Promise.resolve(),cancel(){}};
   // Publish the complete page array only. Building a second index of void
   // step results and scheduling one timer per line both compete with input.
-  const steps=paginateBookSteps(blocks,{...options,ratios:undefined,measure:measured,header:undefined,footer:undefined});
+  const steps=paginateBookSteps(blocks,{...options,ratios:undefined,measure:measured,measureBreaks,header:undefined,footer:undefined});
   return preparePageWindow(steps,pages=>{
    if(configurations!.size>=2)configurations!.delete(configurations!.keys().next().value!);
    configurations!.set(key,pages);

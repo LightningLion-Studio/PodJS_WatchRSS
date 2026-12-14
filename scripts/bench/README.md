@@ -187,3 +187,19 @@ The fixture checks exact wrapping or an explicit fallback over 32,000 inputs,
 then compares every card in a fixed set of 24. Direct width calls exclude
 requests handled by the native line helper. Both paths must produce identical
 card geometry.
+
+### Variable page widths
+
+Build the framework gallery for Android Watch to obtain a static atlas in slots
+0 to 2. From the app root, set `FW` to the linked framework checkout and run
+
+```sh
+bun build scripts/bench/page-layout.ts --target=browser --format=iife --outfile=/tmp/page-layout.js
+"$FW/target/release/examples/reader-entry" /tmp/page-layout.js "$FW/dist/android-watch/main.pak"
+```
+
+This compares every page and source anchor in 2,000 seeded documents, including
+mixed characters, variable spacing, hard wraps, empty lines and partial pages.
+Both paths use the same mapped slots. The WatchRSS system-font package needs
+the device font provider and cannot stand in for the gallery on the host.
+The repeated article timings measure QuickJS pagination CPU only.

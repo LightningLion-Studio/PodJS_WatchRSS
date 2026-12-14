@@ -7,7 +7,7 @@ import {watchAppVersion} from '../core/app-version';
 import {resolvedReaderStyle,type TypographyRole} from '../reader/preset';
 import {localPageIndex} from '../reader/book-page-index';
 import {framePreparationSlackMs,requestFramePreparation,cancelFramePreparation} from '@podjs/framework/text-layout';
-import {atlasWidthBatch} from '@podjs/framework/progressive-pages';
+import {atlasLineBreaks,atlasWidthBatch} from '@podjs/framework/progressive-pages';
 import {ProgressiveBook,type BookPosition} from '../reader/progressive-book';
 import {SourcePageBook} from '../reader/source-page-book';
 import {ImportedPageBook} from '../reader/imported-page-book';
@@ -286,7 +286,7 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
   const round=()=>getDisplayMetrics().shape==='round';
   const measurePageText=(text:string,slot:number)=>getOps().measureText(text,slot);
   const measureBatch=atlasWidthBatch(measurePageText);
-  const paginateCached=createBookPaginator(measurePageText);
+  const paginateCached=createBookPaginator(measurePageText,atlasLineBreaks());
   onCleanup(onMemoryTrim(5,level=>{setMemoryPressure(level);const document=windowed();if(document)document.trimMemory(documentAnchorAt(document.layout(),scroller.offset(),headerHeight()),level);if(level>0){layoutContent.trimMemory();paginateCached.trimMemory();}}));
   let previousFontGeometry=fontGeometry(),previousBookFonts=fonts();
   createEffect(()=>{
