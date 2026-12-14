@@ -46,7 +46,9 @@ export function RssFeedScreen(props:{width:number;height:number;title:string;act
     const range=settled();
     if(!range||scrolling()||props.active===false||range.items!==props.items||!range.visible.length)return;
     const stop=props.onPrepareVisible?.(range.visible);
-    if(stop)onCleanup(stop);
+    // Some service adapters supply an async no-op for unknown operations.
+    // Only a synchronous disposer can be registered with Solid.
+    if(typeof stop==='function')onCleanup(stop);
   });
   function requestVisible(first:number,last:number) {
     const start=entries().length;

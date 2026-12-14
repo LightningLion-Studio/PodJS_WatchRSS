@@ -37,6 +37,7 @@ mock.module('../src/ui/ScrollEntries.tsx',()=>({ScrollEntries:(props:any)=>{
  return null;
 }}));
 const {RssFeedScreen}=await import('../src/ui/RssScreens.tsx');
+const {measuredLines}=await import('../src/reader/measured-text.ts');
 const fixtures=Array.from({length:300},(_,i)=>({
  id:String(i),title:'离线阅读标题'+i+'文本'.repeat(18),excerpt:'离线摘要'+i+'内容'.repeat(63),read:false,
 }));
@@ -50,26 +51,49 @@ test('RSS geometry only measures new or changed cards and invalidates with host 
  });
  await settle();
  const measure=(update:()=>void)=>{const start=performance.now();calls=0;update();return {calls,ms:performance.now()-start};};
+ // Recompute each card without sharing widths or geometries. A minimum call
+ // count cannot tell a stale line from a correctly cached measurement.
+ function checkGeometry(){
+  const probe=(text:string)=>text===' '?space:text.length*8*fontScale;
+  const available=width()-36-2*9;
+  let top=0;
+  expect(list.indexedEntries.entries.length).toBe(items().length);
+  for(const [i,article] of items().entries()){
+   const row=list.indexedEntries.entries[i];
+   const firstIndent=article.read?0:7+space;
+   const title=measuredLines(article.title,available,probe,2,firstIndent);
+   const summary=measuredLines(article.excerpt,available,probe,2);
+   const height=title.length*18+2+summary.length*9.9+18;
+   expect(row.data.geometry).toEqual({padding:9,rightPadding:9,firstIndent,title,summary:summary.join('\n'),height,top:9});
+   expect(row.top).toBe(top);expect(row.height).toBe(height);
+   top+=height+8;
+  }
+ }
  try{
   const retained=list.indexedEntries.entries[51];
   const append=measure(()=>setItems(fixtures));
   expect(list.indexedEntries.entries[51]===retained).toBe(true);
   const unchanged=measure(()=>setItems(fixtures.map(a=>({...a}))));
   const oneRead=measure(()=>setItems(items().map((a,i)=>i===51?{...a,read:true}:a)));
+  checkGeometry();
   const changedWidth=measure(()=>setWidth(225));
+  checkGeometry();
   fontScale=1.2;calls=0;watchers.forEach(cb=>cb('active'));await settle();const changedFont=calls;
+  checkGeometry();
   space=12;const changedIndent=measure(()=>setItems(items().slice()));
+  checkGeometry();
   console.log(JSON.stringify({append,unchanged,oneRead,changedWidth,changedFont,changedIndent}));
   expect(append.calls).toBeLessThan(4000);
   expect(unchanged.calls).toBeLessThan(20);
   expect(oneRead.calls).toBeGreaterThan(20);expect(oneRead.calls).toBeLessThan(200);
-  expect(changedWidth.calls).toBeGreaterThan(30000);
-  expect(changedFont).toBeGreaterThan(30000);
-  expect(changedIndent.calls).toBeGreaterThan(30000);
+  expect(changedWidth.calls).toBeLessThan(15000);
+  expect(changedFont).toBeLessThan(15000);
+  expect(changedIndent.calls).toBeLessThan(5000);
   expect(list.indexedEntries).toBeDefined();
   const replacement={...items()[51]!,title:'刷新后的标题'};
   const changedTitle=measure(()=>setItems(items().map((a,i)=>i===51?replacement:a)));
-  expect(changedTitle.calls).toBeGreaterThan(20);expect(changedTitle.calls).toBeLessThan(200);
+  expect(changedTitle.calls).toBeGreaterThan(0);expect(changedTitle.calls).toBeLessThan(20);
+  checkGeometry();
   const row=list.indexedEntries.entries[51];
   expect(row.data.article).toBe(replacement);expect(row.data.geometry.title.join('')).toBe(replacement.title);
  }finally{stop();}
