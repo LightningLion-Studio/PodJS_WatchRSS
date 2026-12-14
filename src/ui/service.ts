@@ -92,6 +92,7 @@ export interface AppServices {
   createSummary(id:string,preset:()=>number,changed:(state:import("../llm/summary.ts").SummaryState)=>void,network?:import("../network/recovery.ts").NetworkWork):import("../llm/summary.ts").SummarySession;
   listChannels(): Promise<Channel[]>;
   setOriginalUpdatesPaused(channelId:string,paused:boolean):void;
+  prepareArticleContents?(channel:Channel,visible:readonly Article[]):()=>void;
   requestOriginalContents(channelId:string,articleIds:string[]):Promise<void>;
   subscribeChannel(listener:(event:{id:string;kind:"refresh"|"original"|"error"|"library"|"notes";message?:string;origin?:"local"|"remote"})=>void):()=>void;
   getChannelPlaybackSettings(id:string):Promise<{hasPlayableMedia:boolean;continuePlaybackInBackground:boolean}>;
@@ -109,7 +110,7 @@ export interface AppServices {
   listNovelChapters?(source:string,around?:string):Promise<import("../reader/novel.ts").NovelChapter[]>;
   searchArticles?(channelId:string,keyword:string):Promise<Article[]>;
   getArticle(id: string, previous?: Article | null): Promise<Article | null>;
-  getOriginalArticle(id: string): Promise<Article>;
+  getOriginalArticle(id: string, previous?: Article): Promise<Article>;
   getSpeechSource?(article: Article, anchor?: import("../reader/speech-segments.ts").SpeechAnchor): Promise<import("../reader/speech-source.ts").SpeechSegmentSource | null>;
   loadImportedTextChunk?(handle:import("../reader/imported-text.ts").ImportedTextHandle,index:number):Promise<string|null>;
   addChannel(url: string): Promise<Channel>;

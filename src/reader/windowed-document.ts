@@ -1,5 +1,6 @@
 import type {ContentBlock} from './content';
-import {rowAtOffset,type ContentLayout,type ContentAnchor,type ReaderRow} from './content-layout';
+import {indexedReaderLayout} from "./indexed-layout.ts";
+import {contentRows,rowAtOffset,type ContentLayout,type ContentAnchor,type ReaderRow} from './content-layout';
 import {readerTextChunks} from './platform-layout';
 export interface ReaderWindowPart {block:ContentBlock;blockIndex:number;sourceStart:number;character:number;continues:boolean}
 interface Part {blockIndex:number;start:number;end:number;character:number}
@@ -16,21 +17,37 @@ export class WindowedReaderDocument {
  private cached:ContentLayout|undefined;
  private epoch=0;private closed=false;private busy=false;
  private length=0;private maximum=3;
- private ranges=new Map<number,{start:number;end:number;group:number}[]>();
+ // Most blocks fit in one group. Only split blocks need a source-offset index.
+ private ranges:(number|{start:number;group:number}[])[]=[];
  constructor(private source:readonly ContentBlock[],private readonly measure:(parts:readonly ReaderWindowPart[])=>Promise<readonly ContentLayout[]>,private readonly changed:()=>void){
   let parts:Part[]=[],units=0;
-  const flush=()=>{if(parts.length){const group=this.groups.length;this.groups.push({parts,character:parts[0]!.character});for(const part of parts){let ranges=this.ranges.get(part.blockIndex);if(!ranges){ranges=[];this.ranges.set(part.blockIndex,ranges);}ranges.push({start:part.start,end:part.end,group});}}parts=[];units=0;};
+  const flush=()=>{
+   if(parts.length)this.groups.push({parts,character:parts[0]!.character});
+   parts=[];units=0;
+  };
+  const append=(blockIndex:number,start:number,text:string)=>{
+   if(parts.length&&(parts.length>=16||units+text.length>2048))flush();
+   const group=this.groups.length;
+   if(!start)this.ranges[blockIndex]=group;
+   else{
+    const previous=this.ranges[blockIndex]!;
+    const ranges=typeof previous==='number'?[{start:0,group:previous}]:previous;
+    ranges.push({start,group});
+    this.ranges[blockIndex]=ranges;
+   }
+   parts.push({blockIndex,start,end:start+text.length,character:this.length});
+   units+=text.length;
+   // Only CRLF changes the UTF-16 length when line endings are normalized.
+   this.length+=text.length;
+   for(let cr=text.indexOf('\r\n');cr>=0;cr=text.indexOf('\r\n',cr+2))this.length--;
+  };
   source.forEach((block,blockIndex)=>{
-   if(block.type==='text'){
-    let normalized=0;
-    for(const chunk of readerTextChunks(block.text,2048)){
-     if(parts.length&&(parts.length>=16||units+chunk.text.length>2048))flush();
-     parts.push({blockIndex,start:chunk.offset,end:chunk.offset+chunk.text.length,character:this.length+normalized});
-     units+=chunk.text.length;normalized+=chunk.text.replace(/\r\n?/g,'\n').length;
-    }
-    this.length+=normalized+1;
-   }else{if(parts.length>=16)flush();parts.push({blockIndex,start:0,end:0,character:this.length});}
-  });flush();this.length=Math.max(0,this.length-1);
+   if(block.type!=='text'){append(blockIndex,0,'');return;}
+   if(block.text.length<=2048)append(blockIndex,0,block.text);
+   else for(const chunk of readerTextChunks(block.text,2048))append(blockIndex,chunk.offset,chunk.text);
+   this.length++;
+  });
+  flush();this.length=Math.max(0,this.length-1);
  }
  get loading(){return this.busy;}
  get retainedWindows(){return this.windows.size;}
@@ -44,23 +61,34 @@ export class WindowedReaderDocument {
   if(layouts.length!==parts.length)throw Error('Invalid reader window layouts');
   const rows:ReaderRow[]=[];let top=0;
   parts.forEach((part,index)=>{
-   const measured=layouts[index]!,values=measured.rows.slice();let height=measured.height;
+   const measured=layouts[index]!,values=measured.rows;let height=measured.height,count=values.length;
    const last=values.at(-1);
-   if(part.continues&&part.block.type==='text'&&part.block.text.endsWith('\n')&&last?.kind==='text'&&last.sourceStart===part.block.text.length&&last.text===''){values.pop();height-=last.height;}
+   if(part.continues&&part.block.type==='text'&&part.block.text.endsWith('\n')&&last?.kind==='text'&&last.sourceStart===part.block.text.length&&last.text===''){count--;height-=last.height;}
    const gap=part.blockIndex>0&&part.sourceStart===0?6:0;
-   values.forEach((row,line)=>rows.push({...row,blockIndex:part.blockIndex,sourceStart:part.sourceStart+(row.sourceStart??0),character:part.character+row.character,top:top+row.top+(line?gap:0),height:row.height+(line?0:gap),gap:row.gap+(line?0:gap)}));
-   top+=height+(values.length?gap:0);
+   for(let line=0;line<count;line++){
+    const row=values[line]!;
+    rows.push({...row,blockIndex:part.blockIndex,sourceStart:part.sourceStart+(row.sourceStart??0),
+     character:part.character+row.character,top:top+row.top+(line?gap:0),height:row.height+(line?0:gap),gap:row.gap+(line?0:gap)});
+   }
+   top+=height+(count?gap:0);
   });return {rows,height:top,textLength:this.length};
  }
  private publish(){this.cached=undefined;this.changed();}
  layout():ContentLayout {
   if(this.cached)return this.cached;
-  const rows:ReaderRow[]=[];let top=0;
-  this.groups.forEach((group,index)=>{
-   const known=this.windows.get(index);
-   if(known){for(const row of known.rows)rows.push({...row,top:top+row.top});top+=known.height;}
-   else{const first=group.parts[0]!,height=this.heights.get(index)??(index?6:1);if(height)rows.push({kind:'text',text:'',fontSlot:1,scale:1,color:'#00000000',lineHeight:height,blockIndex:first.blockIndex,sourceStart:first.start,character:first.character,top,height,gap:0});top+=height;}
-  });return this.cached={rows,height:top,textLength:this.length};
+  // Keep the source offsets for this revision, even if close() replaces
+  // the live groups. Unvisited groups form uniform runs until first shaped.
+  const groups=this.groups;
+  return this.cached=indexedReaderLayout(groups.length,this.length,this.heights,{
+   measured:index=>this.windows.get(index)?.rows,
+   retainEmptySlots:false,
+   place:(row,top)=>({...row,top:top+row.top}),
+   placeholder(index,top,height){
+    const first=groups[index]!.parts[0]!;
+    return {kind:'text',text:'',fontSlot:1,scale:1,color:'#00000000',lineHeight:height,
+     blockIndex:first.blockIndex,sourceStart:first.start,character:first.character,top,height,gap:0};
+   },
+  });
  }
  async ensure(index:number):Promise<void>{
   if(this.closed||index<0||index>=this.groups.length)return;
@@ -74,19 +102,30 @@ export class WindowedReaderDocument {
  }
  private groupFor(anchor:ContentAnchor&{section?:'header'|'footer'}):number {
   if(anchor.section==='header')return 0;if(anchor.section==='footer')return this.groups.length-1;
-  if(anchor.mediaIndex!==undefined){const first=this.ranges.get(anchor.mediaIndex)?.[0];if(first)return first.group;}
+  if(anchor.mediaIndex!==undefined){const first=this.groupForSource(anchor.mediaIndex,0);if(first>=0)return first;}
   let low=0,high=this.groups.length;
   while(low<high){const mid=(low+high)>>>1;if(this.groups[mid]!.character<=anchor.character)low=mid+1;else high=mid;}
   return Math.max(0,low-1);
  }
- private groupForSource(blockIndex:number,offset:number):number{const ranges=this.ranges.get(blockIndex);if(!ranges?.length)return -1;let low=0,high=ranges.length;while(low<high){const mid=(low+high)>>>1;if(ranges[mid]!.start<=offset)low=mid+1;else high=mid;}return ranges[Math.max(0,low-1)]!.group;}
+ private groupForSource(blockIndex:number,offset:number):number{
+  const ranges=this.ranges[blockIndex];
+  if(typeof ranges==='number')return ranges;
+  if(!ranges?.length)return -1;
+  let low=0,high=ranges.length;
+  while(low<high){
+   const mid=(low+high)>>>1;
+   if(ranges[mid]!.start<=offset)low=mid+1;else high=mid;
+  }
+  return ranges[Math.max(0,low-1)]!.group;
+ }
  ensureSource(blockIndex:number,offset:number){return this.ensure(this.groupForSource(blockIndex,offset));}
  ensureAnchor(anchor:ContentAnchor&{section?:'header'|'footer'}){return this.ensure(this.groupFor(anchor));}
  async visible(offset:number,height:number):Promise<void>{
   if(this.closed||this.busy)return;
-  const rows=this.layout().rows,first=rowAtOffset(rows,Math.max(0,offset));
-  for(let i=first;i<rows.length&&rows[i]!.top<=offset+height+80;i++){
-   const row=rows[i]!;
+  const rows=contentRows(this.layout()),first=rowAtOffset(rows,Math.max(0,offset));
+  for(let i=first;i<rows.length;i++){
+   const row=rows.at(i)!;
+   if(row.top>offset+height+80)break;
    const index=this.groupForSource(row.blockIndex,row.sourceStart??0);
    if(index>=0&&!this.windows.has(index)){await this.ensure(index);return;}
   }
@@ -103,5 +142,5 @@ export class WindowedReaderDocument {
    if(this.closed||epoch!==this.epoch)return;this.windows=next;this.heights=heights;this.publish();
   }finally{if(epoch===this.epoch)this.busy=false;}
  }
- close(){this.closed=true;this.epoch++;this.windows.clear();this.heights.clear();this.groups=[];this.ranges.clear();this.source=[];this.length=0;this.cached=undefined;}
+ close(){this.closed=true;this.epoch++;this.windows.clear();this.heights.clear();this.groups=[];this.ranges=[];this.source=[];this.length=0;this.cached=undefined;}
 }

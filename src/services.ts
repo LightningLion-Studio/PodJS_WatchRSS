@@ -1,3 +1,4 @@
+import {repairEncodedRssBodies} from './core/encoded-body-repair';
 import {bindOfflineDownloads, invalidateOfflineStatus} from "./reader/offline-download.ts";
 import {OfflineQueue} from "./sync-v3/offline-queue.ts";
 import {importedReaderHandle} from "./reader/imported-speech.ts";
@@ -21,7 +22,7 @@ import {followCurrentReaderTheme} from './browser/open';
 import {acquireRssFeed,type RssFetchPurpose,type RssAcquisitionMode} from './rss/acquisition';
 import {OfflineMediaQueue} from './reader/offline-queue';
 import {yieldWorkTurn} from "@podjs/framework/text-layout";
-import {repairEncodedRssBodies} from "./core/encoded-body-repair";
+import {mapArticle,readReaderMetadata} from "./reader/metadata";
 import {SqlDomainVectorStore} from './sync/domain-fast-path';
 import {createDomainExternalState} from './sync/domain-external-state';
 import {hashJavaText} from './sync/article-export';
@@ -65,7 +66,9 @@ import {createHostWatchDisclosureLoader} from "./llm/ai-disclosure-host.ts";
 import {createSummarySession,summaryAccountStore} from "./llm/runtime.ts";
 import {readCloudAccountStatus,subscribeCloudAccountStatus} from './cloud/status';
 import {accountStatusSnapshot} from "./account/status.ts";
-import { reusableArticleContent, buildArticleBlocksAsync } from "./reader/media.ts";
+import {ArticlePreparation} from './reader/article-preparation';
+import {memoryPressureLevel,onMemoryTrim} from '@podjs/framework/memory';
+import { appendArticleMedia, reusableArticleContent, buildArticleBlocksAsync } from "./reader/media.ts";
 import {readOfflineMedia} from "./reader/offline-media.ts";
 import { isDeletableLocalContentChannel, isImportedContentUrl } from "./core/imported-content.ts";
 import { OriginalContentCache, type OriginalDownload } from "./reader/original-cache.ts";
@@ -74,12 +77,11 @@ import { ReaderSpeech } from "./reader/speech.ts";
 import {ConfiguredSpeechPort} from './tts/speech-port.ts';
 import {TtsConfigStore} from './tts/config-store.ts';
 import {ttsTransport} from './tts/transport.ts';
-import { articlePreview } from "./core/preview.ts";
 import { searchSnippet } from "./rss/search-snippet.ts";
 import {normalizeAddChannelUrl,validAddChannelUrl} from "./rss/add-channel.ts";
 import { MemoRepository } from "./notes/index.ts";
 import { uri, sqlite, textInput, http, hostOperation, type DownloadResult, fileChunks, base64ToBytes, utf8ToString, delay } from "@podjs/framework/services";
-import { initializeSchema, WatchRssRepository, htmlToText, parseFeed, resolveUrl } from "./core/index.ts";
+import { initializeSchema, WatchRssRepository, parseFeed, resolveUrl } from "./core/index.ts";
 import type { SqlCancellationCheck, SqlDatabase, SqlParams } from "./core/types.ts";
 import type { AppServices, Article, ArticleQuery, Note, AddChannelPreview } from "./ui/service.ts";
 
@@ -422,14 +424,6 @@ bindOfflineDownloads({
   },
 });
 
-function mapArticle(row: Record<string, unknown>): Article {
-  const preview=articlePreview(row.preview_content==null?undefined:String(row.preview_content),row.description==null?undefined:String(row.description),String(row.image_url??""),String(row.link??""));
-  return { offlineCandidate: Number(row.offline_candidate) === 1, id: String(row.id), channelId: String(row.channel_id), channelTitle: String(row.channel_title ?? "RSS"),
-    ...(row.channel_url == null ? {} : {channelUrl:String(row.channel_url)}),
-    title: String(row.title),enclosureImageUrl:row.image_url?String(row.image_url):undefined,videoUrl:row.video_url?String(row.video_url):undefined,audioUrl:row.audio_url?String(row.audio_url):undefined, content: htmlToText(String(row.content ?? row.description ?? "")), savedAt:row.saved_at==null?undefined:Number(row.saved_at),saveSortOrder:row.save_sort_order==null?undefined:Number(row.save_sort_order),
-    excerpt: String(row.summary ?? preview.summary ?? ""), link: String(row.link ?? ""), imageUrl: String(row.preview_image_url ?? preview.imageUrl ?? ""), watchLater: !!Number(row.is_watch_later),
-    publishedAt: String(row.pub_date ?? ""), read: !!row.is_read, saved: !!row.is_saved };
-}
 function mapNote(row: Record<string, unknown>): Note {
   return { id: String(row.id), articleId: String(row.article_id), title: String(row.title ?? "笔记"), body: String(row.body), updatedAt: String(row.updated_at) };
 }
@@ -442,7 +436,15 @@ const reportDownload = (id: string): DownloadListener => event => {
     try { listener(event); } catch { /* UI observers cannot interrupt a read. */ }
   }
 };
+const articlePreparation=new ArticlePreparation(db,source=>!libraryWriteBlocked&&!libraryClearOperation.running&&
+  memoryPressureLevel()===0&&allowsRssSource(teenModeEnabled(),source));
 export const services: AppServices = {
+  prepareArticleContents(channel,visible){
+    const cancel=articlePreparation.prepare(channel,visible);
+    const trim=onMemoryTrim(4,level=>{if(level>0)cancel();});
+    const account=services.subscribeAccountStatus(cancel);
+    return ()=>{trim();account();cancel();};
+  },
   subscribeArticleDownloadProgress(id, listener) {
     const listeners = downloadListeners.get(id) ?? new Set<DownloadListener>();
     downloadListeners.set(id, listeners);
@@ -595,10 +597,9 @@ export const services: AppServices = {
     }
     appLogger.d('DetailScreen','Load article');
     await init();
-    await repairEncodedRssBodies(db,{id:Number(id)});
-    const rows=await db.query("SELECT a.id,a.channel_id,a.title,a.pub_date,a.is_read,a.is_saved,a.link,a.image_url,a.audio_url,a.video_url,p.summary,p.image_url preview_image_url,CASE WHEN p.article_id IS NULL THEN substr(a.content,1,4096) END preview_content,EXISTS(SELECT 1 FROM article_saved_states w WHERE w.article_id=a.id AND w.save_type='watchLater' AND w.saved=1) is_watch_later,substr(a.description,1,2048) description,c.title channel_title,c.url channel_url FROM articles a JOIN channels c ON c.id=a.channel_id LEFT JOIN article_previews p ON p.article_id=a.id WHERE a.id=?",[Number(id)],"reader.metadata");
-    if(!rows[0]||!allowsRssSource(teenModeEnabled(),String(rows[0].channel_url))) return null;
-    const link=String(rows[0].link??"");
+    const row=await readReaderMetadata(db,Number(id));
+    if(!row||!allowsRssSource(teenModeEnabled(),String(row.channel_url)))return null;
+    const link=String(row.link??"");
     const cloudBody=async()=>{
       const row=await localArticleState(id);
       if(!row)return null;
@@ -613,7 +614,7 @@ export const services: AppServices = {
       const native=await repo.getArticleBody(Number(id));
       if(native?.trim())return native;
       return cloudBody().catch(error=>{logContentDownloadError('getArticle.cloudBody',error);return null;});
-    },rows[0].description,async itemId=>{
+    },row.description,async itemId=>{
       const chapter=await readSyncV3PendingBookChapter(db,itemId,undefined,reportDownload(id));
       if(chapter){
         invalidateOfflineStatus({kind:'article',id});
@@ -623,8 +624,8 @@ export const services: AppServices = {
       return rawContent?{rawContent}:null;
     });
     // Metadata mapping must not build a second whole-body plaintext string.
-    rows[0].content="";
-    const article=traceServiceWork("reader.mapArticle",()=>mapArticle(rows[0]));
+    row.content="";
+    const article=traceServiceWork("reader.mapArticle",()=>mapArticle(row));
     article.importedText=body.importedText;
     article.readerBodyState=body.readerBodyState;
     const bodyError=getReaderBodyError(body);
@@ -632,16 +633,21 @@ export const services: AppServices = {
     article.rawContent=String(body.rawContent??"");
     const reused=reusableArticleContent(previous,article);
     const useFallbackBlocks=!article.rawContent&&!!body.contentBlocks;
-    article.contentBlocks=reused?.contentBlocks??(useFallbackBlocks?body.contentBlocks!:await buildArticleBlocksAsync(article.rawContent!,article));
+    const prepared=!reused&&!useFallbackBlocks&&!article.readerBodyState&&!article.importedText
+      ?articlePreparation.take(article.channelId,id,article.rawContent):undefined;
+    const parsed=prepared&&await prepared;
+    article.contentBlocks=reused?.contentBlocks??(useFallbackBlocks?body.contentBlocks!:parsed
+      ?traceServiceWork("reader.preparedLocalHit",()=>appendArticleMedia(parsed,article))
+      :await buildArticleBlocksAsync(article.rawContent,article));
     article.content=reused?.content??(useFallbackBlocks&&body.content!==undefined?body.content:traceServiceWork("reader.contentText",()=>contentText(article.contentBlocks!)));
-    article.useOriginalContent=(await repo.getSourcePreferences(Number(article.channelId))).useOriginalContent;
+    article.useOriginalContent=Boolean(Number(row.use_original_content));
     const offline=await readOfflineMedia(db,{stat:path=>fileChunks.stat(path)},Number(id));
     article.offlineMedia=offline.available;
     article.offlineMediaFailures=offline.failed;
     return article;
   },
-  getOriginalArticle(id) {
-    if(!isSyncV3Book(id))return originalArticle(id);
+  getOriginalArticle(id,previous) {
+    if(!isSyncV3Book(id))return originalArticle(id,previous);
     return services.getArticle(id).then(article=>{
       if(!article)throw Error('文章不存在');
       return article;
@@ -771,14 +777,14 @@ const originalCache=new OriginalContentCache(db,async(sourceUrl,job)=>{
   return resolvePoolArticle(summaryAccountStore,createCloudTransport(run,{require:check}),sourceUrl,watchAppVersion,job,createCloudAccountTransport(run,check));
 });
 const originalRequests=new Map<string,Promise<Article>>();
-function originalArticle(id:string):Promise<Article>{
+function originalArticle(id:string,previous?:Article):Promise<Article>{
   if(libraryClearOperation.running||libraryWriteBlocked)return Promise.reject(Error("本机资料正在清空"));
   const current=originalRequests.get(id);if(current)return current;
-  const request=loadOriginalArticle(id).finally(()=>originalRequests.delete(id));originalRequests.set(id,request);return request;
+  const request=loadOriginalArticle(id,previous).finally(()=>originalRequests.delete(id));originalRequests.set(id,request);return request;
 }
-async function loadOriginalArticle(id:string):Promise<Article>{
+async function loadOriginalArticle(id:string,previous?:Article):Promise<Article>{
  appLogger.d('DetailScreen','Load original article');
-  const article=await services.getArticle(id);if(!article)throw new Error("文章不存在");
+  const article=await services.getArticle(id,previous);if(!article)throw new Error("文章不存在");
   if(article.importedText||isImportedContentUrl(article.link))return article;
   const books=await openWatchV3Books().catch(()=>undefined);
   const load=()=>originalCache.get(id);
@@ -857,6 +863,7 @@ export function clearWatchLibrary(options:LibraryClearOptions={}):Promise<void>{
 export function clearLocalPrivateLibrary(options:LibraryClearOptions={}):Promise<void>{return runLibraryClear(true,options);}
 function runLibraryClear(privateData:boolean,options:LibraryClearOptions):Promise<void>{
  return libraryClearOperation.run(privateData,options,async control=>{
+  articlePreparation.clear();
   await init();control.check();
   if(!(await hostOperation<{acquired:boolean}>('cloud.acquire',{localTransferOwner:true}).result).acquired)throw new LibraryClearError('clear_library_busy','云同步正在运行，请稍后清空');
   try{

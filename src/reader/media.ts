@@ -33,7 +33,7 @@ export function buildArticleBlocks(raw:string,article:{enclosureImageUrl?:string
   return appendArticleMedia(parseContent(raw),article);
 }
 export async function buildArticleBlocksAsync(raw:string,article:{enclosureImageUrl?:string;videoUrl?:string;link?:string},signal?:AbortSignal):Promise<ContentBlock[]>{return appendArticleMedia(await parseContentAsync(raw,signal),article);}
-function appendArticleMedia(blocks:ContentBlock[],article:{enclosureImageUrl?:string;videoUrl?:string;link?:string}):ContentBlock[]{
+export function appendArticleMedia(blocks:ContentBlock[],article:{enclosureImageUrl?:string;videoUrl?:string;link?:string}):ContentBlock[]{
   const image=article.enclosureImageUrl?.trim(),video=article.videoUrl?.trim();
   if(image&&!blocks.some(b=>b.type==='image'&&b.url===image))blocks.push({type:'image',url:image});
   if(video){if(!blocks.some(b=>b.type==='video'&&b.url===video))blocks.push({type:'video',url:video});}

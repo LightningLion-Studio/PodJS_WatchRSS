@@ -82,47 +82,52 @@ export function pressedSpeechAnchor(layout: ContentLayout, blocks: readonly Cont
 }
 const endings = new Set("。！？!?;；.:：");
 // Kotlin Char.isWhitespace also includes Unicode space separators and U+001C–001F.
-const whitespace = /[\u0009-\u000d\u001c-\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/;
+const whitespaceRanges = "\u0009-\u000d\u001c-\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000";
+const whitespace = new RegExp("[" + whitespaceRanges + "]");
 
 function normalize(text: string, base: number): { text: string; sourceOffsets: number[] } {
-  const chars: string[] = [], sourceOffsets: number[] = [];
-  let space = false;
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i]!;
-    if (whitespace.test(char)) {
-      if (chars.length && !space) { chars.push(" "); sourceOffsets.push(base + i); space = true; }
-    } else { chars.push(char); sourceOffsets.push(base + i); space = false; }
+  const words: string[] = [], sourceOffsets: number[] = [];
+  const runs = new RegExp("[^" + whitespaceRanges + "]+", "g");
+  let match: RegExpExecArray | null, end = 0;
+  while ((match = runs.exec(text))) {
+    // The collapsed space maps to the first raw whitespace code unit.
+    if (words.length) sourceOffsets.push(base + end);
+    words.push(match[0]);
+    end = runs.lastIndex;
+    for (let i = match.index; i < end; i++) sourceOffsets.push(base + i);
   }
-  if (space) { chars.pop(); sourceOffsets.pop(); }
-  return { text: chars.join(""), sourceOffsets };
+  return { text: words.join(" "), sourceOffsets };
 }
 
 /** Native controller's 240-unit sentence grouping, retaining UTF-16 source coordinates. */
 export function speechSegmentSlices(text: string, base = 0, limit = 240): SpeechSegment[] {
   if (!Number.isInteger(limit) || limit < 2) throw new Error("Speech segment limit must be an integer of at least two");
-  const normalized = normalize(text, base), parts: SpeechSegment[] = [];
-  const add = (start: number, end: number) => {
-    while (start < end && normalized.text[start] === " ") start++;
-    while (end > start && normalized.text[end - 1] === " ") end--;
-    while (start < end) {
-      let next = Math.min(start + limit, end);
-      // Preserve an emoji at the native hard-split boundary instead of handing TTS half a pair.
-      if (next < end && /[\ud800-\udbff]/.test(normalized.text[next - 1]!)) next--;
-      parts.push({ text: normalized.text.slice(start, next), sourceOffsets: normalized.sourceOffsets.slice(start, next), isTitle: false });
+  const result: SpeechSegment[] = [];
+  // Sentence punctuation is never whitespace. Splitting the raw text first
+  // lets us discard each temporary offset table as soon as its sentence ends.
+  const add = (from: number, to: number) => {
+    if (to <= from) return;
+    const sentence = normalize(text.slice(from, to), base + from);
+    for (let start = 0; start < sentence.text.length;) {
+      let next = Math.min(start + limit, sentence.text.length);
+      // Preserve an emoji at the native hard-split boundary.
+      if (next < sentence.text.length && /[\ud800-\udbff]/.test(sentence.text[next - 1]!)) next--;
+      const value = sentence.text.slice(start, next);
+      const offsets = start === 0 && next === sentence.text.length
+        ? sentence.sourceOffsets : sentence.sourceOffsets.slice(start, next);
+      const previous = result.at(-1);
+      if (previous && previous.text.length + 1 + value.length <= limit) {
+        previous.text += " " + value;
+        previous.sourceOffsets.push(previous.sourceOffsets.at(-1)!);
+        for (const offset of offsets) previous.sourceOffsets.push(offset);
+      } else result.push({text:value, sourceOffsets:offsets, isTitle:false});
       start = next;
     }
   };
+  const boundaries = /[。！？!?;；.:：]/g;
   let start = 0;
-  for (let i = 0; i < normalized.text.length; i++) if (endings.has(normalized.text[i]!)) { add(start, i + 1); start = i + 1; }
-  add(start, normalized.text.length);
-  const result: SpeechSegment[] = [];
-  for (const part of parts) {
-    const previous = result.at(-1);
-    if (previous && previous.text.length + 1 + part.text.length <= limit) {
-      previous.text += " " + part.text;
-      previous.sourceOffsets.push(previous.sourceOffsets.at(-1)!, ...part.sourceOffsets);
-    } else result.push(part);
-  }
+  while (boundaries.exec(text)) { add(start, boundaries.lastIndex); start = boundaries.lastIndex; }
+  add(start, text.length);
   return result;
 }
 

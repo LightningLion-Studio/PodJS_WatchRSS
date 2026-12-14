@@ -34,17 +34,26 @@ export function feedPillEntry(label:string,width:number,onPress?:()=>void,promin
     </View></View>;
   }};
 }
-export function RssFeedScreen(props:{width:number;height:number;title:string;active?:boolean;originalEnabled?:boolean;readOnly?:boolean;onOriginalPaused?:(paused:boolean)=>void;onOriginalContents?:(ids:string[])=>void;onInfo?:()=>void;items:Article[];refreshing:boolean;loadingMore:boolean;canNext:boolean;onOpen:(article:Article)=>void;onActions:(article:Article)=>void;onFavorite:(article:Article)=>void;onWatchLater:(article:Article)=>void;onRefresh:()=>void;onNext:()=>void;leading?:ScrollEntry[];empty?:ScrollEntry[];onBrowseReady?:(ready:()=>boolean)=>void;ref?:(value:{scroller:Scroller})=>void}) {
+export function RssFeedScreen(props:{width:number;height:number;title:string;active?:boolean;originalEnabled?:boolean;readOnly?:boolean;onOriginalPaused?:(paused:boolean)=>void;onOriginalContents?:(ids:string[])=>void;onPrepareVisible?:(items:Article[])=>void|(()=>void);onInfo?:()=>void;items:Article[];refreshing:boolean;loadingMore:boolean;canNext:boolean;onOpen:(article:Article)=>void;onActions:(article:Article)=>void;onFavorite:(article:Article)=>void;onWatchLater:(article:Article)=>void;onRefresh:()=>void;onNext:()=>void;leading?:ScrollEntry[];empty?:ScrollEntry[];onBrowseReady?:(ready:()=>boolean)=>void;ref?:(value:{scroller:Scroller})=>void}) {
   const requested=new Set<string>();
   const [openSwipeId,setOpenSwipeId]=createSignal<string|null>(null);
   const [scrolling,setScrolling]=createSignal(false);
   props.onBrowseReady?.(()=>!openSwipeId());
   createEffect(()=>{const id=openSwipeId();if(id&&!props.items.some(item=>item.id===id))setOpenSwipeId(null);});
   let lastAutoLoadCount=-1;
+  const [settled,setSettled]=createSignal<{items:Article[];visible:Article[]}>();
+  createEffect(()=>{
+    const range=settled();
+    if(!range||scrolling()||props.active===false||range.items!==props.items||!range.visible.length)return;
+    const stop=props.onPrepareVisible?.(range.visible);
+    if(stop)onCleanup(stop);
+  });
   function requestVisible(first:number,last:number) {
-    if(!props.originalEnabled||!props.onOriginalContents)return;
     const start=entries().length;
-    const ids=props.items.slice(Math.max(0,first-start),Math.max(0,last+1-start)).filter(a=>!requested.has(a.id)).map(a=>a.id);
+    const visible=props.items.slice(Math.max(0,first-start),Math.max(0,last+1-start));
+    if(props.onPrepareVisible)setSettled({items:props.items,visible});
+    if(!props.originalEnabled||!props.onOriginalContents)return;
+    const ids=visible.filter(a=>!requested.has(a.id)).map(a=>a.id);
     if(!ids.length)return;ids.forEach(id=>requested.add(id));props.onOriginalContents(ids);
   }
   // Native FeedHeader formats "$title ⓘ" when the title opens channel info.
@@ -132,7 +141,7 @@ export function RssFeedScreen(props:{width:number;height:number;title:string;act
   return <ScrollEntries height={props.height} entries={entries()} indexedEntries={articles()} footerEntries={footer()} retainRows={6} recycleKey={recycleArticleKey} entryEquals={articleEntryEquals} verticalPadding={12} gap={articleGap} inputActive={()=>props.active??true} settleKey={props.originalEnabled} onSettledRange={(first,last)=>{
     requestVisible(first,last);
     if(props.canNext&&!props.loadingMore&&last>=props.items.length+(props.leading?.length??0)&&lastAutoLoadCount!==props.items.length){lastAutoLoadCount=props.items.length;props.onNext();}
-  }} onScrollStateChange={value=>{setScrolling(value);if(value)setOpenSwipeId(null);props.onOriginalPaused?.(value);}} onRefresh={props.onRefresh} ref={props.ref}/>;
+  }} onScrollStateChange={value=>{setScrolling(value);if(value){setSettled(undefined);setOpenSwipeId(null);}props.onOriginalPaused?.(value);}} onRefresh={props.onRefresh} ref={props.ref}/>;
 }
 export function RssActionsScreen(props:{width:number;height:number;article:Article;channelUrl?:string;onDelete:()=>void;onMarkUnread:()=>void;systemShare?:boolean;busy:boolean;onSave:(type:"favorite"|"watchLater",saved:boolean)=>void;onShare:()=>void;onBack:()=>void;ref?:(value:{scroller:Scroller;goBack:()=>boolean})=>void}) {
   const [confirm,setConfirm]=createSignal(false);

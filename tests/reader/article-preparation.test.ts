@@ -1,0 +1,100 @@
+import {expect,test} from 'bun:test';
+import {fixture} from '../sync/ble-v2-fixture';
+import {ArticlePreparation} from '../../src/reader/article-preparation';
+import {mapArticle,readReaderMetadata} from '../../src/reader/metadata';
+import {parseContent,type ContentBlock} from '../../src/reader/content';
+import {appendArticleMedia} from '../../src/reader/media';
+import type {SqlDatabase} from '../../src/core/types';
+import escaped from '../fixtures/ifanr-13790-sanitized.json';
+
+const channel={id:'90',url:'https://feed.test/rss',title:'F'};
+const item=(id:number)=>({id:String(id),title:'Item',content:'',link:'https://feed.test/'+id,channelId:channel.id});
+const body=(id:number)=>'<p>Article '+id+'</p>';
+const idle=()=>({result:Promise.resolve(),cancel(){}});
+const turn=()=>new Promise<void>(resolve=>setTimeout(resolve,0));
+async function feed(){
+ const f=await fixture();let queries=0;
+ f.sql.run("INSERT INTO channels(id,url,title,created_at) VALUES(90,?,'F',0)",[channel.url]);
+ for(let id=1;id<=6;id++){
+  f.sql.run("INSERT INTO articles(id,channel_id,title,content,description,link,dedup_key,fetched_at) VALUES(?,90,'Item',?,'preview',?,?,0)",[id,body(id),item(id).link,String(id)]);
+ }
+ const db:SqlDatabase={...f.db,query:async(...args)=>{queries++;return f.db.query(...args);}};
+ return {...f,db,queries:()=>queries};
+}
+
+test('only the first two visible RSS bodies prepare, in order, with one read and exact one-shot handoff',async()=>{
+ const f=await feed(),parsed:string[]=[];
+ try{
+  const prep=new ArticlePreparation(f.db,()=>true,idle,async raw=>{parsed.push(raw);return parseContent(raw);});
+  const cancel=prep.prepare(channel,[item(3),item(3),item(2),item(1)]);
+  await turn();expect(parsed).toEqual([body(3),body(2)]);expect(f.queries()).toBe(1);
+  expect(prep.take('91','3',body(3))).toBeUndefined();
+  expect(prep.take('90','3','changed')).toBeUndefined();
+  expect(prep.take('90','1',body(1))).toBeUndefined();
+  const blocks=await prep.take('90','3',body(3));
+  expect(blocks).toEqual(parseContent(body(3)));
+  expect(appendArticleMedia(blocks!,{videoUrl:'https://media.test/fresh'}).at(-1)).toEqual({type:'video',url:'https://media.test/fresh'});
+  expect(prep.take('90','3',body(3))).toBeUndefined();
+  cancel();expect(prep.take('90','2',body(2))).toBeUndefined();
+ }finally{f.sql.close();}
+});
+test('discarded, unauthorized, foreign, pending, oversized, file and imported content cannot be published',async()=>{
+ const f=await feed();let parsed=0,allowed=false;
+ try{
+  f.sql.run("INSERT INTO article_register_state(article_id,item_id,body_pending,state_json,raw_json) VALUES('item',1,1,'{}','{}')");
+  f.sql.run('UPDATE articles SET content=? WHERE id=2',['中'.repeat(11000)]);
+  f.sql.run("UPDATE articles SET content='watchrss-watch-content:chapter.txt' WHERE id=3");
+  const prep=new ArticlePreparation(f.db,()=>allowed,idle,async()=>{parsed++;return [];});
+  prep.prepare(channel,[item(4)]);await turn();expect(f.queries()).toBe(0);
+  allowed=true;
+  prep.prepare({...channel,url:'https://watchrss.local/import-epub/book'},[item(4)]);
+  prep.prepare(channel,[{...item(3),channelId:'91'},{...item(4),link:'https://watchrss.local/import-content/txt/1'}]);
+  const stale=prep.prepare(channel,[item(4)]);stale();await turn();expect(f.queries()).toBe(0);
+  prep.prepare(channel,[item(1),item(2)]);await turn();
+  prep.prepare(channel,[item(3)]);await turn();
+  prep.prepare({...channel,url:'https://other.test'},[item(4)]);await turn();expect(parsed).toBe(0);
+  prep.prepare(channel,[item(4)]);stale();await turn();expect(parsed).toBe(1);
+  allowed=false;expect(prep.take('90','4',body(4))).toBeUndefined();
+ }finally{f.sql.close();}
+});
+test('promotion joins a running parse, leaves fresh metadata to the reader and survives list disposal',async()=>{
+ const f=await feed();let finish!:(blocks:ContentBlock[])=>void,cancels=0;
+ try{
+  const prep=new ArticlePreparation(f.db,()=>true,idle,async(_raw,signal)=>new Promise(resolve=>{
+   finish=resolve;signal?.addEventListener('abort',()=>{cancels++;resolve([]);});
+  }));
+  const stop=prep.prepare(channel,[item(1),item(2)]);await turn();
+  const taken=prep.take('90','1',body(1));expect(taken).toBeDefined();
+  stop();finish(parseContent(body(1)));expect(await taken).toEqual(parseContent(body(1)));expect(cancels).toBe(0);
+  const stop2=prep.prepare(channel,[item(2)]);await turn();stop2();await turn();expect(cancels).toBe(1);
+  expect(prep.take('90','2',body(2))).toBeUndefined();
+ }finally{f.sql.close();}
+});
+test('failed preparation and late SQL after cancellation fall back to the normal open',async()=>{
+ const f=await feed();let reply!:(rows:Record<string,unknown>[])=>void,started=0;
+ try{
+  const prep=new ArticlePreparation({query:async()=>new Promise(resolve=>{reply=resolve;})},()=>true,idle,async()=>{started++;throw Error('busy');});
+  const stop=prep.prepare(channel,[item(1)]);await turn();stop();reply([{id:1,content:body(1)}]);await turn();expect(started).toBe(0);
+  prep.prepare(channel,[item(1)]);await turn();reply([{id:1,content:body(1)}]);await turn();
+  expect(started).toBe(1);expect(prep.take('90','1',body(1))).toBeUndefined();
+ }finally{f.sql.close();}
+});
+test('metadata co-reads preferences, keeps list fallbacks and re-reads previews after direct or chunked repair',async()=>{
+ const f=await feed();
+ try{
+  f.sql.run('INSERT INTO source_preferences(channel_id,use_original_content) VALUES(90,1)');
+  const row=await readReaderMetadata(f.db,1);expect(f.queries()).toBe(1);
+  expect(row!.use_original_content).toBe(1);
+  expect(mapArticle(row!)).toMatchObject({id:'1',content:'preview',excerpt:'Article 1',channelUrl:channel.url});
+  expect(mapArticle({...row,preview_content:null,summary:'',description:'<img src="/x.jpg">'})).toMatchObject({excerpt:'',imageUrl:'https://feed.test/x.jpg'});
+  expect(mapArticle({...row,preview_image_url:'',summary:'cached'})).toMatchObject({excerpt:'cached',imageUrl:''});
+  f.sql.run('UPDATE articles SET content=? WHERE id=1',[escaped.content]);
+  f.sql.run('UPDATE articles SET content=NULL WHERE id=2');
+  f.sql.run('INSERT INTO article_body_chunks VALUES(2,0,?)',[escaped.content]);
+  for(const id of [1,2]){
+   const repaired=await readReaderMetadata(f.db,id);
+   expect(repaired!.check_envelope).toBe(0);expect(repaired!.summary).toContain('测试设备发布');
+  }
+  expect(await readReaderMetadata(f.db,88)).toBeUndefined();
+ }finally{f.sql.close();}
+});

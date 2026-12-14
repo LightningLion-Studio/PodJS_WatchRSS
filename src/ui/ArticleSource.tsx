@@ -9,7 +9,7 @@ export function ArticleSource(props:{article:Article;services:AppServices;childr
  const network=useNetworkRecovery();
  const [enabled,setEnabled]=createSignal(props.article.useOriginalContent??false),[original,setOriginal]=createSignal<Article>(),[loading,setLoading]=createSignal(false),[failure,setFailure]=createSignal("");
  const canRead=()=>!!props.article.link?.trim()&&!isImportedContentUrl(props.article.link);let closed=false;
- async function load(){if(original()||loading())return;setLoading(true);setFailure("");try{const value=await network.run(()=>props.services.getOriginalArticle(props.article.id),()=>!!props.article.content.trim());if(!closed)setOriginal(value);}catch(error){if(!closed)setFailure(String(error));}finally{if(!closed)setLoading(false);}}
+ async function load(){if(original()||loading())return;setLoading(true);setFailure("");try{const value=await network.run(()=>props.services.getOriginalArticle(props.article.id,props.article),()=>!!props.article.content.trim());if(!closed)setOriginal(value);}catch(error){if(!closed)setFailure(String(error));}finally{if(!closed)setLoading(false);}}
  const displayed=createMemo(()=>enabled()&&original()?original()!:props.article);
  const notice=()=>enabled()&&!original()?(failure()?"原文加载失败，正在显示RSS内容":loading()?"原文加载中，正在显示RSS内容":""):"";
  const toggle=()=>{if(!canRead())return;const next=!enabled();setEnabled(next);if(next)void load().then(()=>{

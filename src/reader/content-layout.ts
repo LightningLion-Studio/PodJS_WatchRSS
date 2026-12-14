@@ -8,7 +8,7 @@ export interface ContentAnchor extends TextAnchor {mediaIndex?:number}
 export type ReaderRow = {top:number;height:number;gap:number;blockIndex:number;character:number;sourceStart?:number;nativeBaseline?:number;nativeParagraph?:TextParagraphLine} & ({kind:"text";text:string;fontSlot:number;scale:number;color:string;lineHeight:number;tracking?:number;textAlign?:number;textOffsetY?:number}|{kind:"image"|"video";block:Exclude<ContentBlock,{type:"text"}>});
 export type ReaderRows=Pick<readonly ReaderRow[],"length"|"at">;
 export interface ContentLayout {rows:ReaderRow[];indexedRows?:ReaderRows;height:number;textLength:number}
-/** Imported books can provide random access without materializing the legacy row array. */
+/** Windowed documents can provide random access without materializing the legacy row array. */
 export function contentRows(layout:ContentLayout):ReaderRows {return layout.indexedRows??layout.rows;}
 /** Uses existing baked atlases; fractional scaling preserves requested geometry. */
 export function contentFont(size:number,style:ContentStyle){
@@ -87,8 +87,18 @@ export function* contentLayoutSteps(blocks:readonly ContentBlock[],width:number,
      return wrapAtlasText(paragraph,{width:Math.max(1,width),fontSlot:font.fontSlot,scale:font.scale,tracking:font.tracking,measure:s=>measure(s,font.fontSlot)*font.scale+Math.max(0,Array.from(s).length-1)*font.tracking});
     });cached={width,fontSize,fontKey,text:block.text,style:block.style,normalized,lines,starts:lineStarts(block.text,lines),native:undefined};textCache?.set(block,cached);}
    const lines=cached?.lines??[],starts=cached?.starts??[];
-   let rawOffset=0,normalizedOffset=0;
-   for(let i=0;i<(platformLines?.length??lines.length);i++){const metrics=platformLines?.[i],start=metrics?.start??starts[i],text=metrics?normalized.slice(metrics.start,metrics.visibleEnd):lines[i];while(normalizedOffset<start&&rawOffset<block.text.length){if(block.text[rawOffset]==="\r"&&block.text[rawOffset+1]==="\n")rawOffset++;rawOffset++;normalizedOffset++;}const rowGap=i?0:gap,lineHeight=metrics?.height??font.lineHeight,height=rowGap+lineHeight;
+   // Native line starts use normalized UTF-16. Each CRLF adds one raw
+   // code unit. Seek directly between pairs instead of scanning each glyph.
+   let rawOffset=0,normalizedOffset=0,cr=block.text.indexOf("\r\n");
+   for(let i=0;i<(platformLines?.length??lines.length);i++){
+    const metrics=platformLines?.[i],start=metrics?.start??starts[i],text=metrics?normalized.slice(metrics.start,metrics.visibleEnd):lines[i];
+    if(start>normalizedOffset){
+     rawOffset+=Math.ceil(start)-normalizedOffset;
+     normalizedOffset=Math.ceil(start);
+     while(cr>=0&&cr<rawOffset){rawOffset++;cr=block.text.indexOf("\r\n",cr+2);}
+     rawOffset=Math.min(rawOffset,block.text.length);
+    }
+    const rowGap=i?0:gap,lineHeight=metrics?.height??font.lineHeight,height=rowGap+lineHeight;
     const atlas=metrics?.baseline===undefined?undefined:atlasMetrics?.(font.fontSlot);
     const textOffsetY=atlas?metrics!.baseline!-((lineHeight-atlas.cellHeight*font.scale)/2+atlas.baseline*font.scale):0;
     rows.push({kind:"text",text,blockIndex,sourceStart:rawOffset,character:character+start,top,height,gap:rowGap,...font,lineHeight,textOffsetY,...(metrics?.baseline!==undefined?{nativeBaseline:metrics.baseline}:{}),...(metrics?.paragraph?{nativeParagraph:metrics.paragraph}:{})});top+=height;yield rows[rows.length-1]!;}

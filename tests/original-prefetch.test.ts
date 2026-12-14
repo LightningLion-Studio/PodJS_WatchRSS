@@ -127,3 +127,28 @@ test('removing selected articles cancels queued and paused work without unpausin
     await f.cache.cancelItems(['4']);await later;expect(f.count()).toBe(0);
   }finally{f.raw.close();}
 });
+
+test("one eligibility read per visible batch, no body hydration for cached rows, first request order wins",async()=>{
+  const order:string[]=[];const f=await fixture(async url=>{order.push(url.slice(-1));return page;});
+  try {
+    await f.cache.prefetch('1',['4','1','4','6','2']);
+    expect(order).toEqual(['4','1','2']);
+    f.queries.length=0;
+    await f.cache.prefetch('1',['4','1','4','6','2']);
+    expect(f.queries).toHaveLength(1);
+    expect(f.queries[0]).not.toContain('article_original_chunks');
+    expect(await f.cache.prefetch('1',[])).toBeUndefined();
+    expect(f.queries).toHaveLength(1);
+  }finally{f.raw.close();}
+});
+
+test("cached originals batch contiguous pages and stop at the first missing chunk",async()=>{
+  const f=await fixture(async()=>{throw Error('unexpected download');});
+  try{
+    f.raw.run("INSERT INTO article_original_meta(article_id,source_url,fetched_at) VALUES(1,'https://page.test/1',0)");
+    for(let i=0;i<48;i++)if(i!==42)f.raw.run('INSERT INTO article_original_chunks VALUES(?,?,?)',[1,i,'<p>'+i+'</p>']);
+    f.queries.length=0;
+    expect((await f.cache.get('1')).html).toBe(Array.from({length:42},(_,i)=>'<p>'+i+'</p>').join(''));
+    expect(f.queries.filter(q=>q.includes('article_original_chunks')).length).toBeLessThanOrEqual(4);
+  }finally{f.raw.close();}
+});

@@ -1974,6 +1974,7 @@ export default function WatchRSS(props: {
               setError={setError}
             />
             <RssRoutes
+              foreground={foreground}
               entry={entry}
               page={entryPage}
               active={active}

@@ -417,9 +417,9 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
     systemCaretsRevision();
     return contentHighlightRects(layout(),imported&&highlight.importedChunkIndex!==undefined?{...highlight,contentBlockIndex:highlight.importedChunkIndex}:highlight,props.width-28,(text,slot)=>getOps().measureText(text,slot),systemCaretsMap);
   });
-  const headerHeight=()=>props.header?.reduce((sum,row)=>sum+row.height,0)??0;
+  const headerHeight=createMemo(()=>props.header?.reduce((sum,row)=>sum+row.height,0)??0);
   const footerReady=()=>!!imported||!!windowed()||!!props.pageMode||prepared()?.complete===true;
-  const footerHeight=()=>footerReady()?(props.footer?.reduce((sum,row)=>sum+row.height,0)??0):0;
+  const footerHeight=createMemo(()=>footerReady()?(props.footer?.reduce((sum,row)=>sum+row.height,0)??0):0);
   const max=()=>Math.max(0,headerHeight()+layout().height+footerHeight()-props.height);
   const scroller=createScroller({max});
   const controller=new AutoScrollController(0,offset=>scroller.scrollTo(offset,{immediate:true}));

@@ -114,9 +114,8 @@ function ReaderScreenImpl(props:{
  });
  const disclosureLineHeight=14;
  const disclosureEntries=createMemo<ScrollEntry[]>(()=>{
-  // Novel headers never render the summary disclosure. Leave the original
-  // preparation order on the legacy path.
-  if(novel()&&pageMode()&&progressiveReaderEnabled())return [];
+  // Match the header's visibility guard before measuring hidden text.
+  if(novel()||!props.llmEnabled||!expanded())return [];
   const round=getDisplayMetrics().shape==='round';
   const diameter=Math.min(props.width,props.height);
   const safeSide=Math.floor((diameter-16)/Math.SQRT2);
@@ -144,7 +143,7 @@ function ReaderScreenImpl(props:{
   return entries;
  });
  const summaryText=()=>summaryDisplayText(summary());
- const summaryLines=createMemo(()=>measuredLines(summaryText(),chromeWidth()-36,text=>getOps().measureText(text,1)));
+ const summaryLines=createMemo(()=>!novel()&&props.llmEnabled&&expanded()?measuredLines(summaryText(),chromeWidth()-36,text=>getOps().measureText(text,1)):[]);
  const fitRoundText=()=>expanded()&&props.llmEnabled&&!novel()&&!pageMode()&&getDisplayMetrics().shape==="round";
  const summaryBody:ScrollEntry={
   get height(){return summaryLines().length*17;},
@@ -215,10 +214,16 @@ function ReaderScreenImpl(props:{
   });
   const titleLayout=createMemo(()=>layOutTitle([titleBlock()],chromeWidth()-28,props.fontSize,{},props.preset,nativeTitle()));
   const [titleCarets,setTitleCarets]=createSignal<ReadonlyMap<ReaderRow,readonly number[]>>(new Map());
-  const titleRows=()=>titleLayout().rows.filter(row=>row.kind==="text");
+  const titleRows=createMemo(()=>titleLayout().rows.filter(row=>row.kind==="text"));
   const speechArticle=()=>({...article(),useOriginalContent:source.enabled()});
   const activeHighlight=()=>props.highlight?.articleId===props.article.id&&(imported()||props.highlight.useOriginalContent===source.enabled())?props.highlight:undefined;
-  const titleRects=createMemo(()=>titleHighlightRects(displayTitle(),titleRows().map(row=>row.text),activeHighlight(),chromeWidth()-28,titleFont(),(text,slot)=>getOps().measureText(text,slot),titleRows(),titleRows().map(row=>titleCarets().get(row))));
+  const titleRects=createMemo(()=>{
+   const highlight=activeHighlight();
+   if(!highlight?.isTitle)return [];
+   const rows=titleRows();
+   return titleHighlightRects(displayTitle(),rows.map(row=>row.text),highlight,chromeWidth()-28,titleFont(),
+    (text,slot)=>getOps().measureText(text,slot),rows,rows.map(row=>titleCarets().get(row)));
+  });
   const highlightColor=()=>readerColor(props.preset.accentColorArgb).slice(0,7)+(chrome().dark?"57":"38");
   const actionsHeight = 38;
   const summarySize = () => props.llmEnabled ? 32 : 0;

@@ -10,13 +10,15 @@ const excludedClasses=new Set("el-popover article-header article-author article-
 const roots="article__main__content article-body entry-content post-content article-content article__content markdown-body rich-text richtext".split(" ");
 const detection=/<\s*\/?\s*(html|head|body|article|section|main|div|p|br|h[1-6]|ul|ol|li|span|table|blockquote|pre|code|img|video|iframe)\b/i;
 const classes=(node:Element)=>(node.attrs.class??"").split(/\s+/);
-const hidden=(node:Element)=>excludedTags.has(node.tag)||classes(node).some(c=>excludedClasses.has(c))||node.attrs.role==="tooltip"||node.attrs["aria-hidden"]==="true"||(node.attrs.style??"").includes("display:none");
+const hidden=(node:Element)=>excludedTags.has(node.tag)||!!node.attrs.class&&classes(node).some(c=>excludedClasses.has(c))||node.attrs.role==="tooltip"||node.attrs["aria-hidden"]==="true"||(node.attrs.style??"").includes("display:none");
 /** Bounded-stack fragment tokenizer. Preserves mixed text/media order and accepts HTML void tags. */
 function fragment(raw:string,exclude:(node:Element)=>boolean=hidden):Element {
   const root:Element={tag:"body",attrs:{},children:[]}, stack=[root];
   const token=/<!--[\s\S]*?(?:-->|$)|<![^>]*>|<\/?[a-zA-Z][\w:-]*(?:\s+(?:[^'">]|"[^"]*"|'[^']*')*)?\s*\/?>|[^<]+|</g;
-  for(const match of raw.matchAll(token)) {
+  let match:RegExpExecArray|null;
+  while((match=token.exec(raw))) {
     const value=match[0];if(value.startsWith("<!"))continue;
+    if(value[0]!=='<'){stack[stack.length-1].children.push(decodeHtml(value));continue;}
     const tag=value.match(/^<(\/?)\s*([\w:-]+)/);
     if(!tag){stack[stack.length-1].children.push(decodeHtml(value));continue;}
     const name=tag[2].toLowerCase();
@@ -24,19 +26,21 @@ function fragment(raw:string,exclude:(node:Element)=>boolean=hidden):Element {
     // Common optional end tags; unlike XML, RSS HTML often omits these closes.
     if((name==="li"&&stack.at(-1)?.tag==="li")||(name==="p"&&stack.at(-1)?.tag==="p"))stack.pop();
     const attrs:Record<string,string>={};
-    const tail=value.slice(tag[0].length).replace(/\/?\s*>$/,"");
-    for(const a of tail.matchAll(/([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) attrs[a[1].toLowerCase()]=decodeHtml(a[2]??a[3]??a[4]??"");
+    if(value.length>tag[0].length+1){
+      const tail=value.slice(tag[0].length).replace(/\/?\s*>$/,"");
+      for(const a of tail.matchAll(/([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) attrs[a[1].toLowerCase()]=decodeHtml(a[2]??a[3]??a[4]??"");
+    }
     const node:Element={tag:name,attrs,children:[]};stack[stack.length-1].children.push(node);
     if(!voidTags.has(name)&&!value.endsWith("/>"))stack.push(node);
   }
-  // Iterative removal avoids recursion during filtering of hostile/deep fragments.
-  const pending=[root];while(pending.length){const node=pending.pop()!;node.children=node.children.filter(c=>typeof c==="string"||!exclude(c));for(const c of node.children)if(typeof c!=="string")pending.push(c);}
-  return root;
+  return filterFragment(root,exclude);
 }
 function descendants(root:Element):Element[]{const result:Element[]=[],stack=[root];while(stack.length){const n=stack.pop()!;result.push(n);for(let i=n.children.length-1;i>=0;i--){const c=n.children[i];if(typeof c!=="string")stack.push(c);}}return result;}
 function text(node:Element|string):string {
   if(typeof node==="string")return normalizeHtmlWhitespace(node);
   const preserve=node.tag==="pre";
+  const only=node.children[0];
+  if(node.children.length===1&&typeof only==="string")return (preserve?only:normalizeHtmlWhitespace(only)).trim();
   const parts:string[]=[],stack:(Element|string)[]=[node];
   while(stack.length){const n=stack.pop()!;if(typeof n==="string"){parts.push(n);continue;}if(n.tag==="br")parts.push(preserve?"\n":" ");
     const block=/^(p|div|section|article|blockquote|li|ul|ol|h[1-6]|tr|table)$/.test(n.tag);
@@ -44,32 +48,86 @@ function text(node:Element|string):string {
     for(let i=n.children.length-1;i>=0;i--)stack.push(n.children[i]);}
   return (preserve?parts.join(""):normalizeHtmlWhitespace(parts.join(""))).trim();
 }
-function compact(blocks:ContentBlock[]):ContentBlock[]{
-  const result:ContentBlock[]=[];
-  for(const block of blocks){if(block.type!=="text"){result.push(block);continue;}
-    for(const chunk of textWorkChunks(block.text)) {const value=chunk.trim();if(!value)continue;
-      const last=result.at(-1);if(last?.type==="text"&&last.style===block.style&&last.text.length+value.length+1<=1024)last.text+="\n"+value;else result.push({...block,text:value});
-    }
-  }return result;
+function appendLine(blocks:ContentBlock[],value:string,style:ContentStyle){
+  if(!value)return;
+  const last=blocks[blocks.length-1];
+  if(last?.type==="text"&&last.style===style&&last.text.length+value.length+1<=1024)last.text+="\n"+value;
+  else blocks.push({type:"text",text:value,style});
 }
+function appendText(blocks:ContentBlock[],text:string,style:ContentStyle="body"){
+  const value=text.trim();
+  if(value.length<=1024){appendLine(blocks,value,style);return;}
+  for(const part of textWorkChunks(value))appendLine(blocks,part.trim(),style);
+}
+const isMedia=(tag:string)=>tag==="img"||tag==="video"||tag==="iframe";
+
+/** Check availability without flattening the entire article to a temporary string. */
+function hasContent(node:Element):boolean {
+  const pending:(Element|string)[]=[node];
+  while(pending.length){
+    const child=pending.pop()!;
+    if(typeof child==="string"){if(/\S/.test(child))return true;continue;}
+    if(isMedia(child.tag))return true;
+    for(let i=child.children.length-1;i>=0;i--)pending.push(child.children[i]);
+  }
+  return false;
+}
+function firstDescendant(node:Element,match:(node:Element)=>boolean):Element|undefined{
+  const pending=[node];
+  while(pending.length){
+    const child=pending.pop()!;
+    if(match(child))return child;
+    for(let i=child.children.length-1;i>=0;i--){
+      const value=child.children[i];
+      if(typeof value!=="string")pending.push(value);
+    }
+  }
+}
+/** Preserve class priority and the first occurrence of each selector, even
+ * when that occurrence is empty. Only the first main can supply an article. */
+function contentRoot(body:Element):Element {
+  const candidates:(Element|undefined)[]=[];
+  let main:Element|undefined,article:Element|undefined;
+  const pending=[body];
+  while(pending.length){
+    const node=pending.pop()!;
+    if(node.tag==="main")main??=node;
+    if(node.tag==="article")article??=node;
+    if(node.attrs.class)for(const name of classes(node)){
+      const rank=roots.indexOf(name);
+      if(rank>=0)candidates[rank]??=node;
+    }
+    for(let i=node.children.length-1;i>=0;i--){
+      const value=node.children[i];
+      if(typeof value!=="string")pending.push(value);
+    }
+  }
+  for(const candidate of candidates)if(candidate&&hasContent(candidate))return candidate;
+  const inMain=main&&firstDescendant(main,n=>n.tag==="article");
+  if(inMain&&hasContent(inMain))return inMain;
+  return article&&hasContent(article)?article:body;
+}
+
 /** Mirrors RssContentParser's block selection and grouping; URLs remain source values. */
-export function parseContent(raw:string):ContentBlock[]{raw=unwrapEscapedHtml(raw);return parseContentTree(raw,detection.test(raw.slice(0,4096))?parseHtmlFragment(raw):null);}
-function parseContentTree(raw:string,tree:Element|null):ContentBlock[]{
-  if(!raw.trim())return [];
-  if(!detection.test(raw.slice(0,4096)))return compact(raw.split(/\r\n?|\n/).filter(s=>s.trim()).map(text=>({type:"text",text:text.trim(),style:"body"})));
-  const body=tree?filterFragment(tree,hidden):fragment(raw),all=descendants(body);
-  const candidates=[...roots.map(c=>all.find(n=>classes(n).includes(c))),all.find(n=>n.tag==="main")&&all.find(n=>n.tag==="main")!.children.filter((n):n is Element=>typeof n!=="string").flatMap(descendants).find(n=>n.tag==="article"),all.find(n=>n.tag==="article")];
-  const root=candidates.find(n=>n&&(text(n)||descendants(n).some(c=>["img","video","iframe"].includes(c.tag))))??body;
+export function parseContent(raw:string):ContentBlock[]{
+  raw=unwrapEscapedHtml(raw);
+  if(detection.test(raw.slice(0,4096)))return parseContentTree(raw,parseHtmlFragment(raw));
   const blocks:ContentBlock[]=[];
-  const add=(value:string,style:ContentStyle="body")=>{if(value.trim())blocks.push({type:"text",text:value.trim(),style});};
+  if(raw.trim())for(const line of raw.split(/\r\n?|\n/))appendText(blocks,line);
+  return blocks;
+}
+function parseContentTree(raw:string,tree:Element|null):ContentBlock[]{
+  const root=contentRoot(tree?filterFragment(tree,hidden):fragment(raw));
+  const blocks:ContentBlock[]=[];
+  const add=(value:string,style:ContentStyle="body")=>appendText(blocks,value,style);
   const media=(n:Element)=>{
     if(n.tag==="img"){const {url,...size}=htmlImageAttributes(n.attrs);if(url)blocks.push({type:"image",url,alt:n.attrs.alt?.trim()||undefined,...size});}
-    else {const url=(n.attrs.src||(n.tag==="video"?descendants(n).find(c=>c.tag==="source"&&c.attrs.src)?.attrs.src:"")||"").trim();if(url)blocks.push({type:"video",url,poster:n.attrs.poster?.trim()||undefined});}
+    else {const url=(n.attrs.src||(n.tag==="video"?firstDescendant(n,c=>c.tag==="source"&&!!c.attrs.src)?.attrs.src:"")||"").trim();if(url)blocks.push({type:"video",url,poster:n.attrs.poster?.trim()||undefined});}
   };
   const pending=[...root.children].reverse();
   while(pending.length){const n=pending.pop()!;if(typeof n==="string"){add(text(n));continue;}
-    if(["img","video","iframe"].includes(n.tag)){media(n);continue;}
-    if(n.tag==="p"){let buffer="";for(const child of n.children){if(typeof child!=="string"&&["img","video","iframe"].includes(child.tag)){add(buffer);buffer="";media(child);}else buffer+=text(child);}add(buffer);continue;}
+    if(isMedia(n.tag)){media(n);continue;}
+    if(n.tag==="p"){let buffer="";for(const child of n.children){if(typeof child!=="string"&&isMedia(child.tag)){add(buffer);buffer="";media(child);}else buffer+=text(child);}add(buffer);continue;}
     if(/^h[1-6]$/.test(n.tag)){add(text(n),Number(n.tag[1])<=2?"title":"subtitle");continue;}
     if(n.tag==="pre"||n.tag==="code"){add(text(n),"code");continue;}
     if(n.tag==="ul"||n.tag==="ol"){let index=0;for(const c of n.children)if(typeof c!=="string"&&c.tag==="li")add((n.tag==="ol"?`${++index}. `:"- ")+text(c));continue;}
@@ -77,7 +135,7 @@ function parseContentTree(raw:string,tree:Element|null):ContentBlock[]{
     if(n.tag==="br")continue;
     for(let i=n.children.length-1;i>=0;i--)pending.push(n.children[i]);
   }
-  return compact(blocks);
+  return blocks;
 }
 export function contentText(blocks:readonly ContentBlock[]):string {return blocks.filter((b):b is Extract<ContentBlock,{type:"text"}>=>b.type==="text").map(b=>b.text).join("\n");}
 
@@ -85,7 +143,7 @@ export function contentText(blocks:readonly ContentBlock[]):string {return block
 export function extractReadableHtml(raw:string,baseUrl:string):string|null {return readableTree(raw,baseUrl,parseHtmlFragment(raw));}
 function readableTree(raw:string,baseUrl:string,native:Element|null):string|null {
   const tree=native?filterFragment(native,n=>["script","style","noscript"].includes(n.tag)):fragment(raw,n=>["script","style","noscript"].includes(n.tag));
-  const all=descendants(tree),candidates=all.filter(n=>n.tag==="article"||n.tag==="main"||n.attrs.role==="main"||(n.tag==="div"&&(["content","article","article_content"].includes(n.attrs.id)||classes(n).some(c=>c==="content"||c==="left_zw"))));
+  const all=descendants(tree),candidates=all.filter(n=>n.tag==="article"||n.tag==="main"||n.attrs.role==="main"||(n.tag==="div"&&(["content","article","article_content"].includes(n.attrs.id)||!!n.attrs.class&&classes(n).some(c=>c==="content"||c==="left_zw"))));
   let root=candidates[0]??all.find(n=>n!==tree&&n.tag==="body")??tree,best=-1;
   if(candidates.length>1){
    // Summaries retain boundary spaces so adjacent inline text joins exactly as in text().
@@ -119,9 +177,9 @@ function readableTree(raw:string,baseUrl:string,native:Element|null):string|null
    }
   }
   const removed=new Set("script style noscript header footer nav form aside button svg".split(" "));
-  const pending=[root];while(pending.length){const n=pending.pop()!;n.children=n.children.filter(c=>typeof c==="string"||!removed.has(c.tag));for(const c of n.children)if(typeof c!=="string")pending.push(c);}
+  filterFragment(root,n=>removed.has(n.tag));
+  if(!hasContent(root))return null;
   const nodes=descendants(root);
-  if(!text(root)&&!nodes.some(n=>["img","video","iframe"].includes(n.tag)))return null;
   for(const n of nodes){
     if(n.tag==="img"){
       const src=htmlImageAttributes(n.attrs).url;
@@ -129,19 +187,40 @@ function readableTree(raw:string,baseUrl:string,native:Element|null):string|null
       delete n.attrs.srcset;
     }else if(["video","source","iframe"].includes(n.tag)&&n.attrs.src?.trim())n.attrs.src=resolveUrl(n.attrs.src.trim(),baseUrl)??n.attrs.src.trim();
   }
-  const escape=(s:string)=>s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+  const escape=(s:string)=>!/[&<>"]/.test(s)?s:s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
   const output:string[]=[],stack:(Element|string)[]=[root];
   while(stack.length){const n=stack.pop()!;if(typeof n==="string"){output.push(n);continue;}
-    output.push(`<${n.tag}${Object.entries(n.attrs).map(([key,value])=>` ${key}="${escape(value)}"`).join("")}>`);
+    let attrs="";
+    for(const key of Object.keys(n.attrs))attrs+=` ${key}="${escape(n.attrs[key])}"`;
+    output.push(`<${n.tag}${attrs}>`);
     if(voidTags.has(n.tag))continue;stack.push(`</${n.tag}>`);for(let i=n.children.length-1;i>=0;i--){const c=n.children[i];stack.push(typeof c==="string"?escape(c):c);}
   }
   return output.join("").trim()||null;
 }
 
 function filterFragment(root:Element,exclude:(node:Element)=>boolean):Element {
- const pending=[root];while(pending.length){const node=pending.pop()!;node.children=node.children.filter(c=>typeof c==='string'||!exclude(c));for(const c of node.children)if(typeof c!=='string')pending.push(c);}return root;
+ // Both tokenizers hand over a fresh tree. Compact its children in place.
+ const pending=[root];
+ while(pending.length){
+  const children=pending.pop()!.children;
+  let count=0;
+  for(const child of children){
+   if(typeof child!=="string"){
+    if(exclude(child))continue;
+    pending.push(child);
+   }
+   children[count++]=child;
+  }
+  children.length=count;
+ }
+ return root;
 }
-async function nativeFragment(raw:string,signal?:AbortSignal):Promise<Element|null>{
+export interface ContentSignal {
+ readonly aborted:boolean;
+ addEventListener(type:'abort',listener:()=>void,options?:{once:boolean}):void;
+ removeEventListener(type:'abort',listener:()=>void):void;
+}
+async function nativeFragment(raw:string,signal?:ContentSignal):Promise<Element|null>{
  if(signal?.aborted)throw Error('HTML parse cancelled');
  // Old host keeps its original synchronous parser without requesting timers.
  if(!(globalThis as any).pod?.htmlBegin)return null;
@@ -154,24 +233,23 @@ async function nativeFragment(raw:string,signal?:AbortSignal):Promise<Element|nu
  finally{signal?.removeEventListener('abort',cancel);}
 }
 /** Production body callbacks leave the SQL completion turn during native scan. */
-export async function parseContentAsync(raw:string,signal?:AbortSignal):Promise<ContentBlock[]>{
+export async function parseContentAsync(raw:string,signal?:ContentSignal):Promise<ContentBlock[]>{
  if(signal?.aborted)throw Error('HTML parse cancelled');
  raw=unwrapEscapedHtml(raw);
  if(!detection.test(raw.slice(0,4096)))return parsePlainContentAsync(raw,signal);
- return parseContentTree(raw,detection.test(raw.slice(0,4096))?await nativeFragment(raw,signal):null);
+ return parseContentTree(raw,await nativeFragment(raw,signal));
 }
-export async function extractReadableHtmlAsync(raw:string,baseUrl:string,signal?:AbortSignal):Promise<string|null>{return readableTree(raw,baseUrl,await nativeFragment(raw,signal));}
+export async function extractReadableHtmlAsync(raw:string,baseUrl:string,signal?:ContentSignal):Promise<string|null>{return readableTree(raw,baseUrl,await nativeFragment(raw,signal));}
 
 /** A newline-free multi-megabyte fallback must not monopolize a service turn.
  * The framework bounds each work unit; only the visible row window is mounted. */
-async function parsePlainContentAsync(raw:string,signal?:AbortSignal):Promise<ContentBlock[]> {
+async function parsePlainContentAsync(raw:string,signal?:ContentSignal):Promise<ContentBlock[]> {
  const {prepareTextLayout,yieldWorkTurn}=await import("@podjs/framework/text-layout");
  const blocks:ContentBlock[]=[];
  function* steps():Generator<void,ContentBlock[]> {
   for(const chunk of textWorkChunks(raw)) {
-   for(const line of chunk.split(/\r\n?|\n/)){const value=line.trim();if(!value)continue;
-    const last=blocks.at(-1);if(last?.type==='text'&&last.text.length+value.length+1<=1024)last.text+='\n'+value;else blocks.push({type:'text',text:value,style:'body'});
-   }yield;
+   for(const line of chunk.split(/\r\n?|\n/))appendLine(blocks,line.trim(),"body");
+   yield;
   }return blocks;
  }
  let result:ContentBlock[]|undefined,key=0;

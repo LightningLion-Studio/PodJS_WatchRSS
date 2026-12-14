@@ -27,3 +27,12 @@ test('an imported image-only chapter remains readable, while a blank restored de
  expect(readerBodyState({...article,readerBodyState:'restoring'})).toBe('restoring');
  expect(readerBodyState({...article,contentBlocks:[{type:'image',url:'https://example.test/page.jpg'}]})).toBeUndefined();
 });
+
+test('RSS with a known web link skips the imported-file marker query',async()=>{
+ const store=new ImportedTextStore({stat:async()=>{throw Error('file');},read:async()=>{throw Error('chunk');}});
+ const f=await fixture();
+ try{
+  const db={...f.db,query:async()=>{throw Error('marker');}};
+  expect(await readReaderBody(db,store,'1','https://example.test/item',async()=>'<p>local</p>','preview')).toEqual({rawContent:'<p>local</p>'});
+ }finally{f.sql.close();}
+});

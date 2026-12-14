@@ -172,3 +172,27 @@ for(const remoteTime of [200,400])test(`zero-row guarded save keeps a movement d
   expect(memory.has(key)).toBe(false);
  }finally{sql.close();}
 });
+
+test('both reader modes restore a migrated SQL row in one call and re-read a concurrent migration winner',async()=>{
+ const {fixture}=await import('../sync/ble-v2-fixture');
+ const f=await fixture();let queries=0,legacyReads=0;
+ try{
+  f.sql.run("INSERT INTO channels(id,url,title,created_at) VALUES(90,'https://feed.test','Test',1)");
+  f.sql.run("INSERT INTO articles(id,channel_id,title,dedup_key,fetched_at) VALUES(1,90,'Post','item',0)");
+  const db:SqlDatabase={...f.db,query:async(...args)=>{queries++;return f.db.query(...args);}};
+  const store=new SqlReadingProgressStore(db,new ReadingProgressStore({
+   get:async()=>{
+    legacyReads++;
+    // The phone wins while the old KV value is being fetched.
+    f.sql.run("INSERT INTO article_reading_state(article_id,progress,changed_at,position_bytes,position_hash) VALUES(1,.75,91,120,'new')");
+    return JSON.stringify({offset:42,progress:.2,updatedAt:200});
+   },set:async()=>{},
+  }));
+  expect(await store.loadVersioned(1)).toMatchObject({progress:.75,updatedAt:91,offset:0});
+  expect(queries).toBe(2);expect(legacyReads).toBe(1);
+  expect(await store.load(1)).toMatchObject({progress:.75,updatedAt:91});expect(queries).toBe(3);
+  f.sql.run("UPDATE article_reading_state SET progress=.875,changed_at=102 WHERE article_id=1");
+  expect(await store.loadVersioned(1)).toMatchObject({progress:.875,updatedAt:102});expect(queries).toBe(4);
+  expect(legacyReads).toBe(1);
+ }finally{f.sql.close();}
+});

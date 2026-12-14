@@ -92,7 +92,15 @@ const built=await Bun.build({entrypoints:[resolve(import.meta.dir,native?"reader
    source=source.replace("retainRows={24}",`retainRows={${retainRows}}`);
   }
   if(native&&args.path===resolve(appRoot,"src/ui/ReaderBody.tsx"))source=source.replace("props.ref(handle);","props.ref(handle); globalThis.__readerHandle = handle;");
-  if(!native&&args.path.endsWith("/frame.ts"))source=source.replace("callbacks.add(callback);",`const wrapped = (buttons: number) => { globalThis.__readerProfile.count("onFrameCallbacks"); return globalThis.__readerProfile.time("onFrame", () => callback(buttons)); }; callbacks.add(wrapped);`).replace("callbacks.delete(callback)","callbacks.delete(wrapped)");
+  if(!native&&args.path===resolve(pocket,"framework/src/frame.ts")){
+   // Current PocketJS tracks callback demand in a Map. Preserve needsFrame
+   // and unregister the same wrapper on both Map and legacy Set hosts.
+   const registration=source.includes("callbacks.set(callback, needsFrame);")
+    ?"callbacks.set(callback, needsFrame);":"callbacks.add(callback);";
+   if(!source.includes(registration)||!source.includes("callbacks.delete(callback)"))throw Error("Unsupported PocketJS frame registration");
+   const wrapper=`const wrapped = (buttons: number) => { globalThis.__readerProfile.count("onFrameCallbacks"); return globalThis.__readerProfile.time("onFrame", () => callback(buttons)); };`;
+   source=source.replace(registration,wrapper+registration.replace("(callback","(wrapped")).replace("callbacks.delete(callback)","callbacks.delete(wrapped)");
+  }
   const isTs=/\.tsx?$/.test(args.path);
   // Strip types before the profiler moves bodies into wrapper functions.
   // Otherwise copied non-null assertions can escape the TypeScript visitor.

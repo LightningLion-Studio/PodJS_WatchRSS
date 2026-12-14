@@ -1,5 +1,6 @@
+import {indexedReaderLayout} from "./indexed-layout.ts";
 import type { ContentBlock } from "./content.ts";
-import { contentRows, rowAtOffset, type ContentLayout, type ReaderRow, type ReaderRows } from "./content-layout.ts";
+import { contentRows, rowAtOffset, type ContentLayout } from "./content-layout.ts";
 import type { ImportedTextHandle } from "./imported-text.ts";
 export interface ImportedReadingAnchor { marker:string;chunkIndex:number;charOffset:number;fraction:number;section?:"header"|"footer";sectionOffset?:number }
 const byteWidth=(point:number)=>point<=0x7f?1:point<=0x7ff?2:point<=0xffff?3:4;
@@ -16,60 +17,18 @@ export function importedByteTarget(handle:ImportedTextHandle,progress:number):{c
 }
 interface Chunk {block:ContentBlock & {type:"text"};layout:ContentLayout}
 const unloadedBlock:ContentBlock=Object.freeze({type:"text",style:"body",text:""});
-interface RowSpan {
- first:number;chunkIndex:number;top:number;height:number;
- measured?:{source:ReaderRow[];placed:ReaderRow[]};
-}
-/** Unseen chunks form uniform runs. Measured or evicted chunks keep their
- * exact height and source slot, including zero-height evicted blank chunks. */
 function importedLayout(count:number,chunks:ReadonlyMap<number,Chunk>,heights:ReadonlyMap<number,number>):ContentLayout {
- const spans:RowSpan[]=[];
- let length=0,top=0,chunkIndex=0;
- const blanks=(end:number,height:number)=>{
-  while(chunkIndex<end){
-   let size=end-chunkIndex;
-   if(size>1&&!Number.isInteger(top)){
-    // Adding the integer gap is exact until the next power of two changes
-    // floating-point precision. Split there to preserve sequential row edges.
-    let boundary=2**Math.ceil(Math.log2(top));if(boundary<=top)boundary*=2;
-    size=Math.min(size,Math.max(1,Math.floor((boundary-top)/height)));
-   }
-   spans.push({first:length,chunkIndex,top,height});
-   length+=size;top+=size*height;chunkIndex+=size;
-  }
- };
- const unseen=(end:number)=>{
-  if(chunkIndex===0&&end>0)blanks(1,1);
-  blanks(end,6);
- };
- for(const index of [...heights.keys()].sort((a,b)=>a-b)){
-  unseen(index);
-  const chunk=chunks.get(index),height=heights.get(index)!;
-  if(!chunk){blanks(index+1,height);continue;}
-  const source=chunk.layout.rows;
-  if(source.length)spans.push({first:length,chunkIndex:index,top,height,measured:{source,placed:[]}});
-  length+=source.length;top+=height;chunkIndex=index+1;
- }
- unseen(count);
- let dense:ReaderRow[]|undefined;
- const indexedRows:ReaderRows={length,at(index){
-  index=Math.trunc(index)||0;if(index<0)index+=length;
-  if(index<0||index>=length)return;
-  if(dense)return dense[index];
-  let low=0,high=spans.length;
-  while(low+1<high){const mid=(low+high)>>>1;if(spans[mid]!.first<=index)low=mid;else high=mid;}
-  const span=spans[low]!,line=index-span.first;
-  if(span.measured){
-   const {source,placed}=span.measured;
-   if(placed[line])return placed[line];
-   const row=source[line]!,gap=span.chunkIndex?6:0;
-   return placed[line]={...row,blockIndex:span.chunkIndex,top:span.top+row.top+(line?gap:0),
+ return indexedReaderLayout(count,0,heights,{
+  measured:index=>chunks.get(index)?.layout.rows,
+  retainEmptySlots:true,
+  place(row,top,index,line){
+   const gap=index?6:0;
+   return {...row,blockIndex:index,top:top+row.top+(line?gap:0),
     height:row.height+(line?0:gap),gap:row.gap+(line?0:gap)};
-  }
-  return {kind:"text",text:"",blockIndex:span.chunkIndex+line,character:0,sourceStart:0,top:span.top+line*span.height,
-   height:span.height,gap:0,fontSlot:1,scale:1,color:"#00000000",lineHeight:span.height};
- }};
- return {indexedRows,height:top,textLength:0,get rows(){return dense??=Array.from({length},(_,i)=>indexedRows.at(i)!);}};
+  },
+  placeholder:(index,top,height)=>({kind:"text",text:"",blockIndex:index,character:0,sourceStart:0,top,
+   height,gap:0,fontSlot:1,scale:1,color:"#00000000",lineHeight:height}),
+ });
 }
 /** Native-style lazy chunks. Heights of unseen chunks are placeholders, never estimated text. */
 export class ImportedReaderDocument {

@@ -1,3 +1,4 @@
+import {readBodyChunks} from './body-chunks';
 import {canonicalRssUrl,isLocalOnlyRssSource} from '../cloud/rss-identity';
 import {querySyncPages} from '../sync/sql-pages';
 import {prepareTextLayout,yieldWorkTurn} from "@podjs/framework/text-layout";
@@ -53,7 +54,15 @@ export class WatchRssRepository {
       WHEN ? IS NOT NULL THEN ?
       WHEN trim(title) IN ('','Untitled feed') THEN url
       ELSE title END,description=?,image_url=?,last_fetched_at=? WHERE id=?`,params:[pool?1:0,sourceTitle,sourceTitle,parsed.description,parsed.imageUrl,Date.now(),id]}); return statements;})();let statements:{sql:string;params:SqlParams}[]=[],key=0;const work=prepareTextLayout(steps,{key:()=>key++,entry:()=>undefined,publish:({layout})=>statements=layout},{yieldTurn:yieldWorkTurn,onSlice:check});await work.done;check();await this.db.transaction(statements); return { channel:channel((await this.db.query(`SELECT * FROM channels WHERE id=?`,[id]))[0]), articles:(await this.db.query(`SELECT ${ARTICLE_META} FROM articles WHERE channel_id=? ORDER BY fetched_at DESC LIMIT 30`,[id])).map(article) }; }
-  async getArticleBody(id:number): Promise<string | null> { if((await this.db.query('SELECT article_id FROM article_register_state WHERE item_id=? AND body_pending=1 LIMIT 1',[id])).length)return null; const direct=(await this.db.query(`SELECT content FROM articles WHERE id=?`,[id],"reader.body"))[0]?.content; if(direct != null) return this.hydrateContent(String(direct)); const parts:string[]=[]; for(let offset=0;;offset++) { const rows=await this.db.query(`SELECT body FROM article_body_chunks WHERE article_id=? ORDER BY chunk_index LIMIT 1 OFFSET ?`,[id,offset]); if(!rows.length) break; parts.push(String(rows[0].body)); } return parts.length ? this.hydrateContent(parts.join("")) : null; }
+  async getArticleBody(id:number):Promise<string|null>{
+    // One SQLite snapshot prevents pending cloud bodies leaking through the
+    // direct path if a registration changes between two host calls.
+    const row=(await this.db.query(`SELECT content FROM articles a WHERE a.id=? AND NOT EXISTS(
+      SELECT 1 FROM article_register_state r WHERE r.item_id=a.id AND r.body_pending=1)`,[id],"reader.body"))[0];
+    if(!row)return null;
+    const text=row.content==null?await readBodyChunks(this.db,id,'rss'):String(row.content);
+    return text===null?null:this.hydrateContent(text);
+  }
   async listArticles(channelId: number, page=0, pageSize=30): Promise<Article[]> { return (await this.db.query(`SELECT ${ARTICLE_META} FROM articles WHERE channel_id=? ORDER BY COALESCE(pub_date,'') DESC,fetched_at DESC LIMIT ? OFFSET ?`,[channelId,pageSize,page*pageSize])).map(article); }
   async search(query: string, page=0, pageSize=30): Promise<Article[]> { const q=`%${query}%`; return (await this.db.query(`SELECT ${ARTICLE_META} FROM articles WHERE title LIKE ? OR description LIKE ? OR content LIKE ? ORDER BY fetched_at DESC LIMIT ? OFFSET ?`,[q,q,q,pageSize,page*pageSize])).map(article); }
   async favorites(page=0,pageSize=30): Promise<Article[]> { return (await this.db.query(`SELECT ${ARTICLE_META} FROM articles WHERE is_saved=1 ORDER BY fetched_at DESC LIMIT ? OFFSET ?`,[pageSize,page*pageSize])).map(article); }

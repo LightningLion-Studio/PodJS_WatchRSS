@@ -35,6 +35,7 @@ type ChannelAction = (
 ) => Promise<void>;
 
 interface RssRoutesProps {
+  foreground?:()=>boolean;
   entry: RouteEntry;
   page: () => Page;
   active: () => boolean;
@@ -279,6 +280,11 @@ export function RssRoutes(props: RssRoutesProps) {
           active={props.active()}
           readOnly={isSyncV3Book(props.entry.channelId??'')}
           originalEnabled={channel()?.useOriginalContent}
+          onPrepareVisible={items=>{
+            const current=channel();
+            if(!current||props.foreground?.()===false||props.busy())return;
+            return props.services.prepareArticleContents?.(current,items);
+          }}
           onOriginalPaused={(paused) => {
             if (props.entry.channelId) {
               props.services.setOriginalUpdatesPaused(

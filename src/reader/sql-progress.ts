@@ -13,6 +13,9 @@ export class SqlReadingProgressStore {
  constructor(private readonly db:SqlDatabase,private readonly legacy:ReadingProgressStore){}
  async migrate(articleId:number):Promise<void>{
   if((await this.db.query("SELECT article_id FROM article_reading_state WHERE article_id=?",[articleId])).length)return;
+  await this.migrateMissing(articleId);
+ }
+ private async migrateMissing(articleId:number):Promise<void>{
   const old=await this.legacy.load(articleId);
   await this.db.transaction([
    {sql:`INSERT OR IGNORE INTO article_reading_state(article_id,progress,changed_at,position_bytes,position_hash,state_json)
@@ -43,18 +46,24 @@ export class SqlReadingProgressStore {
  }
  async migrateMany(articleIds:readonly number[]):Promise<void>{for(let at=0;at<articleIds.length;at+=200){const statements=await this.migrationStatements(articleIds.slice(at,at+200));if(statements.length)await this.db.transaction(statements);}}
 
- async load(articleId:number):Promise<ReadingProgress>{
+ private async readForOpen(articleId:number){
   await this.pending.get(articleId)?.catch(()=>{});
-  await this.migrate(articleId);
-  const row=(await this.db.query("SELECT * FROM article_reading_state WHERE article_id=?",[articleId]))[0];
+  const read=async()=>(await this.db.query("SELECT * FROM article_reading_state WHERE article_id=?",[articleId]))[0];
+  const row=await read();
+  if(row)return row;
+  await this.migrateMissing(articleId);
+  // INSERT OR IGNORE can lose to a concurrent sync. The SQL winner owns
+  // both the position and the version against which anchors are saved.
+  return read();
+ }
+ async load(articleId:number):Promise<ReadingProgress>{
+  const row=await this.readForOpen(articleId);
   if(!row)return normalizeReadingProgress({});
   if(row.state_json){try{return normalizeReadingProgress({...JSON.parse(String(row.state_json)),progress:Number(row.progress),updatedAt:Number(row.changed_at)});}catch{/* retain valid SQL progress */}}
   return normalizeReadingProgress({progress:Number(row.progress),updatedAt:Number(row.changed_at)});
  }
  async loadVersioned(articleId:number):Promise<StoredReaderProgress>{
-  await this.pending.get(articleId)?.catch(()=>{});
-  await this.migrate(articleId);
-  const row=(await this.db.query("SELECT * FROM article_reading_state WHERE article_id=?",[articleId]))[0];
+  const row=await this.readForOpen(articleId);
   if(!row)return normalizeReadingProgress({});
   const latest=stateVersion(row);
   if(row.state_json)try{
@@ -81,7 +90,7 @@ export class SqlReadingProgressStore {
  private async persist(articleId:number,value:ReadingProgress):Promise<void>{
   const fraction=Math.fround(value.progress);
   const current=(await this.db.query('SELECT progress,state_json FROM article_reading_state WHERE article_id=?',[articleId]))[0];
-  if(!current)await this.migrate(articleId);
+  if(!current)await this.migrateMissing(articleId);
   else if(Math.abs(Number(current.progress)-fraction)<0.001){
    let offset=0,valid=true;
    if(current.state_json)try{offset=normalizeReadingProgress(JSON.parse(String(current.state_json))).offset;}catch{valid=false;}
@@ -111,7 +120,7 @@ export class SqlReadingProgressStore {
   const read=async()=>(await this.db.query('SELECT progress,state_json,changed_at,position_bytes,position_hash FROM article_reading_state WHERE article_id=?',[articleId]))[0];
   let current=await read();
   const threshold='abs(article_reading_state.progress-excluded.progress)>=0.0010000000474974513';
-  if(!current){await this.migrate(articleId);current=await read();}
+  if(!current){await this.migrateMissing(articleId);current=await read();}
   if(!current||mode==='anchor'&&value.stateVersion!==stateVersion(current))return false;
   let previous:ReadingProgress|undefined;
   try{if(current.state_json)previous=normalizeReadingProgress(JSON.parse(String(current.state_json)));}catch{/* Replace malformed local anchors. */}

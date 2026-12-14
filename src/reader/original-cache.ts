@@ -1,3 +1,4 @@
+import {readBodyChunks} from '../core/body-chunks';
 import type {RequestLifetime} from "../cloud/types";
 import type { SqlDatabase } from "../core/types.ts";
 import { resolveUrl } from "../core/parser.ts";
@@ -24,11 +25,21 @@ export class OriginalContentCache {
     // Only the requested channel and uncached articles qualify. Cached HTML is not hydrated for a list.
     const unique=[...new Set(ids)];
     const pending:Promise<void>[]=[];
-    for(const id of unique) {
-      const row=(await this.db.query(`SELECT a.id,m.article_id cached,o.article_id has_preview FROM articles a JOIN source_preferences p ON p.channel_id=a.channel_id LEFT JOIN article_original_meta m ON m.article_id=a.id LEFT JOIN article_original_previews o ON o.article_id=a.id WHERE a.id=? AND a.channel_id=? AND p.use_original_content=1`,[Number(id),Number(channelId)]))[0];
-      if(!row||(row.cached&&row.has_preview))continue;
-      if(row.cached&&await this.repairPreview(id,channelId))continue;
-      pending.push(this.request(id,false,Number(channelId)).then(()=>{},()=>{}));
+    for(let at=0;at<unique.length;at+=64){
+      const batch=unique.slice(at,at+64);
+      const rows=await this.db.query(`SELECT a.id,m.article_id cached,o.article_id has_preview
+        FROM articles a JOIN source_preferences p ON p.channel_id=a.channel_id
+        LEFT JOIN article_original_meta m ON m.article_id=a.id LEFT JOIN article_original_previews o ON o.article_id=a.id
+        WHERE a.id IN (${batch.map(()=>'?').join(',')}) AND a.channel_id=? AND p.use_original_content=1`,
+        [...batch.map(Number),Number(channelId)]);
+      const matches=new Map(rows.map(row=>[Number(row.id),row]));
+      // SQL may return rows in index order. Preserve visible request priority.
+      for(const id of batch){
+        const row=matches.get(Number(id));
+        if(!row||(row.cached&&row.has_preview))continue;
+        if(row.cached&&await this.repairPreview(id,channelId))continue;
+        pending.push(this.request(id,false,Number(channelId)).then(()=>{},()=>{}));
+      }
     }
     await Promise.allSettled(pending);
   }
@@ -108,13 +119,8 @@ export class OriginalContentCache {
     const identity=await this.identity(job);
     const meta=(await this.db.query("SELECT source_url FROM article_original_meta WHERE article_id=?",[identity.id]))[0];
     if(meta){
-      const parts:string[]=[];
-      for(let index=0;;index++){
-        this.check(job);const rows=await this.db.query("SELECT body FROM article_original_chunks WHERE article_id=? AND chunk_index=? LIMIT 1",[identity.id,index]);
-        if(!rows.length)break;parts.push(String(rows[0].body));
-      }
-      const cached=parts.join("");
-      if(parts.length&&!isPlaceholderHtml(cached))return {html:cached,sourceUrl:String(meta.source_url)};
+      const cached=await readBodyChunks(this.db,identity.id,'original',()=>this.check(job));
+      if(cached!==null&&!isPlaceholderHtml(cached))return {html:cached,sourceUrl:String(meta.source_url)};
       // An incomplete cache or a stored WAF waiting page is repaired by a new download below.
     }
     const sourceUrl=resolveUrl(identity.link,identity.channelUrl)??"";

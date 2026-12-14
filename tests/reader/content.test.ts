@@ -42,3 +42,26 @@ test('readable candidate scoring preserves ties, inline boundaries and pre white
  expect(pick('<main>aaaaa</main><pre role="main">  a<br>  b  </pre>')).toBe('<main>aaaaa</main>');
  expect(pick('<main>aaaa</main><pre role="main">  a<br>  b  </pre>')?.startsWith('<pre')).toBe(true);
 });
+
+test('article class priority keeps the first node for each class, even when empty',()=>{
+ const html='<article>fallback</article><div class="entry-content">lower</div>'+
+  '<div class="other article-body"><aside>excluded</aside></div><div class="article-body">later</div>';
+ expect(contentText(parseContent(html))).toBe('lower');
+ expect(contentText(parseContent(html+'<section class="x\tarticle__main__content  y">highest</section>'))).toBe('highest');
+ expect(contentText(parseContent('<article>outside</article><main><div><article>first inside</article></div></main>'))).toBe('first inside');
+ expect(contentText(parseContent('<article>outside</article><main></main><main><article>second main</article></main>'))).toBe('outside');
+ expect(contentText(parseContent('<article>outside</article><main><article> \t<br/></article><article>later</article></main>'))).toBe('outside');
+ expect(parseContent(html+'<div class="article__main__content"><video src="only.mp4"></video></div>')).toEqual([{type:'video',url:'only.mp4',poster:undefined}]);
+});
+
+test('compaction retains trims, style boundaries, raw line breaks and exact surrogate splits',()=>{
+ const a='甲'.repeat(1023),b='文'.repeat(1024);
+ const html='<p> '+a+'😀 </p><p> 乙 </p><pre>'+b+'</pre><p>丙</p>';
+ expect(parseContent(html)).toEqual([
+  {type:'text',style:'body',text:a},{type:'text',style:'body',text:'😀\n乙'},
+  {type:'text',style:'code',text:b},{type:'text',style:'body',text:'丙'},
+ ]);
+ expect(parseContent(' 前 \r\n \t 后 \r \n'+a+'😀')).toEqual([
+  {type:'text',style:'body',text:'前\n后'},{type:'text',style:'body',text:a},{type:'text',style:'body',text:'😀'},
+ ]);
+});

@@ -310,3 +310,18 @@ test('v2 to v3 adds per-article chunk revision without changing existing library
   raw.run('DELETE FROM articles WHERE id=1');expect(raw.query('SELECT * FROM sync_body_revision').all()).toEqual([]);
  }finally{raw.close();}
 });
+
+test('RSS field precedence, empty first link/enclosure and namespaced duplicate keys survive projection',async()=>{
+  const id='a'.repeat(64);
+  const xml=`<feed><entry><title>first</title><title>second</title><guid> </guid><id> key </id>
+    <link rel="self" href="wrong"/><x:link href=""/><link href="later"/>
+    <x:enclosure type="image/png"/><enclosure type="image/gif" url="later"/>
+    <enclosure type="audio/mp4" url="audio"/><media:enclosure type="video/mp4" url="movie"/>
+    <summary>S</summary><x:description>D</x:description><content>C</content><y:encoded>Body</y:encoded>
+    <updated>U</updated><published>P</published><pubDate> </pubDate>
+    <dedup-key>ignored</dedup-key><x:watchrss:dedup-key>${id}</x:watchrss:dedup-key></entry></feed>`;
+  const result=parseFeed(xml,12,'https://feed.test/list');
+  expect(result.articles[0]).toMatchObject({poolEntryId:id,guid:'key',dedupKey:'guid:key',title:'first',description:'D',content:'Body',link:null,imageUrl:null,audioUrl:'https://feed.test/audio',videoUrl:'https://feed.test/movie',pubDate:'P'});
+  const {parseFeedAsync}=await import('../../src/core/parser');
+  expect(await parseFeedAsync(xml,12,'https://feed.test/list')).toEqual(result);
+});
