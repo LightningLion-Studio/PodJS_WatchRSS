@@ -64,6 +64,33 @@ for(const [status,code] of [[401,'restricted'],[403,'restricted'],[410,'source_e
  expect(prepares[0].headers).not.toHaveProperty('Referer');expect(prepares[0].headers).not.toHaveProperty('Cookie');expect(prepares[1].headers).toMatchObject({Referer:'https://www.bilibili.com/',Cookie:'SESSDATA=synthetic-session'});
  expect(JSON.parse(values.get('watchrss.bili.playback-progress.v1'))[0].positionMs).toBe(12345);
 });
+test('confirmed Bili resume starts at the requested point without a second seek',async()=>{
+ const prepare=video.prepare;
+ try{
+  video.prepare=options=>{
+   prepares.push(options);
+   return {result:Promise.resolve(current=nativeState('ready',options.initialPositionMs??0)),cancel(){}};
+  };
+  const f=await fixture([]);
+  expect(f.entry.playback?.resumePositionMs).toBe(12345);
+  expect(prepares[0]).toMatchObject({initialPositionMs:12345,autoplay:false});
+  expect(seeks).toEqual([]);expect(plays).toBe(1);
+ }finally{video.prepare=prepare;}
+});
+
+test('an ignored or inexact Bili start position still seeks before playing',async()=>{
+ const prepare=video.prepare;
+ try{
+  video.prepare=options=>{
+   prepares.push(options);
+   return {result:Promise.resolve(current=nativeState('ready',12344)),cancel(){}};
+  };
+  await fixture([]);
+  expect(prepares[0].initialPositionMs).toBe(12345);
+  expect(seeks).toEqual([12345]);expect(plays).toBe(1);
+ }finally{video.prepare=prepare;}
+});
+
 test('native terminal HTTP error after playback retains last known position even when native error state reports zero',async()=>{
  const f=await fixture([]);current=nativeState('playing',45678);jankStateChanged(current);await flush();
  current={...nativeState('error',0),errorCode:'restricted'};jankStateChanged(current);await flush();
