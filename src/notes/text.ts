@@ -1,15 +1,26 @@
-import {noteHtmlEntities} from './html-entities';
+import {htmlEntityBucket} from './html-entity-lookup';
 import {deriveNoteTitle} from './title';
 // Kotlin Char.isWhitespace includes the four ASCII information separators,
 // and does not include JavaScript's BOM whitespace.
 const whitespace='[\\u0009-\\u000d\\u001c-\\u0020\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]';
 export const trimNoteText=(value:string)=>value.replace(new RegExp('^'+whitespace+'+|'+whitespace+'+$','g'),'');
+const c1:Record<number,number>={128:8364,130:8218,131:402,132:8222,133:8230,134:8224,135:8225,136:710,137:8240,138:352,139:8249,140:338,142:381,145:8216,146:8217,147:8220,148:8221,149:8226,150:8211,151:8212,152:732,153:8482,154:353,155:8250,156:339,158:382,159:376};
 export function nativeEntities(value:string):string{
+ if(!value.includes('&'))return value;
  // Jsoup consumes a whole named entity token before deciding whether it is
  // recognized; HTML's longest-prefix fallback would turn &notit; into ¬it;.
  return value.replace(/&(?:#[xX][0-9a-fA-F]+;?|#[0-9]+;?|[A-Za-z]+[0-9]*;?)/g,token=>{
-  if(token.startsWith('&#')){const hex=/^&#x/i.test(token),code=parseInt(token.slice(hex?3:2),hex?16:10);if(code===0||code>=0xd800&&code<=0xdfff)return String.fromCharCode(code);const c1:Record<number,number>={128:8364,130:8218,131:402,132:8222,133:8230,134:8224,135:8225,136:710,137:8240,138:352,139:8249,140:338,142:381,145:8216,146:8217,147:8220,148:8221,149:8226,150:8211,151:8212,152:732,153:8482,154:353,155:8250,156:339,158:382,159:376};return String.fromCodePoint(code>0x10ffff?0xfffd:c1[code]??code);}
-  const key=token.slice(1);return Object.hasOwn(noteHtmlEntities,key)?noteHtmlEntities[key]:token;
+  // Common escapes in imported plain text need no HTML5 bucket.
+  switch(token){
+   case '&amp;':return '&';
+   case '&lt;':return '<';
+   case '&gt;':return '>';
+   case '&quot;':return '"';
+   case '&apos;':return "'";
+   case '&nbsp;':return '\u00a0';
+  }
+  if(token.startsWith('&#')){const hex=/^&#x/i.test(token),code=parseInt(token.slice(hex?3:2),hex?16:10);if(code===0||code>=0xd800&&code<=0xdfff)return String.fromCharCode(code);return String.fromCodePoint(code>0x10ffff?0xfffd:c1[code]??code);}
+  return htmlEntityBucket(token[1])[token.slice(1)]??token;
  });
 }
 /** Native watchPlainText pipeline: selected HTML tags, HTML entities, Markdown. */

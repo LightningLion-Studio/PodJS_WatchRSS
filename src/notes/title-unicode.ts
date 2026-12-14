@@ -1,16 +1,27 @@
+import {decodeBase64} from '@podjs/framework/bytes';
 import data from './title-unicode-data.json';
 // Unicode 17.0.0: L/N, M, Han, GCB, Extended_Pictographic and InCB.
-function decode(value:string):number[]{
- const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/',out:number[]=[];let bits=0,n=0;
- for(const c of value){const v=alphabet.indexOf(c);if(v<0)continue;bits=bits<<6|v;n+=6;if(n>=8){n-=8;out.push(bits>>>n&255);}}
- return out;
+// Text containing ASCII alone never needs a Unicode table. Keep only the
+// final ranges alive once a title contains a non-ASCII code point.
+let decodedRanges:number[]|undefined;
+function decodeRanges(){
+ const bytes=decodeBase64(data.encodedRanges),ranges:number[]=[];
+ let pos=0,cursor=128;
+ function variable(){
+  let value=0,shift=0,b;
+  do{b=bytes[pos++];value|=(b&127)<<shift;shift+=7;}while(b&128);
+  return value;
+ }
+ while(pos<bytes.length){
+  const start=cursor+variable(),end=start+variable(),value=variable();
+  ranges.push(start,end,value);
+  cursor=end+1;
+ }
+ return ranges;
 }
-const bytes=decode(data.encodedRanges),ranges:number[]=[];
-let pos=0,cursor=128;
-function variable(){let value=0,shift=0,b;do{b=bytes[pos++];value|=(b&127)<<shift;shift+=7;}while(b&128);return value;}
-while(pos<bytes.length){const start=cursor+variable(),end=start+variable(),value=variable();ranges.push(start,end,value);cursor=end+1;}
 export function titleProperties(cp:number):number{
  if(cp<128)return cp>=48&&cp<=57||cp>=65&&cp<=90||cp>=97&&cp<=122?1:cp===13?8:cp===10?16:cp<32||cp===127?24:0;
+ const ranges=decodedRanges??=decodeRanges();
  let lo=0,hi=ranges.length/3-1,value=0;
  while(lo<=hi){const mid=(lo+hi)>>>1,i=mid*3;if(cp<ranges[i])hi=mid-1;else if(cp>ranges[i+1])lo=mid+1;else{value=ranges[i+2];break;}}
  if(cp>=0xac00&&cp<=0xd7a3)value=(value&~120)|((cp-0xac00)%28===0?12:13)<<3;
