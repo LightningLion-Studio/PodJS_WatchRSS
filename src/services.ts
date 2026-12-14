@@ -597,9 +597,11 @@ export const services: AppServices = {
     }
     appLogger.d('DetailScreen','Load article');
     await init();
-    const row=await readReaderMetadata(db,Number(id));
+    const row=await readReaderMetadata(db,Number(id),!teenModeEnabled()&&memoryPressureLevel()===0);
     if(!row||!allowsRssSource(teenModeEnabled(),String(row.channel_url)))return null;
     const link=String(row.link??"");
+    const direct=typeof row.local_body==='string'&&row.local_body.trim()&&
+      !isImportedContentUrl(link)&&!isImportedContentUrl(String(row.channel_url))?row.local_body:undefined;
     const cloudBody=async()=>{
       const row=await localArticleState(id);
       if(!row)return null;
@@ -611,6 +613,7 @@ export const services: AppServices = {
       return rawContent;
     };
     const body=await readReaderBody(db,importedTextStore,id,link,async()=>{
+      if(direct!==undefined)return direct;
       const native=await repo.getArticleBody(Number(id));
       if(native?.trim())return native;
       return cloudBody().catch(error=>{logContentDownloadError('getArticle.cloudBody',error);return null;});
@@ -641,7 +644,7 @@ export const services: AppServices = {
       :await buildArticleBlocksAsync(article.rawContent,article));
     article.content=reused?.content??(useFallbackBlocks&&body.content!==undefined?body.content:traceServiceWork("reader.contentText",()=>contentText(article.contentBlocks!)));
     article.useOriginalContent=Boolean(Number(row.use_original_content));
-    const offline=await readOfflineMedia(db,{stat:path=>fileChunks.stat(path)},Number(id));
+    const offline=direct!==undefined?{available:{},failed:0}:await readOfflineMedia(db,{stat:path=>fileChunks.stat(path)},Number(id));
     article.offlineMedia=offline.available;
     article.offlineMediaFailures=offline.failed;
     return article;

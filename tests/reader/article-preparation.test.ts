@@ -98,3 +98,31 @@ test('metadata co-reads preferences, keeps list fallbacks and re-reads previews 
   expect(await readReaderMetadata(f.db,88)).toBeUndefined();
  }finally{f.sql.close();}
 });
+
+test('single-snapshot open includes only small, published direct bodies with no offline media',async()=>{
+ const f=await feed();
+ try{
+  f.sql.run("INSERT INTO article_register_state(article_id,item_id,body_pending,state_json,raw_json) VALUES('pending',2,1,'{}','{}')");
+  f.sql.run('UPDATE articles SET content=? WHERE id=3',['中'.repeat(11000)]);
+  f.sql.run("INSERT INTO offline_media(item_id,media_type,origin_url,created_at) VALUES(4,'IMAGE','https://img.test',1)");
+  f.sql.run('UPDATE articles SET content=NULL WHERE id=5');
+  f.sql.run("INSERT INTO article_body_chunks VALUES(5,0,'chunked')");
+  f.sql.run("UPDATE articles SET content='watchrss-watch-content:chapter.txt' WHERE id=6");
+  const read=async(id:number,allow=true)=>(await readReaderMetadata(f.db,id,allow))!.local_body;
+  expect(await read(1)).toBe(body(1));
+  expect(f.queries()).toBe(1);
+  expect(await read(1,false)).toBeNull();
+  for(const id of [2,3,4,5,6])expect(await read(id)).toBeNull();
+  f.sql.run('UPDATE articles SET content=? WHERE id=1',['x'.repeat(32768)]);
+  expect(String(await read(1)).length).toBe(32768);
+  f.sql.run('UPDATE articles SET content=? WHERE id=1',['x'.repeat(32769)]);
+  expect(await read(1)).toBeNull();
+  let attempts=0;
+  const small:SqlDatabase={...f.db,query:async(...args)=>{
+   if(++attempts===1)throw Error('Query result too large');
+   return f.db.query(...args);
+  }};
+  expect((await readReaderMetadata(small,1,true))!.local_body).toBeNull();
+  expect(attempts).toBe(2);
+ }finally{f.sql.close();}
+});

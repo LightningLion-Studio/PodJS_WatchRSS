@@ -77,3 +77,23 @@ test('speculative page preparation yields before work, keeps exact anchors and c
  const cancelledBlocks:ContentBlock[]=[{type:'text',style:'body',text:'尚未分页的内容'.repeat(100)}];
  const cancelled=cached.prepare(cancelledBlocks,options,{yieldTurn});cancelled.cancel();await cancelled.done;expect(measures).toBe(before);
 });
+
+test('idle pagination groups cheap rows with a hard cap and respects a short frame budget',async()=>{
+ const {createBookPaginator}=await import('../../src/reader/pagination.ts');
+ const blocks:ContentBlock[]=[{type:'text',style:'body',text:'河边散步 Mixed text。'.repeat(150)}];
+ const expected=paginateBook(blocks,options);
+ const rows=expected.reduce((sum,p)=>sum+p.lines.length,0);
+ for(const tick of [0,1]){
+  const paginator=createBookPaginator(options.measure),sizes:number[]=[];
+  let time=0,turns=0;
+  const work=paginator.prepare(blocks,options,{
+   clock:()=>time+=tick,yieldTurn:()=>{turns++;return {result:Promise.resolve(),cancel(){}};},
+   onSlice:(_ms,count)=>sizes.push(count)
+  });
+  await work.done;
+  expect(paginator(blocks,options)).toEqual(expected);
+  expect(sizes.reduce((a,b)=>a+b,0)).toBe(rows);
+  expect(Math.max(...sizes)).toBeLessThanOrEqual(tick?1:16);
+  if(!tick)expect(turns).toBeLessThan(rows/8);
+ }
+});

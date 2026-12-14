@@ -1,5 +1,5 @@
-import type {MeasureTextBatch} from '@podjs/framework/progressive-pages';
-import {prepareTextLayout,type TextLayoutSliceOptions} from '@podjs/framework/text-layout';
+import {preparePageWindow,type MeasureTextBatch} from '@podjs/framework/progressive-pages';
+import type {TextLayoutSliceOptions} from '@podjs/framework/text-layout';
 import {readerMediaRatio} from './media-geometry.ts';
 import type {ContentBlock} from './content.ts';
 import {contentFont,presetContentFont,type ReaderRow} from './content-layout.ts';
@@ -401,13 +401,13 @@ export function createBookPaginator(measure:PaginationOptions['measure']){
   const key=configurationKey(options);let configurations=bodies.get(blocks);
   if(!configurations){configurations=new Map();bodies.set(blocks,configurations);}
   if(configurations.has(key))return {done:Promise.resolve(),cancel(){}};
-  let index=0;
-  return prepareTextLayout(paginateBookSteps(blocks,{...options,ratios:undefined,measure:measured,header:undefined,footer:undefined}),{
-   key:()=>index++,entry:()=>undefined,publish:snapshot=>{
-    if(configurations!.size>=2)configurations!.delete(configurations!.keys().next().value!);
-    configurations!.set(key,snapshot.layout);
-   }
-  },{rowLimit:1,...slices});
+  // Publish the complete page array only. Building a second index of void
+  // step results and scheduling one timer per line both compete with input.
+  const steps=paginateBookSteps(blocks,{...options,ratios:undefined,measure:measured,header:undefined,footer:undefined});
+  return preparePageWindow(steps,pages=>{
+   if(configurations!.size>=2)configurations!.delete(configurations!.keys().next().value!);
+   configurations!.set(key,pages);
+  },{rowLimit:16,...slices});
  };
  paginate.trimMemory=()=>{resized=new WeakMap();bodies=new WeakMap();compositions=new WeakMap();widths.clear();};
  return paginate;
