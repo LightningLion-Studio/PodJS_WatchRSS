@@ -49,6 +49,7 @@ const channel={id:'feed',title:'Book',url:source};
 let resolveOpen!:(value:any)=>void,resolveMark!:()=>void,markCalls=0,delayMark=false;
 let answer:any=article,fileAvailable=false,progressSaves=0;
 const services:any=new Proxy({listChannels:async()=>[channel],listArticles:async()=>[article],getArticle:()=>new Promise(resolve=>{resolveOpen=resolve;}),markRead:async()=>{markCalls++;if(delayMark)await new Promise<void>(resolve=>resolveMark=resolve);},loadImportedTextChunk:async()=>fileAvailable?'正文恢复成功':null,listNovelChapters:async()=>[article],getChannelOriginalMode:async()=>false,getChannelPlaybackSettings:async()=>({hasPlayableMedia:false,continuePlaybackInBackground:false}),subscribeChannel:()=>()=>{},subscribeAccountStatus:()=>()=>{},readingProgress:{load:async()=>({offset:0,progress:0,updatedAt:0}),save:async()=>{progressSaves++;}},readAccountStatus:async()=>null,createSummary:()=>({dispose(){},state:{state:'idle'},start:async()=>{},cancel(){}})}, {get:(t,k)=>Reflect.get(t,k)??(['inputRecovery','retryOfflineMedia','readSummaryUsage','subscribeSummaryUsage','loadImportedTextChunk'].includes(String(k))?undefined:()=>Promise.resolve(null))});
+const {CONTENT_LOCAL_FAST_OPEN_MS}=await import('../src/ui/content-downloading.ts');
 const {DEFAULT_SETTINGS}=await import('../src/settings/store.ts');
 const mode=process.env.BOOKQUERY_CASE??'late';
 if(['late','input','mark-late','roundtrip','superseded'].includes(mode))answer={...article,content:'Ready body'};
@@ -61,6 +62,12 @@ const WatchRSS=(await import('../src/ui/screen.tsx')).default;
 const stop=render(()=>{setStyleResolver(()=>0);return WatchRSS({services});},{ops});
 async function tick(dt=17){clockMs+=dt;for(const [id,at]of timers)if(at<=clockMs){timers.delete(id);events.push({t:'service.result',id,ok:true,value:null});}(globalThis as any).frame(0,undefined);for(let n=0;n<25;n++)await Promise.resolve();}
 async function settle(){for(let n=0;n<30;n++)await tick();}
+async function expireLocalOpen(){
+ await settle();
+ expect(state()).toEqual(['home','articles']);
+ await tick(CONTENT_LOCAL_FAST_OPEN_MS);
+ await settle();
+}
 const state=()=>{const data:any=activityStateHub.read().saved['watchrss.content-activity'];return data?.entries?.map((e:any)=>e.page) as string[];};
 const connected=()=>{const result:any[]=[];const walk=(node:any)=>{result.push(node);node.children.forEach(walk);};walk(rootMirror);return result;};
 const text=()=>connected().map(node=>texts.get(node.id)??'').join('');
@@ -68,14 +75,19 @@ test(`production chapter open: ${mode}`,async()=>{
  await settle();expect(state()).toEqual(['home','articles']);
  const opening=rss.openArticle(article);await tick();
  if(mode==='superseded'){
-  // The superseded open never navigates; the newer one shows the download page at once.
+  // Only the newer open may show the download page after the local grace window.
   const first=resolveOpen,second=rss.openArticle({...article,id:'1812',title:'新章节'});
-  first(answer);await settle();expect(state()).toEqual(['home','articles','reader']);expect(markCalls).toBe(0);
+  first(answer);await expireLocalOpen();expect(state()).toEqual(['home','articles','reader']);expect(markCalls).toBe(0);
   expect(text()).toContain('新章节');expect(text()).not.toContain('Ready body');expect(text()).toContain('下载完成后自动打开');
   resolveOpen({...article,id:'1812',title:'新章节',content:'新章节正文'});await second;await opening;await settle();
   expect(state()).toEqual(['home','articles','reader']);expect(text()).toContain('新章节正文');expect(text()).not.toContain('下载完成后自动打开');expect(markCalls).toBe(1);
  }else if(mode==='late'||mode==='input'||mode==='mark-late'||mode==='roundtrip'){
-  if(mode==='mark-late'){delayMark=true;resolveOpen(answer);await settle();expect(markCalls).toBe(1);}
+  if(mode==='mark-late'){
+   delayMark=true;resolveOpen(answer);await settle();expect(markCalls).toBe(1);
+   // Reader entry is published before the asynchronous mark-read completes.
+   expect(state()).toEqual(['home','articles','reader']);
+   rss.popPage();await settle();expect(state()).toEqual(['home','articles']);
+  }
   rss.popPage();await settle();expect(state()).toEqual(['home']);
   if(mode==='roundtrip'){rss.setPage('articles',{channelId:'feed'});rss.popPage();await settle();}
   if(mode==='input')expect(lists.find(list=>!list.disposed&&list.input.onLongPress)?.input.inputActive()).toBe(true);
@@ -84,7 +96,7 @@ test(`production chapter open: ${mode}`,async()=>{
   if(mode!=='mark-late')expect(markCalls).toBe(0);
  }else{
   // A slow chapter switches to the download page before its body arrives.
-  await settle();await opening;expect(state()).toEqual(['home','articles','reader']);
+  await expireLocalOpen();await opening;expect(state()).toEqual(['home','articles','reader']);
   expect(text()).toContain('饮血巫术');expect(text()).toContain('下载完成后自动打开');
   resolveOpen(answer);await settle();expect(state()).toEqual(['home','articles','reader']);
   expect(progressSaves).toBe(0);expect(markCalls).toBe(mode.startsWith('chunk')?1:0);
@@ -93,16 +105,16 @@ test(`production chapter open: ${mode}`,async()=>{
    expect(text()).toContain('正在下载正文');expect(connected().some(node=>node.domAttrs?.accessibilityLabel==='重新下载')).toBe(false);
    for(let n=0;n<16;n++)await tick(100);
   }else{
-   expect(text()).toContain('重新下载');
+   expect(connected().some(node=>texts.get(node.id)==='重试')).toBe(true);
    const {pressNode}=await import('@pocketjs/framework/input');
    const retry=connected().find(node=>node.domAttrs?.accessibilityLabel==='重新下载');expect(retry).toBeDefined();
    pressNode(retry);await tick();
-   expect(text()).not.toContain('重新下载');
+   expect(connected().some(node=>node.domAttrs?.accessibilityLabel==='重新下载')).toBe(false);
    if(mode.startsWith('retry-late')){rss.popPage();await settle();}
   }
   fileAvailable=true;resolveOpen({...article,content:'正文恢复成功'});await settle();
   if(mode.startsWith('retry-late')){expect(state()).toEqual(['home','articles']);expect(markCalls).toBe(0);}
-  else {expect(state()).toEqual(['home','articles','reader']);expect(text()).toContain('正文恢复成功');expect(text()).not.toContain('重新下载');expect(text()).not.toContain('下载完成后自动打开');}
+  else {expect(state()).toEqual(['home','articles','reader']);expect(text()).toContain('正文恢复成功');expect(connected().some(node=>node.domAttrs?.accessibilityLabel==='重新下载')).toBe(false);expect(text()).not.toContain('下载完成后自动打开');}
  }
  stop();
 });

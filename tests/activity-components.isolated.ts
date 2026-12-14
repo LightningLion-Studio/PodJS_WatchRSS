@@ -5,7 +5,7 @@ import {plugin} from 'bun';
 import {createRequire} from 'node:module';
 import * as solidRuntime from 'solid-js';
 import {createComponent,createMemo,createRenderEffect,createRoot,createSignal,mergeProps,onCleanup,Show} from 'solid-js';
-import {createScrollerWith} from '/home/wilf/data/PodJS/podjs-watch/vendor/pocketjs/framework/src/kinetics-core.ts';
+const {createScrollerWith}=await import(new URL('./kinetics-core.ts','file://'+Bun.resolveSync('@pocketjs/framework/kinetics',import.meta.dir)).href);
 import {captureActivityNavigation,restoreActivityNavigation,routeMemory,type ActivityRoute} from '../src/navigation/activity-navigation.ts';
 // Match production's single-Solid alias for the file-linked framework.
 mock.module(Bun.resolveSync('solid-js',Bun.resolveSync('@podjs/framework/windowed-list',import.meta.dir)),()=>solidRuntime);
@@ -27,7 +27,7 @@ mock.module('@pocketjs/framework/kinetics',()=>({createScroller:(opts:any)=>crea
 mock.module('@pocketjs/framework/input',()=>({pressNode:()=>{},hitNode:()=>undefined}));
 // Restoration fixtures below use rectangular display geometry. Round fitting
 // is covered separately with a full display/viewport contract in U11.
-mock.module('@podjs/framework/watch',()=>({getDisplayMetrics:()=>({logicalWidth:233,logicalHeight:233,shape:'rect',safeInsets:{left:0,right:0,top:0,bottom:0}}),hasCapability:()=>false,__onHostEvent:()=>()=>{},getFontMetrics:()=>undefined,lifecycle:()=> 'active',onLifecycleChange:()=>()=>{},normalizedRelativeAxisStep:(n:number)=>n,kv:{get:()=>undefined,set(){},delete(){}}}));
+mock.module('@podjs/framework/watch',()=>({bindRoundVideoVolume:()=>()=>{},getDisplayMetrics:()=>({logicalWidth:233,logicalHeight:233,shape:'rect',safeInsets:{left:0,right:0,top:0,bottom:0}}),hasCapability:()=>false,__onHostEvent:()=>()=>{},getFontMetrics:()=>undefined,lifecycle:()=> 'active',onLifecycleChange:()=>()=>{},normalizedRelativeAxisStep:(n:number)=>n,kv:{get:()=>undefined,set(){},delete(){}}}));
 // Match the compiler's single PocketJS runtime through file-linked source paths.
 await bindPocketModules(import.meta.dir,Bun.resolveSync('@podjs/framework/variable-list',import.meta.dir),[
  '@pocketjs/framework/renderer','@pocketjs/framework/components','@pocketjs/framework/lifecycle',
@@ -62,7 +62,7 @@ test('production Context restores saved signals for process loss and retained dr
 test('production ScrollEntries restores late rows, yields to touch, and reuses its slot after conditional remount',()=>{
  const e:ActivityRoute={page:'notes'};routeMemory(e).saved['scroll:0']=300;
  const [rows,setRows]=createSignal<any[]>([]),[show,setShow]=createSignal(true);let scroller:any;
- const f=mount(e,()=>createComponent(Show,{get when(){return show();},get children(){return createComponent(ScrollEntries,{height:100,get entries(){return rows();},gap:0,padding:0,ref:v=>scroller=v.scroller});}} as never));
+ const f=mount(e,()=>createComponent(Show,{get when(){return show();},get children(){return createComponent(ScrollEntries,{height:100,get entries(){return rows();},gap:0,padding:0,verticalPadding:0,ref:v=>scroller=v.scroller});}} as never));
  frame();expect(scroller.offset()).toBe(0);f.checkpoint();expect(routeMemory(e).saved['scroll:0']).toMatchObject({version:1,offset:300});
  setRows([{height:180,render:()=>null}]);frame();expect(scroller.offset()).toBe(80);
  setRows([{height:700,render:()=>null}]);frame();expect(scroller.offset()).toBe(300);
@@ -73,7 +73,7 @@ test('production ScrollEntries restores late rows, yields to touch, and reuses i
  [...gestures][0].onDown();scroller.scrollTo(40,{immediate:true});setRows([{height:900,render:()=>null}]);frame();expect(scroller.offset()).toBe(40);
  f.dispose();expect(f.checkpoints.size).toBe(0);expect(f.scrollSlots.size).toBe(0);
  const restored=recreate(e,true);let next:any;
- mount(restored,()=>createComponent(ScrollEntries,{height:100,entries:[{height:900,render:()=>null}],gap:0,padding:0,ref:v=>next=v.scroller}));frame();expect(next.offset()).toBe(40);
+ mount(restored,()=>createComponent(ScrollEntries,{height:100,entries:[{height:900,render:()=>null}],gap:0,padding:0,verticalPadding:0,ref:v=>next=v.scroller}));frame();expect(next.offset()).toBe(40);
 });
 
 test('production indexed ScrollEntries keeps a pending local image owner across layout publications and size reflow',()=>{
@@ -137,7 +137,7 @@ const frameCaptures:any[]=[];
 const loopCalls:boolean[]=[],prepareLoops:boolean[]=[],loopKv=new Map<string,unknown>();
 const videoTimers=new Set<{milliseconds:number;fire:()=>void}>();
 const fireVideoPoll=()=>jankStateChanged(videoState());
-mock.module('@podjs/framework/watch',()=>({getDisplayMetrics:()=>({physicalWidth:466,logicalWidth:233,logicalHeight:233,shape:'round',density:2,safeInsets:{left:0,right:0,top:0,bottom:0}}),hasCapability:()=>false,lifecycle:()=>playerLifecycle,onLifecycleChange:(fn:(state:string)=>void)=>{playerLifecycleListeners.add(fn);return ()=>playerLifecycleListeners.delete(fn);},normalizedRelativeAxisStep:(n:number)=>n,kv:{get:(key:string)=>loopKv.get(key),set(key:string,value:unknown){loopKv.set(key,value);},delete(key:string){loopKv.delete(key);}}}));
+mock.module('@podjs/framework/watch',()=>({bindRoundVideoVolume:()=>()=>{},getDisplayMetrics:()=>({physicalWidth:466,logicalWidth:233,logicalHeight:233,shape:'round',density:2,safeInsets:{left:0,right:0,top:0,bottom:0}}),hasCapability:()=>false,lifecycle:()=>playerLifecycle,onLifecycleChange:(fn:(state:string)=>void)=>{playerLifecycleListeners.add(fn);return ()=>playerLifecycleListeners.delete(fn);},normalizedRelativeAxisStep:(n:number)=>n,kv:{get:(key:string)=>loopKv.get(key),set(key:string,value:unknown){loopKv.set(key,value);},delete(key:string){loopKv.delete(key);}}}));
 mock.module('@pocketjs/framework/host',()=>({getOps:()=>({measureText:(t:string)=>t.length*6})}));
 mock.module('../src/ui/RemoteImage.tsx',()=>({RemoteImage:element('RemoteImage')}));
 mock.module('../src/onboarding/network-host.ts',()=>({observeHostInternet:(listener:any)=>{listener(internet);return ()=>{};}}));

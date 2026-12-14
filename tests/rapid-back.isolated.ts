@@ -103,7 +103,7 @@ ops.setImage=(id:number,handle:number)=>images.set(id,textures.get(handle)??'');
 ops.wrapText=()=>[];ops.getLayout=()=>({x:0,y:0,w:233,h:193});ops.getProp=(id:number,key:number)=>props.get(id)?.get(key)??0;
 (globalThis as any).pod={capabilities:()=>JSON.stringify(['data.kv','runtime.timer','text.layout','net.discovery','input.text','system.share',...(videoCase?['media.video']:[]),...(hostPending?['data.sqlite']:[])]),displayMetrics:()=>JSON.stringify({logicalWidth:233,logicalHeight:233,physicalWidth:466,physicalHeight:466,density:2,shape:'round',safeInsets:{top:0,right:0,bottom:0,left:0}}),kvGet:(k:string)=>kv.get(k),kvSet:(k:string,v:string)=>{kv.set(k,v);return 0;},kvDelete:(k:string)=>{kv.delete(k);return 0;},kvKeys:()=>JSON.stringify([...kv.keys()]),takeEvents:()=>JSON.stringify(events.splice(0)),emit:(line:string)=>{const r=JSON.parse(line);if(r.t==='service.cancel'){timers.delete(r.id);return;}if(r.t!=='service.request')return;let value:any=null;const {method,id,args}=r;
  if(method==='runtime.delay'){if(args.milliseconds===2500)exitTimerStarted=true;// These cases isolate route ownership while the fast article path is pending.
-  if(!pendingArticleFetch||args.milliseconds!==60)timers.set(id,clockMs+args.milliseconds);
+  if(!pendingArticleFetch||(args.milliseconds!==CONTENT_FAST_OPEN_MS&&args.milliseconds!==CONTENT_LOCAL_FAST_OPEN_MS))timers.set(id,clockMs+args.milliseconds);
   return;
  }
  if(method==='application.activityState.write'||method==='app.activityState.write'){}
@@ -150,6 +150,7 @@ await bindPocketModules(import.meta.dir,Bun.resolveSync('@podjs/framework/watch'
  'solid-js','@pocketjs/framework/renderer','@pocketjs/framework/components','@pocketjs/framework/host',
  '@pocketjs/framework/lifecycle','@pocketjs/framework/gesture','@pocketjs/framework/kinetics','@pocketjs/framework/input'
 ]);
+const {CONTENT_FAST_OPEN_MS,CONTENT_LOCAL_FAST_OPEN_MS}=await import('../src/ui/content-downloading.ts');
 const {render}=await import('@pocketjs/framework');
 const {setStyleResolver,rootMirror}=await import('@pocketjs/framework/renderer');
 const {activityStateHub}=await import('../src/navigation/activity-host.ts');
@@ -960,9 +961,13 @@ if(mode.startsWith('bluetooth')||noteActionsCase)test(`production route: ${mode}
     }
    }
    if(mode.endsWith('-retry')){
+    // Same article, same stack: a second tap shares the pending fetch.
+    // The reenter case above still requires an independent fetch on a new stack.
     open();
     await pump();
-    expect(releaseSecondOpen).toBeDefined();
+    expect(releaseSecondOpen).toBeUndefined();
+    expect(state().at(-1)).toBe('articles');
+    expect(warnings()).toHaveLength(1);
    }
    const leftSource = mode.endsWith('-back');
    if(leftSource){
