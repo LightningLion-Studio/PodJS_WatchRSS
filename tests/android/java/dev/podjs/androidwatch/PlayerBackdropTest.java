@@ -20,7 +20,14 @@ public final class PlayerBackdropTest {
   try{Thread.sleep(1800);PodRuntimeView view=find(a.getWindow().getDecorView());assertNotNull(view);PodVideoServices service=(PodVideoServices)field(field(view,"services"),"video");
    call(service,"video.captureBackdrop");Bitmap first=(Bitmap)field(service,"backdropBitmap");assertNotNull(first);assertFalse(first.isRecycled());assertEquals(view.getWidth(),first.getWidth());
    call(service,"video.captureBackdrop");Bitmap second=(Bitmap)field(service,"backdropBitmap");assertTrue(first.isRecycled());assertNotNull(second);assertNotSame(first,second);assertFalse(second.isRecycled());
-   ImageView bg=(ImageView)field(service,"backdrop");ViewGroup parent=(ViewGroup)view.getParent();assertTrue(parent.indexOfChild(bg)<parent.indexOfChild(view));
+   ImageView bg=(ImageView)field(service,"backdrop");ViewGroup parent=(ViewGroup)view.getParent();
+   View layer=bg;
+   while(layer.getParent()!=parent){
+    assertTrue("backdrop must belong to the runtime host",layer.getParent() instanceof View);
+    layer=(View)layer.getParent();
+   }
+   int layerIndex=parent.indexOfChild(layer);
+   assertTrue(layerIndex>=0 && layerIndex<parent.indexOfChild(view));
    call(service,"video.stop");assertTrue(second.isRecycled());assertNull(field(service,"backdropBitmap"));
   }finally{i.runOnMainSync(a::finish);}
  }

@@ -127,6 +127,7 @@ import { memoRepository } from "../services.ts";
 import type { HomePlatformLoginState } from "./home-extras.ts";
 import { HomeRoutes } from "./routes/home.tsx";
 import { InfoRoutes } from "./routes/info.tsx";
+import { screenViewports } from "./screen-viewports.ts";
 import { MediaRoutes } from "./routes/media.tsx";
 import { createMediaRouteController } from "./routes/media-controller.ts";
 import { NotesRoutes } from "./routes/notes.tsx";
@@ -174,14 +175,9 @@ export default function WatchRSS(props: {
     subscribe: () => () => {},
     refresh: async () => {},
   };
-  const width = Math.max(
-    160,
-    metrics.logicalWidth - metrics.safeInsets.left - metrics.safeInsets.right,
-  );
-  const height = Math.max(
-    180,
-    metrics.logicalHeight - metrics.safeInsets.top - metrics.safeInsets.bottom,
-  );
+  const viewports = screenViewports(metrics);
+  const { width, height } = viewports.page;
+  const viewportFor = (page: Page) => page === "video" ? viewports.video : viewports.page;
   // Only the host's task-scoped Bundle can resume navigation. Durable KV
   // checkpoints and legacy last-screen records are not launch instructions.
   const settingsStore = new SettingsStore();
@@ -349,13 +345,14 @@ export default function WatchRSS(props: {
   }
   let sideSwipe: NonNullable<NonNullable<Entry["player"]>["sideSwipe"]> | undefined;
   const playerRotation=()=>effectiveCurrent().player?.gestureRotation?.()??0;
-  const playerViewport=()=>({x:0,y:0,w:width,h:height});
+  const activeViewport = () => viewportFor(effectivePage());
+  const playerViewport = () => ({ x: 0, y: 0, w: activeViewport().width, h: activeViewport().height });
   let backPointerRotation = 0;
   const rememberBackRotation = () => { if (motion.phase === "idle") backPointerRotation = playerRotation(); };
   const beginBack = (dx: number) => {
     editorBack = effectiveCurrent().noteEditorBack;
     const axis = rotateVector(1, 0, backPointerRotation);
-    const extent = Math.min(width / Math.abs(axis.x), height / Math.abs(axis.y));
+    const extent = Math.min(activeViewport().width / Math.abs(axis.x), activeViewport().height / Math.abs(axis.y));
     motion = new BackMotion(extent);
     motion.begin(dx);
     batch(() => { setBackRotation(backPointerRotation); setBackOffset(motion.offset); });
@@ -371,7 +368,7 @@ export default function WatchRSS(props: {
         (effectiveCurrent().player?.canSwipeBack?.() ?? true) &&
         effectiveCurrent().page !== "reader-image" &&
         !usesImmersiveBackObserver(effectiveCurrent())
-          ? { x: 0, y: 0, w: width, h: height }
+          ? playerViewport()
           : null,
     },
     axis: "x",
@@ -400,7 +397,7 @@ export default function WatchRSS(props: {
   },playerRotation,playerViewport));
   const backObserver = rightSwipeBack({rect:()=>
     effectiveStack().length>1 && usesImmersiveBackObserver(effectiveCurrent()) && !disclosurePending() && motion.phase!=="settling"
-      ? {x:0,y:0,w:width,h:height} : null,
+      ? playerViewport() : null,
   },{
     start:beginBack,
     move(dx){motion.move(dx);setBackOffset(motion.offset);},
@@ -1793,7 +1790,7 @@ export default function WatchRSS(props: {
     deleteBuiltin,
   } = createMediaRouteController({
     network:()=>networkFor(effectiveCurrent()),
-    initialVideoBounds:()=>hasCapability("media.video.sessions")?{x:0,y:0,width,height,visible:false}:undefined,
+    initialVideoBounds:()=>hasCapability("media.video.sessions")?{x:0,y:0,...viewports.video,visible:false}:undefined,
     onActivityStateChange:saveActivity,
     onRssSourcePublished: () => usageTelemetry.recordVideoPlayed(),
     services: props.services,
@@ -2044,8 +2041,8 @@ export default function WatchRSS(props: {
               entry={entry}
               page={entryPage}
               active={active}
-              width={width}
-              height={height}
+              width={viewportFor(entryPage()).width}
+              height={viewportFor(entryPage()).height}
               round={metrics.shape === "round"}
               backOffset={backOffset}
               backTranslation={backTranslation}
@@ -2237,7 +2234,7 @@ export default function WatchRSS(props: {
           ? "relative overflow-hidden"
           : "relative overflow-hidden bg-[#000000]"
       }
-      style={{ width, height }}
+      style={activeViewport()}
     >
       <View class="absolute inset-0" accessibilityHidden={warningShown()}>
         <For each={mountedEntries()}>{renderPage}</For>
@@ -2248,7 +2245,7 @@ export default function WatchRSS(props: {
             {openingArticle()?.origin===effectiveStack()?"正在打开…":"处理中"}
           </Text>
         </Show>
-        <PlayerLoadingIndicator width={width} height={height} visible={foreground()&&videoLoading()} phase="fetching"/>
+        <PlayerLoadingIndicator width={viewports.video.width} height={viewports.video.height} visible={foreground()&&videoLoading()} phase="fetching"/>
         <ReadAloudFloatingBubble
           width={width}
           height={height}
@@ -2262,7 +2259,7 @@ export default function WatchRSS(props: {
           <NetworkRecoveryLayer network={ownerChoiceNetwork} width={width} height={height} round={metrics.shape==='round'}/>
         </Show>
         <Show when={recoveryEnabled(effectiveCurrent())}>
-          <NetworkRecoveryLayer network={networkFor(effectiveCurrent())} width={width} height={height} round={metrics.shape==='round'} rotation={playerRotation()}/>
+          <NetworkRecoveryLayer network={networkFor(effectiveCurrent())} width={activeViewport().width} height={activeViewport().height} round={metrics.shape==='round'} rotation={playerRotation()}/>
         </Show>
       </View>
       <Show when={warningShown()}>

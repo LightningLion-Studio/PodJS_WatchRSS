@@ -1,4 +1,5 @@
 import {afterEach,expect,mock,test} from 'bun:test';
+import {screenViewports} from '../src/ui/screen-viewports.ts';
 import {plugin} from 'bun';
 import {createRequire} from 'node:module';
 import {createComponent,createMemo,createRenderEffect,createRoot,createSignal,mergeProps,onCleanup} from 'solid-js';
@@ -40,9 +41,9 @@ let dispose:undefined|(()=>void);afterEach(()=>{dispose?.();dispose=undefined;pr
 const realNow=Date.now;let now=1000;Date.now=()=>now;
 const transforms:any[]=[];port.setTransform=async(v:any)=>{transforms.push(v);return value();};
 function nodes(v:any):any[]{if(typeof v==='function')return nodes(v());if(Array.isArray(v))return v.flatMap(nodes);return v?.props?[v,...nodes(v.props.children)]:[];}
-function mount(platform:'rss'|'douyin'|'bili',angle:number){
+function mount(platform:'rss'|'douyin'|'bili',angle:number,size={width:233,height:233}){
  let handle:any,replaceSource!:()=>void;const selected:string[]=[],panValues:number[]=[];
- const tree=createRoot(stop=>{dispose=stop;const [source,setSource]=createSignal({url:'local.mp4',title:'local',platform,immersive:platform==='douyin'});replaceSource=()=>setSource({...source(),url:'replacement.mp4'});return VideoPlayerScreen({get source(){return source();},width:233,height:233,offset:0,round:true,active:true,ref:v=>handle=v,onNext(){},onPrevious(){},onSelectTarget:d=>selected.push(d),onPanStateChange:v=>panValues.push(v)});});
+ const tree=createRoot(stop=>{dispose=stop;const [source,setSource]=createSignal({url:'local.mp4',title:'local',platform,immersive:platform==='douyin'});replaceSource=()=>setSource({...source(),url:'replacement.mp4'});return VideoPlayerScreen({get source(){return source();},...size,offset:0,round:true,active:true,ref:v=>handle=v,onNext(){},onPrevious(){},onSelectTarget:d=>selected.push(d),onPanStateChange:v=>panValues.push(v)});});
  const press=(icon:string)=>{const button=nodes(tree).find(v=>v.props.onPress&&nodes(v.props.children).some(c=>c.props.src?.endsWith(`player-${icon}.svg`)));expect(button).toBeDefined();button.props.onPress();};
  return {handle,selected,panValues,tree,replaceSource,rotateStep(){press('rotate');},tick(ms:number){now+=ms;frames.slice().forEach(f=>f.fn());},rotate(){for(let i=0;i<angle/90;i++){press('rotate');now+=350;frames.slice().forEach(f=>f.fn());}},expand(){press('fullscreen');}};
 }
@@ -111,3 +112,24 @@ test('detail picture layer follows the video throughout an unfinished rotation',
  panelProps.slide.close();
  expect(f.handle.gestureRotation()).toBe(90);
 });
+
+for (const platform of ['rss','douyin','bili'] as const) {
+ test(`${platform} keeps the 320px round clip centered on rotation`, async () => {
+  const {video}=screenViewports({logicalWidth:160,logicalHeight:160,safeInsets:{top:0,bottom:0,left:0,right:0}});
+  const previous=port.prepare, setBounds=port.setBounds;
+  const sent:unknown[]=[];
+  try {
+   port.prepare=(options:any)=>{sent.push(options.bounds);return previous(options);};
+   port.setBounds=async(bounds:unknown)=>{sent.push(bounds);return value();};
+   const player=mount(platform,90,video);
+   await flush();player.rotate();await flush();
+   expect(player.handle.gestureRotation()).toBe(90);
+   expect(sent.length).toBeGreaterThan(0);
+   for (const bounds of sent) expect(bounds).toMatchObject({
+    x:0,y:0,width:160,height:160,translateX:0,translateY:0,roundClip:{cx:80,cy:80,radius:80},
+   });
+  } finally {
+   port.prepare=previous;port.setBounds=setBounds;
+  }
+ });
+}
