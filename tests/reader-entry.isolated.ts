@@ -207,6 +207,70 @@ if(!perfText&&!mode.startsWith('windowed')&&mode!=='imported-window')test('produ
  dispose();await pump();expect(errors).toEqual([]);expect(frames.size).toBe(0);
 },10000);
 
+if(mode==='windowed')test('a long article can fill spare text rows after its first frame and release them when inactive',async()=>{
+ const globals=globalThis as any,host=globals.pod;
+ host.memoryBudgetBytes=()=>256*1024*1024;
+ let dispose!:()=>void,handle:any,waiting=false;
+ const errors:string[]=[],[active,setActive]=createSignal(true);
+ const root=createRoot(stop=>{
+  dispose=stop;
+  return createComponent(ReaderBody,{articleId:'33419',text,blocks,preset,width:233,height:193,fontSize:16,lineHeight:24,
+   get active(){return active();},autoStart:false,speed:1,header:Array.from({length:4},()=>({height:30,render:()=>null})),
+   onMedia(){},onControls(){},onError:(value:string)=>errors.push(value),ref:v=>{handle=v;}});
+ });
+ const previous=globals.__podPrepareFrame;
+ try{
+  await until(()=>handle.ready()&&pending.size===0&&requests.length===0);
+  const textNodes=()=>nodes(root).filter(n=>n.kind==='Text'&&n.props.children);
+  const lines=()=>textNodes().map(n=>n.props.children);
+  const start=lines(),offset=handle.scroller.offset();
+  expect(offset).toBe(0);
+  expect(start.length).toBeGreaterThan(3);
+  setActive(false);
+  host.frameIdleRemainingMs=()=>16;
+  host.requestFramePreparation=(value:boolean)=>{waiting=value;};
+  setActive(true);
+  expect(lines()).toEqual(start);
+  expect(waiting).toBe(true);
+  host.frameIdleRemainingMs=()=>0;
+  globals.__podPrepareFrame();
+  expect(lines()).toEqual(start);
+  host.frameIdleRemainingMs=()=>16;
+  for(let i=0;i<7;i++){
+   expect(waiting).toBe(true);
+   globals.__podPrepareFrame();
+   expect(lines().length).toBe(start.length+i+1);
+   expect(lines().slice(0,start.length)).toEqual(start);
+  }
+  expect(waiting).toBe(false);
+  expect(handle.scroller.offset()).toBe(offset);
+  const reserve=new Set(textNodes());
+  for(let y=8;y<=400;y+=8){
+   handle.scroller.scrollTo(y,{immediate:true});
+   expect(textNodes().every(node=>reserve.has(node))).toBe(true);
+  }
+  expect(lines()).not.toContain(start[0]);
+  handle.scroller.scrollTo(0,{immediate:true});
+  setActive(false);
+  // The list itself retains up to two rows for direction changes.
+  expect(lines().slice(0,start.length)).toEqual(start);
+  expect(lines().length).toBeLessThanOrEqual(start.length+2);
+  setActive(true);
+  globals.__podPrepareFrame();
+  expect(waiting).toBe(true);
+  events.push({t:'memory.pressure',level:1});__pumpPodEvents();
+  expect(waiting).toBe(false);
+  events.push({t:'memory.pressure',level:0});__pumpPodEvents();
+  expect(waiting).toBe(true);
+  dispose();expect(waiting).toBe(false);
+  expect(errors).toEqual([]);
+ }finally{
+  dispose();delete host.frameIdleRemainingMs;delete host.requestFramePreparation;delete host.memoryBudgetBytes;
+  events.push({t:'memory.pressure',level:0});__pumpPodEvents();
+  globals.__podPrepareFrame=previous;await pump();
+ }
+},10000);
+
 if(mode==='saved')test('book pages replace their lines, reverse exactly, preserve anchors and keep double tap',async()=>{
  let dispose!:()=>void,handle:any,opened=0;
  const props={articleId:'12570',text,blocks,preset,width:233,height:233,top:0,pageMode:true,fontSize:16,lineHeight:24,active:true,autoStart:false,speed:1,onMedia(){},onControls(){opened++;},onError:(v:any)=>errors.push(v),ref:(v:any)=>handle=v};

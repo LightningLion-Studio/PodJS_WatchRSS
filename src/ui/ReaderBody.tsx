@@ -34,6 +34,9 @@ import {readerWindowEntries} from "../reader/window-entries.ts";
 import {appLogger} from '../logs/app-logger.ts';
 import {createLogConsole} from '../logs/app-logger.ts';
 const logConsole=createLogConsole('ReaderBody');
+const RECYCLE_ROWS=2;
+// Two slots can stay on the previous edge. Also cover one partially visible line.
+const TEXT_WINDOW_SLACK=RECYCLE_ROWS+1;
 import {ReaderBackground,useReaderBackgrounds} from "./ReaderBackground.tsx";
 import {useReaderFonts} from "./reader-fonts.ts";
 import type {ReaderRow} from "../reader/content-layout.ts";
@@ -1196,7 +1199,36 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
     return body&&count<=6&&body+count<=32&&!imported&&!windowed()&&!props.pageMode&&
       props.active&&!memoryPressure()?count:0;
   });
-  const minimumRows=(first=0)=>firstWindow()??fullWindow()+Math.max(0,headerReserve()-first);
+  // A long document starts with the normal viewport while its first chunk
+  // is being measured. Borrow an idle turn per spare, including the partial
+  // lines at either edge. Never expand a placeholder or open a media row.
+  const [idleRows,setIdleRows]=createSignal(0);
+  const spareLimit=createMemo(()=>{
+    const count=props.header?.length??0,body=fullWindow();
+    if(!body||count>6||body+count+TEXT_WINDOW_SLACK>32||imported||props.pageMode||!props.active||
+       memoryPressure()||!pageForeground()||props.preparingChapter)return 0;
+    return count+TEXT_WINDOW_SLACK-headerReserve();
+  });
+  createEffect(()=>{
+    const limit=spareLimit();
+    if(!limit){setIdleRows(0);return;}
+    let count=Math.min(limit,untrack(idleRows));
+    if(count===limit||!restored()||firstWindow()!==undefined||scrolling()||playing()||
+       !Number.isFinite(framePreparationSlackMs()))return;
+    const last=contentRows(layout()).at(fullWindow()+TEXT_WINDOW_SLACK-1);
+    if(last?.kind!=="text"||!last.nativeParagraph||untrack(scroller.offset)!==0)return;
+    const fill=()=>{
+      if(scroller.state()!=="idle"||scroller.offset()!==0)return;
+      if(++count<limit)requestFramePreparation(fill);
+      setIdleRows(count);
+    };
+    requestFramePreparation(fill);
+    onCleanup(()=>cancelFramePreparation(fill));
+  });
+  // Consume the reserve as the header leaves. Keeping it as a permanent
+  // minimum would shift two new allocations to the first body-only window.
+  const minimumRows=(first=0)=>firstWindow()??fullWindow()+Math.max(0,
+    headerReserve()+Math.min(idleRows(),spareLimit())-first);
   let cancelFirstWindow:(()=>void)|undefined;
   onCleanup(()=>cancelFirstWindow?.());
   const updateMediaRatio=(block:Exclude<ContentBlock,{type:"text"}>,blockIndex:number,width:number,height:number)=>{
@@ -1249,7 +1281,7 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
   return <View debugName="ReaderViewport" accessibilityHint={totalBookPages()===undefined?undefined:`共 ${totalBookPages()} 页`} class="absolute left-[0] right-[0]" style={{insetT:props.top??40,height:props.height,bgColor:props.preset?readerColor(props.preset.background.colorArgb):"#000000"}}>
     {props.preset&&<ReaderBackground background={props.preset.background} snapshot={backgrounds()} width={props.width} height={props.height} active={props.active}/>}
     <Show when={props.pageMode} fallback={<>
-    <ScrollEntries onOffsetChange={()=>saveAfterMovement(Date.now())} retainRows={0} reuseMinimum={!hasMedia()} recycleBufferRows={hasMedia()?0:2} overscan={firstWindow()===undefined?80:FIRST_TEXT_OVERSCAN} minRows={minimumRows} recycleKey={entry=>(entry.data as ReaderRow|undefined)?.kind==="text"?"reader-text":undefined} entryEquals={(a,b)=>!!a.data&&!!b.data&&a.key===b.key&&a.top===b.top&&a.height===b.height&&a.onPress===b.onPress&&readerRowEquals(a.data as ReaderRow,b.data as ReaderRow)} onManualScroll={manualScroll} onScrollStateChange={moving=>{setScrolling(moving);props.onMoving?.(moving);if(moving&&!followingSpeech)manualScroll();if(!moving)saveAfterMovement(Date.now());}} controller={scroller} height={props.height} padding={14} verticalPadding={0} gap={0} inputActive={()=>props.active&&restored()} onLongPress={props.onSpeechControls?contact=>{if(tapTimer){tapTimer();tapTimer=undefined;}handle.pause();const anchor=pressedSpeechAnchor(layout(),blocks(),contact.startX-(props.touchOrigin?.left??0),contact.startY-(props.touchOrigin?.top??0)-(props.top??40),scroller.offset(),headerHeight(),props.width,(text,slot)=>getOps().measureText(text,slot),14,systemCaretsMap);if(anchor?.contentBlockIndex!==undefined)appLogger.d("ReadAloudTouch",`${imported?"imported chunk":"content block"}=${anchor.contentBlockIndex} position=Offset(${contact.startX}, ${contact.startY-(props.top??40)}) offset=${anchor.contentCharOffset??null} text=<redacted>`);props.onSpeechControls?.(imported&&anchor?.contentBlockIndex!==undefined?{importedChunkIndex:anchor.contentBlockIndex,importedCharOffset:anchor.contentCharOffset??0}:anchor);}:undefined} entries={props.header??[]} footerEntries={footerReady()?props.footer??[]:[]} indexedEntries={indexedEntries()}/>
+    <ScrollEntries onOffsetChange={()=>saveAfterMovement(Date.now())} retainRows={0} reuseMinimum={!hasMedia()} recycleBufferRows={hasMedia()?0:RECYCLE_ROWS} overscan={firstWindow()===undefined?80:FIRST_TEXT_OVERSCAN} minRows={minimumRows} recycleKey={entry=>(entry.data as ReaderRow|undefined)?.kind==="text"?"reader-text":undefined} entryEquals={(a,b)=>!!a.data&&!!b.data&&a.key===b.key&&a.top===b.top&&a.height===b.height&&a.onPress===b.onPress&&readerRowEquals(a.data as ReaderRow,b.data as ReaderRow)} onManualScroll={manualScroll} onScrollStateChange={moving=>{setScrolling(moving);props.onMoving?.(moving);if(moving&&!followingSpeech)manualScroll();if(!moving)saveAfterMovement(Date.now());}} controller={scroller} height={props.height} padding={14} verticalPadding={0} gap={0} inputActive={()=>props.active&&restored()} onLongPress={props.onSpeechControls?contact=>{if(tapTimer){tapTimer();tapTimer=undefined;}handle.pause();const anchor=pressedSpeechAnchor(layout(),blocks(),contact.startX-(props.touchOrigin?.left??0),contact.startY-(props.touchOrigin?.top??0)-(props.top??40),scroller.offset(),headerHeight(),props.width,(text,slot)=>getOps().measureText(text,slot),14,systemCaretsMap);if(anchor?.contentBlockIndex!==undefined)appLogger.d("ReadAloudTouch",`${imported?"imported chunk":"content block"}=${anchor.contentBlockIndex} position=Offset(${contact.startX}, ${contact.startY-(props.top??40)}) offset=${anchor.contentCharOffset??null} text=<redacted>`);props.onSpeechControls?.(imported&&anchor?.contentBlockIndex!==undefined?{importedChunkIndex:anchor.contentBlockIndex,importedCharOffset:anchor.contentCharOffset??0}:anchor);}:undefined} entries={props.header??[]} footerEntries={footerReady()?props.footer??[]:[]} indexedEntries={indexedEntries()}/>
     </>}><Show when={restored()&&!failedPageLayout()?bookPage():undefined} fallback={progressivePage?<View class="absolute inset-0 items-center justify-center">
       <Show when={failedPageLayout()}><View onPress={()=>progressiveBook()?.retry()} focusable accessibilityRole="button" class="h-[48] items-center justify-center">
         <Text class="text-sm text-[#f5f5f5]">排版失败，点此重试</Text>
