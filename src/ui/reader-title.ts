@@ -27,12 +27,13 @@ export function useReaderTitle(title:Accessor<string>,width:Accessor<number>,pre
   const notify=(state:ReaderTitleLayoutState)=>{if(current)untrack(()=>onLayoutState?.(state));};
   onCleanup(()=>{current=false;});
   notify({settled:false,native:false});
-  const candidates=hasCapability('text.measureSamples')?new Set<string>():undefined;
+  const supported=hasCapability('text.layout');
+  const candidates=supported?new Set<string>():undefined;
   setLines(watchTitleLines(text,w,t=>{
    if(candidates&&candidates.size<33)candidates.add(t);
    return getOps().measureText(t,font.fontSlot)*font.scale;
   }));
-  if(!hasCapability('text.layout')){notify({settled:true,native:false});return;}
+  if(!supported){notify({settled:true,native:false});return;}
   const metrics=getDisplayMetrics(),pixelScale=metrics.physicalWidth/metrics.logicalWidth;
   const task=requestWatchTitleLines(text,w,pixelScale,(t,samples)=>textLayout.measure({...resolve(spec),text:t,...(samples?{samples}:{}),fontSizePx:readerFontPixels(spec,pixelScale),fontWeight:spec.fontWeight,italic:spec.italic,letterSpacingEm:spec.letterSpacingEm,textMotion:profile==="preview"?"subpixel":spec.renderMode==="LINEAR_SMOOTH"?"animated":"static"}),value=>{
    if(!current)return;

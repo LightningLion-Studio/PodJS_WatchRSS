@@ -30,9 +30,19 @@ export function requestWatchTitleLines(title:string,width:number,pixelScale:numb
     const text=step.value;
     let value=cache.get(text);
     if(value===undefined){
-     const samples=candidates&&!cache.size?samplesForFirstProbe(candidates,text):undefined;
-     current=measure(text,samples);
-     const result=await current.result;
+     let samples=candidates&&!cache.size?samplesForFirstProbe(candidates,text):undefined;
+     let result:Awaited<TitleMeasureOperation['result']>;
+     try{
+      current=measure(text,samples);
+      result=await current.result;
+     }catch(error){
+      if(cancelled)return;
+      if(!samples)throw error;
+      // Older hosts may reject unknown optional fields instead of ignoring them.
+      samples=undefined;
+      current=measure(text);
+      result=await current.result;
+     }
      if(cancelled)return;
      current=undefined;
      if(!validWidth(result.widthPx))throw Error('Invalid font measurement');

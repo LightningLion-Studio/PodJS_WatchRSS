@@ -83,3 +83,26 @@ test('older native measurers and incomplete or invalid sample arrays fall back t
   expect(calls).toBe(candidates.size);
  }
 });
+test('a host rejecting samples gets one ordinary retry, cancellation suppresses it',async()=>{
+ const text='A headline that needs several measurements',w=91,measure=(s:string)=>s.length*8.5;
+ const candidates=new Set<string>();
+ const expected=watchTitleLines(text,w,t=>{candidates.add(t);return measure(t);});
+ for(const mode of ['async','sync','cancel']){
+  let ordinary=0,batches=0;
+  let result:string[]|undefined;
+  const task=requestWatchTitleLines(text,w,1,(t,samples)=>{
+   if(samples){
+    batches++;
+    if(mode==='sync')throw Error('unknown argument');
+    return {result:Promise.reject(Error('unknown argument')),cancel(){}};
+   }
+   ordinary++;
+   return {result:Promise.resolve({widthPx:measure(t)}),cancel(){}};
+  },v=>result=v,error=>{throw error;},candidates);
+  if(mode==='cancel')task.cancel();
+  await task.done;
+  expect(result).toEqual(mode==='cancel'?undefined:expected);
+  expect(batches).toBe(1);
+  expect(ordinary).toBe(mode==='cancel'?0:candidates.size);
+ }
+});
