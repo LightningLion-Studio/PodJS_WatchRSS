@@ -41,7 +41,9 @@ const navigation=await import('../src/navigation/activity-navigation.ts');
 mock.module('../src/navigation/startup-navigation.ts',()=>({startupActivityNavigation:navigation.restoreActivityNavigation}));
 const platform=process.env.ROTGEST_PLATFORM as 'rss'|'bili'|'douyin',initialAngle=Number(process.env.ROTGEST_ANGLE);
 let angle=initialAngle,panel:any,readBackTranslation:()=>{x:number;y:number};const selected:string[]=[],panelPages:number[]=[];
+const mediaOwners:string[]=[];
 mock.module('../src/ui/routes/media.tsx',()=>({MediaRoutes(p:any){
+ mediaOwners.push(p.page());
  if(p.page()!=='video')return null;
  readBackTranslation=()=>p.backTranslation?.()??{x:p.backOffset(),y:0};
  panel=createDetailSlide(()=>233);p.entry.playback={platform,immersive:platform==='douyin',title:'synthetic local player'};
@@ -75,6 +77,7 @@ const {expect,test}=await import('bun:test');
 test(`production shell ${platform} ${initialAngle}: next, rotated detail and locked Back`,async()=>{
  try{
   await settle();expect(state()).toEqual(['home','articles','video']);expect(panel).toBeDefined();
+  expect(mediaOwners).toEqual(['video']);
   await swipe(-110,0,angle);expect(panel.shown()).toBe(true);expect(state()).toEqual(['home','articles','video']);
   await swipe(0,-100,angle);expect(panelPages).toHaveLength(1);expect(selected).toEqual([]);expect(state()).toEqual(['home','articles','video']);
   await swipe(140,0,angle);expect(panel.shown()).toBe(false);expect(state()).toEqual(['home','articles','video']);

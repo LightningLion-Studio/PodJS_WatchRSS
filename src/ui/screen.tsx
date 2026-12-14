@@ -143,7 +143,7 @@ import { SavedRoutes } from "./routes/saved.tsx";
 import { createSavedRouteController } from "./routes/saved-controller.ts";
 import { SettingsRoutes } from "./routes/settings.tsx";
 import { PhoneRoutes } from "./routes/phone.tsx";
-import { routeIsSelfTitled, routeTitle } from "./routes/meta.ts";
+import { routeIsSelfTitled, routePanel, routeTitle } from "./routes/meta.ts";
 import type { Page, RouteEntry } from "./routes/types.ts";
 import type { ApplicationForegroundSync } from "../sync/application-foreground.ts";
 import type { createAnnouncementServices } from "../announcement/host.ts";
@@ -1899,6 +1899,9 @@ export default function WatchRSS(props: {
     preserveNetworkContent(network,()=>hasLocalPageContent(entry));
     if(entry.page==='reader-scroll-controls')entry.reader=effectiveStack().slice(0,effectiveStack().indexOf(entry)).reverse().find(item=>item.page==='reader')?.reader;
     const entryPage = () => entry.page;
+    // A stack entry keeps the same page for its lifetime. HomeRoutes also
+    // owns the global cloud account choice on non-reader pages.
+    const panel = routePanel(entry.page);
     const active = createMemo(() => effectiveCurrent() === entry);
     const [preview,setPreview]=createSignal(false);
     const [override,setOverride]=createSignal<boolean>();
@@ -1993,7 +1996,7 @@ export default function WatchRSS(props: {
               openInformation={informationNavigate}
               setError={setError}
             />
-            <RssRoutes
+            {panel === "rss" && <RssRoutes
               foreground={foreground}
               entry={entry}
               page={entryPage}
@@ -2033,8 +2036,8 @@ export default function WatchRSS(props: {
               deleteArticle={deleteArticle}
               markArticleUnread={markArticleUnread}
               saveArticleState={saveArticleState}
-            />
-            <SavedRoutes
+            />}
+            {panel === "saved" && <SavedRoutes
               entry={entry}
               page={entryPage}
               active={active}
@@ -2053,8 +2056,8 @@ export default function WatchRSS(props: {
               reorder={reorderSaved}
               setError={setError}
               openExport={openHttpExport}
-            />
-            <MediaRoutes
+            />}
+            {panel === "media" && <MediaRoutes
               onOpenImage={url=>setPage("reader-image",{imageUrl:url})}
               readerKeepAwake={()=>settings().readerKeepAwake}
               createBatteryTelemetry={createVideoBatteryTelemetry}
@@ -2107,8 +2110,8 @@ export default function WatchRSS(props: {
               selectDouyinTarget={selectDouyinTarget}
               openHttpExport={openHttpExport}
               onDouyinLogoutSuccess={returnHomeAfterDouyinLogout}
-            />
-            <SettingsRoutes
+            />}
+            {panel === "settings" && <SettingsRoutes
               createDebugBluetooth={props.createDebugBluetooth}
               entry={entry}
               page={entryPage}
@@ -2126,8 +2129,8 @@ export default function WatchRSS(props: {
               reloadSettings={() => setSettings(settingsStore.load())}
               popPage={popPage}
               setError={setError}
-            />
-            <NotesRoutes
+            />}
+            {panel === "notes" && <NotesRoutes
               onStateChange={saveActivity}
               entry={entry}
               page={entryPage}
@@ -2144,8 +2147,8 @@ export default function WatchRSS(props: {
               setPage={setPage}
               popPage={popPage}
               setError={setError}
-            />
-            <InfoRoutes
+            />}
+            {panel === "info" && <InfoRoutes
               saveSnapshot={(item,snapshot)=>{if(snapshot)informationActivity.save(item,snapshot);}}
               entry={entry}
               page={entryPage}
@@ -2158,8 +2161,8 @@ export default function WatchRSS(props: {
               teenMode={teenMode}
               addRecommendation={addRecommendation}
               openUrl={(url) => openBrowserUrl(url,"information",readerPreset())}
-            />
-            <PhoneRoutes
+            />}
+            {panel === "phone" && <PhoneRoutes
               entry={entry}
               page={entryPage}
               active={active}
@@ -2168,10 +2171,10 @@ export default function WatchRSS(props: {
               bluetoothSync={bluetoothSync}
               onUrl={receiveBluetoothUrl}
               popPage={popPage}
-            />
+            />}
             </Show>
           </Show>
-          <ReaderRasterInput.Provider value={registerRasterInput}><ReaderRoutes
+          {panel === "reader" && <ReaderRasterInput.Provider value={registerRasterInput}><ReaderRoutes
             preparingChapter={(preparedChapter()?.entry===entry||retiringChapter()===entry)&&!readerActive()} prepareChapter={(chapter,step)=>void prepareChapter(entry,chapter,step)}
             capturePageInput={!!crossing()} crossChapter={(chapter,step,queued)=>void crossChapter(chapter,step,queued)}
             openNovelChapter={article=>openArticle(article,false,true)}
@@ -2203,7 +2206,7 @@ export default function WatchRSS(props: {
             share={share}
             toast={hostToast}
             openRssVideo={openRssVideo}
-          /></ReaderRasterInput.Provider>
+          /></ReaderRasterInput.Provider>}
           <Show when={active() && entryPage() === "home" && props.announcements} keyed>
             {services => <HomeNoticeDialog
               width={width}

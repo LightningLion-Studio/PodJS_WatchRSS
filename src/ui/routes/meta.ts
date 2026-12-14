@@ -1,51 +1,52 @@
 import type { Page } from "./types.ts";
 import type { ProfileEntryKey } from "../profile-entries.ts";
 
-const routeTitles: Record<Page, string> = {
-  "debug-summary": "AI 总结",
-  "debug-tools": "调试工具",
-  "add-rss": "添加 RSS",
-  "remote-input": "从手机输入",
-  "log-upload": "日志上传",
-  "log-upload-history": "已上传日志",
-  "bluetooth-connection": "蓝牙同步",
-  "phone-connection-unavailable": "暂不可用",
-  "tts-config": "配置朗读语音",
-  "reader-preview": "预设实时预览",
-  "phone-connection": "连接手机",
-  "account-status": "账号",
-  "cloud-sync": "云同步",
-  "sync-v2": "云同步",
-  "speech-playback": "朗读播控",
-  "settings-reader-presets": "阅读器预设",
-  "settings-llm-usage": "Token 消耗",
-  "settings-llm-preset": "提示词预设",
-  "channel-detail": "频道详情",
-  "channel-settings": "频道设置",
-  "channel-share": "分享频道",
-  "reader-image": "图片",
-  "settings-auto-scroll": "滚动控制",
-  "reader-scroll-controls": "滚动控制",
-  "settings-speech": "朗读语速",
-  "rss-actions": "操作",
-  "rss-share": "分享",
-  bili: "哔哩哔哩",
-  douyin: "抖音",
-  video: "播放",
-  "watch-later": "稍后再看",
-  home: "",
-  profile: "我的",
-  articles: "文章",
-  saved: "收藏",
-  search: "搜索",
-  settings: "设置",
-  "settings-advanced": "高级",
-  notes: "备忘录",
-  "note-detail": "备忘录",
-  "note-actions": "笔记操作",
-  recommendations: "RSS推荐",
-  information: "信息",
-  reader: "阅读",
+type Panel = "home" | "rss" | "settings" | "media" | "saved" | "notes" | "info" | "phone" | "reader";
+const routes: Record<Page, readonly [Panel, string]> = {
+  "debug-summary": ["settings", "AI 总结"],
+  "debug-tools": ["settings", "调试工具"],
+  "add-rss": ["rss", "添加 RSS"],
+  "remote-input": ["settings", "从手机输入"],
+  "log-upload": ["info", "日志上传"],
+  "log-upload-history": ["info", "已上传日志"],
+  "bluetooth-connection": ["phone", "蓝牙同步"],
+  "phone-connection-unavailable": ["phone", "暂不可用"],
+  "tts-config": ["settings", "配置朗读语音"],
+  "reader-preview": ["reader", "预设实时预览"],
+  "phone-connection": ["home", "连接手机"],
+  "account-status": ["home", "账号"],
+  "cloud-sync": ["home", "云同步"],
+  "sync-v2": ["home", "云同步"],
+  "speech-playback": ["reader", "朗读播控"],
+  "settings-reader-presets": ["settings", "阅读器预设"],
+  "settings-llm-usage": ["settings", "Token 消耗"],
+  "settings-llm-preset": ["settings", "提示词预设"],
+  "channel-detail": ["rss", "频道详情"],
+  "channel-settings": ["rss", "频道设置"],
+  "channel-share": ["rss", "分享频道"],
+  "reader-image": ["reader", "图片"],
+  "settings-auto-scroll": ["settings", "滚动控制"],
+  "reader-scroll-controls": ["settings", "滚动控制"],
+  "settings-speech": ["settings", "朗读语速"],
+  "rss-actions": ["rss", "操作"],
+  "rss-share": ["rss", "分享"],
+  bili: ["media", "哔哩哔哩"],
+  douyin: ["media", "抖音"],
+  video: ["media", "播放"],
+  "watch-later": ["saved", "稍后再看"],
+  home: ["home", ""],
+  profile: ["home", "我的"],
+  articles: ["rss", "文章"],
+  saved: ["saved", "收藏"],
+  search: ["rss", "搜索"],
+  settings: ["settings", "设置"],
+  "settings-advanced": ["settings", "高级"],
+  notes: ["notes", "备忘录"],
+  "note-detail": ["notes", "备忘录"],
+  "note-actions": ["notes", "笔记操作"],
+  recommendations: ["info", "RSS推荐"],
+  information: ["info", "信息"],
+  reader: ["reader", "阅读"],
 };
 
 const titledByScreen = new Set<Page>([
@@ -93,15 +94,19 @@ const titledByScreen = new Set<Page>([
   "information",
 ]);
 
+export function routePanel(page: Page): Panel {
+  return routes[page][0];
+}
+
 export function routeTitle(page: Page): string {
-  return routeTitles[page];
+  return routes[page][1];
 }
 
 export function routeIsSelfTitled(page: Page): boolean {
   return titledByScreen.has(page);
 }
 
-export function routeIsKnown(value:unknown):value is Page { return typeof value==="string"&&Object.hasOwn(routeTitles,value); }
+export function routeIsKnown(value:unknown):value is Page { return typeof value==="string"&&Object.hasOwn(routes,value); }
 
 /** 我的 entries open a route page, or an information document for about/contact. */
 export function profileDestination(key: ProfileEntryKey): { page: Page } | { information: "about" | "contact-developer" } {
