@@ -28,6 +28,15 @@ const measureBreaks:MeasureAtlasBreaks=(text,slot,scale,tracking,widths,restart)
  if(ends)matched++;else portable++;
  return ends;
 };
+// These marks join the preceding grapheme. Counting scalars instead would
+// add a second tracking interval and could change a page's stored anchor.
+for(let cp=0x302a;cp<=0x302f;cp++){
+ const text='甲'+String.fromCharCode(cp)+'乙丙丁戊己庚辛壬癸子丑寅卯辰';
+ if(measureBreaks(text,0,1,2,[30],0))throw Error('expected portable tone mark layout: '+cp);
+ const blocks:ContentBlock[]=[{type:'text',text:text.repeat(16),style:'body'}];
+ const options={width:177,height:181,round:true,fontSize:16,measure,preset:{...preset,body:{...preset.body,letterSpacingEm:.125}}};
+ if(JSON.stringify(paginateBook(blocks,options))!==JSON.stringify(paginateBook(blocks,{...options,measureBreaks})))throw Error('tone mark anchor mismatch: '+cp);
+}
 for(let i=0;i<2000;i++){
  const blocks:ContentBlock[]=[];
  const width=[78,137,191,211,233,256,317][pick(7)]!,height=pick(3)?width:181+pick(96);

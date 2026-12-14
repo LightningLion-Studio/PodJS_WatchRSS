@@ -438,7 +438,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   const range = () => { const r=nativeRange(),v=rotateVector(r.axis==='x'?1:0,r.axis==='y'?1:0,-rotation());return {axis:Math.abs(v.x)>Math.abs(v.y)?'x' as const:'y' as const,range:r.range}; };
   const playerViewport=()=>({x:0,y:top(),w:props.width,h:props.height});
   let lastTransform:{generation:number;angle:number;rotation:number;mode:PlayerScaleMode;x:number;y:number;range:number;neighbours:boolean}|undefined;
-  const requestTransform = async () => {
+  const requestTransform = async (prepared=false) => {
     if (videoSessionOwner !== sessionOwner) return;
     if (transformRunning) { transformDirty = true; return; }
     transformRunning = true;
@@ -456,7 +456,10 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
           // Hidden sessions need the settled geometry before a swipe, not intermediate animation angles.
           const neighbours=!rotationStarted;
           if(last?.generation===ownGeneration&&last.angle===angle&&last.rotation===targetRotation&&last.mode===scaleMode&&last.x===x&&last.y===y&&last.range===r.range&&(!neighbours||last.neighbours))continue;
-          await media.setTransform({rotationDeg:angle,scaleRotationDeg:targetRotation,scaleMode,panX:x,panY:y},neighbours);
+          const transform={rotationDeg:angle,scaleRotationDeg:targetRotation,scaleMode,panX:x,panY:y};
+          if(prepared&&usingSessions())await sessionPool!.applyPreparedTransform(transform,neighbours);
+          else await media.setTransform(transform,neighbours);
+          prepared=false;
           lastTransform={generation:ownGeneration,angle,rotation:targetRotation,mode:scaleMode,x,y,range:r.range,neighbours};
           if (ownGeneration !== generation) transformDirty = true;
           else if (!disposed && videoSessionOwner === sessionOwner) props.onPanStateChange?.(value, r.range);
@@ -644,7 +647,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
       checkpointPosition = prepared.positionMs;
       checkpointDuration = prepared.durationMs;
       emitCheckpoint('ready', prepared.positionMs, prepared.durationMs);
-      await requestTransform();
+      await requestTransform(true);
       if (isCurrent()) void poll(ownGeneration);
     }).catch(value => {
       if (!isCurrent() || !props.active) return;
@@ -1156,7 +1159,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
             void painted.result.then(()=>{
               if(disposed||ownGeneration!==generation||videoSessionOwner!==sessionOwner)return;
               checkpointPosition=next.positionMs;checkpointDuration=next.durationMs;
-              scheduleStartupWork(true);emitCheckpoint('ready',next.positionMs,next.durationMs);void requestTransform();void poll(ownGeneration);
+              scheduleStartupWork(true);emitCheckpoint('ready',next.positionMs,next.durationMs);void requestTransform(true);void poll(ownGeneration);
             }).catch(()=>{});
           }).catch(value=>{if(!disposed&&ownGeneration===generation&&!cancelledSessionError(value))void degradeSessions(value,'promote');});
         }else{
