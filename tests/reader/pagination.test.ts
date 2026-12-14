@@ -5,6 +5,23 @@ import type {ContentBlock} from '../../src/reader/content.ts';
 const preset=defaultReaderPreset();
 const options={width:233,height:233,round:true,fontSize:14,preset,measure:(text:string)=>Array.from(text).length*10};
 
+test('split words keep their final unit boundary and UTF-16 anchors after CRLF and blank lines',()=>{
+ for(const part of ['WatchRSS'.repeat(180),'多行中文'.repeat(82),'a\u0301'.repeat(92),'🎨'.repeat(19)]){
+  const text='开头\r\n\n'+part+'，尾巴/closing words\r\n'+part+'! 结束';
+  const pages=paginateBook([{type:'text',style:'body',text}],{
+   ...options,preset:{...preset,body:{...preset.body,letterSpacingEm:.1}},
+  });
+  let full='';
+  for(const page of pages)for(const {row} of page.lines){
+   if(row.kind!=='text'||row.sourceStart===undefined)throw Error('missing text anchor');
+   expect(text.slice(row.sourceStart,row.sourceStart+row.text.length)).toBe(row.text);
+   expect(row.character).toBe(text.slice(0,row.sourceStart).replace(/\r\n/g,'\n').length);
+   full+=row.text;
+  }
+  expect(full).toBe(text.replace(/[\r\n]/g,''));
+ }
+});
+
 test('book pagination uses the circular chord on each line and keeps complete line rectangles in the circle',()=>{
  const pages=paginateBook([{type:'text',style:'body',text:'圆屏完整文字，测试排版。'.repeat(160)}],options);
  expect(pages.length).toBeGreaterThan(3);

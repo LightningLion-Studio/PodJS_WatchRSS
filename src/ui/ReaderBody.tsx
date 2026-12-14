@@ -240,6 +240,10 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
     const previewRows=16;
     const ready=first&&!props.pageMode&&!!pendingProgress&&!pendingProgress.textAnchor&&
       pendingProgress.progress<=0&&hasShapedPrefix(input,native,previewRows);
+    // A host timer per millisecond leaves the document incomplete for many
+    // more turns than the geometry itself needs. Keep the primed prefix's
+    // 4 ms budget, then group already measured rows in short slices.
+    const slices=native.size&&!props.pageMode?{budgetMs:ready?4:3}:undefined;
     const task=prepareTextLayout(layoutContent.steps(input,width,size,ratio,preset,native,viewportHeight),{key:readerRowKey,entry:makeEntry,
       preview:first?{rows:previewRows,ready,publish:publishPrefix}:undefined,
       progress:!props.pageMode?{rows:64,publish:publishPrefix}:undefined,
@@ -255,7 +259,7 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
           batch(()=>{setPrepared({...snapshot,complete,scope:source});scroller.scrollTo(offset,{immediate:true});});
           lastOffset=scroller.offset();setRestored(true);setPlaying(props.autoStart,false);
         }else if(complete)setPrepared({...snapshot,complete,scope:source});else publishPrefix(snapshot);
-      }});
+      }},slices);
     void task.done.then(()=>{if(revision===preparationRevision)prefixPreparing=false;},error=>{if(revision===preparationRevision)prefixPreparing=false;logConsole.warn("Reader layout preparation",String(error));});
     onCleanup(()=>task.cancel());
   });
@@ -994,7 +998,9 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
     if(source.reduce((sum,block)=>sum+(block.type==='text'?block.text.length:0),0)>8192)return;
     const task=delay(1500);let preparation:ReturnType<typeof paginateCached.prepare>|undefined;
     void task.result.then(()=>{if(!disposed){
-      preparation=paginateCached.prepare(source,{width,height,round:round(),fontSize:size,preset,unloaded:imported?index=>imported.text(index)===undefined:undefined});
+      // The scheduler still leaves 8 ms for the next frame and caps each
+      // turn at 16 rows. Stop as soon as the reader starts moving again.
+      preparation=paginateCached.prepare(source,{width,height,round:round(),fontSize:size,preset,unloaded:imported?index=>imported.text(index)===undefined:undefined},{budgetMs:3});
       void preparation.done.catch(error=>logConsole.warn("Reader page preparation",String(error)));
     }},()=>{});
     onCleanup(()=>{task.cancel();preparation?.cancel();});

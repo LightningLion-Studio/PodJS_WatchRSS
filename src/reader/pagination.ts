@@ -85,9 +85,14 @@ export function* paginateBookSteps(blocks:readonly ContentBlock[],options:Pagina
   // order, so only the next removed CR and the accumulated shift are needed.
   let nextPair=block.text.indexOf('\r\n'),removed=0;
   const units=text.split(/(\n)/).flatMap(part=>part==='\n'?['\n']:breakUnits(part));
+  // Each unit covers a contiguous range in the normalized source. The end
+  // stays fixed even when only part of a long word fits on this row.
+  let end=0;
+  const ends=units.map(unit=>end+=unit.length);
+  const simple=!/[\uD800-\uDFFF]/.test(text)&&!MARK.test(text);
   let unit=0,position=0,paragraphEnd=units.indexOf("\n"),lastCount=8;
   if(paragraphEnd<0)paragraphEnd=units.length;
-  const scaled=(value:string,width:number)=>width*font.scale+(font.tracking?Math.max(0,graphemes(value).length-1)*font.tracking:0);
+  const scaled=(value:string,width:number)=>width*font.scale+(font.tracking?Math.max(0,(simple?value.length:graphemes(value).length)-1)*font.tracking:0);
   const measure=(value:string)=>scaled(value,options.measure(value,font.fontSlot));
   if(page?.lines.length)y+=6;
   while(unit<units.length){
@@ -96,24 +101,26 @@ export function* paginateBookSteps(blocks:readonly ContentBlock[],options:Pagina
    if(!page||y+lineHeight>height-34)newPage(anchor('body',character+position,blockIndex,sourceStart));
    let bounds=circleLineBounds(width,height,y,lineHeight,round);
    // A tall font can make the first polar chord too narrow. Move down to a usable chord.
-   const first=graphemes(units[unit]!)[0]??'';
+   const first=simple?text[position]!:(graphemes(units[unit]!)[0]??'');
    while(bounds.width<measure(first)&&y+lineHeight<height/2){y+=2;bounds=circleLineBounds(width,height,y,lineHeight,round);}
    let line='',consumed=0;
    if(unit===paragraphEnd){unit++;consumed=1;}
    else {
-    const fits=(count:number)=>measure(units.slice(unit,unit+count).join(''))<=bounds.width;
+    const fits=(count:number)=>measure(text.slice(position,ends[unit+count-1]))<=bounds.width;
     let low=0,high=Math.min(paragraphEnd-unit,256),estimated=Math.min(high,lastCount);
     if(fits(estimated)){
      low=estimated;
      while(low<high){const next=Math.min(high,Math.max(low+1,low*2));if(fits(next))low=next;else{high=next-1;break;}}
     }else high=estimated-1;
     while(low<high){const middle=Math.floor((low+high+1)/2);if(fits(middle))low=middle;else high=middle-1;}
-    if(low){line=units.slice(unit,unit+low).join('');unit+=low;consumed=line.length;lastCount=low;}
+    if(low){unit+=low;line=text.slice(position,ends[unit-1]);consumed=line.length;lastCount=low;}
     else {
-     const value=units[unit]!,points=graphemes(value);let lo=1,hi=points.length;
-     while(lo<hi){const middle=Math.floor((lo+hi+1)/2);if(measure(points.slice(0,middle).join(''))<=bounds.width)lo=middle;else hi=middle-1;}
-     line=points.slice(0,lo).join('');consumed=line.length;
-     if(lo===points.length)unit++;else units[unit]=points.slice(lo).join('');
+     const value=units[unit]!,points=simple?undefined:graphemes(value);
+     const prefix=(size:number)=>points?points.slice(0,size).join(''):value.slice(0,size);
+     let lo=1,hi=points?.length??value.length;
+     while(lo<hi){const middle=Math.floor((lo+hi+1)/2);if(measure(prefix(middle))<=bounds.width)lo=middle;else hi=middle-1;}
+     line=prefix(lo);consumed=line.length;
+     if(consumed===value.length)unit++;else units[unit]=value.slice(consumed);
     }
     if(unit===paragraphEnd&&units[unit]==='\n'){unit++;consumed++;}
    }
