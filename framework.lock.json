@@ -1,6 +1,6 @@
 {
   "path": "../../PodJS/podjs-watch",
-  "revision": "24496341e277e17e36d58238521e680ef0b71226",
+  "revision": "32b03c502dab08beb265ff1b9d0bed59736a6602",
   "requiresLocalChanges": false,
   "pocketjsRevision": "cac80290699b0def70897346c2dc6801becb575e",
   "branch": "perf/watchrss-1213"
