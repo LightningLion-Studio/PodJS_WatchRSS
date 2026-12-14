@@ -42,3 +42,44 @@ test('custom title speech highlights use shaped caret coordinates',async()=>{
  const highlight={isTitle:true,sourceStart:1,sourceEnd:3} as import('../src/reader/speech-highlight.ts').SpeechHighlight;
  expect(titleHighlightRects('ABCD',['ABCD'],highlight,200,{fontSlot:1,scale:1,lineHeight:20},()=>1,[{top:5,height:24}],[[40,51,78,93,130]])).toEqual([{left:51,top:5,width:42,height:24}]);
 });
+
+test('native title hints avoid service round trips without deciding any line break',async()=>{
+ const measure=(s:string)=>Array.from(s).reduce((n,c)=>n+(c.codePointAt(0)!%17)+6.25,0);
+ for(let i=0;i<160;i++){
+  const text=Array.from('标题 🧑🏽‍💻 A e\u0301 — 测试 １２,Ⅲ'.repeat(12)).slice(0,2+i).join('');
+  const w=53+i%141,scale=1.625,expected=watchTitleLines(text,w,measure);
+  const candidates=new Set<string>();
+  watchTitleLines(text,w,t=>{candidates.add(t);return measure(t)*(i%3===0?1:1.23);});
+  let calls=0,batches=0,result:string[]=[];
+  await requestWatchTitleLines(text,w,scale,(t,samples)=>{
+   calls++;
+   if(samples){
+    batches++;
+    expect(samples.includes(t)).toBeFalse();
+    expect(samples.length).toBeLessThanOrEqual(32);
+    expect(samples.join('').length).toBeLessThanOrEqual(4096);
+   }
+   return {result:Promise.resolve({widthPx:measure(t)*scale,sampleWidthsPx:samples?.map(s=>measure(s)*scale)}),cancel(){}};
+  },value=>result=value,e=>{throw e;},candidates).done;
+  expect(result).toEqual(expected);
+  expect(batches).toBeLessThanOrEqual(1);
+  if(i%3===0&&candidates.size<=32)expect(calls).toBe(1);
+ }
+});
+test('older native measurers and incomplete or invalid sample arrays fall back to exact probes',async()=>{
+ const text='较长文本副标题与一行额外文本 ABCD',width=86;
+ const measure=(s:string)=>s.length*14,candidates=new Set<string>();
+ const expected=watchTitleLines(text,width,t=>{candidates.add(t);return measure(t);});
+ for(const mode of ['missing','partial','negative','nan','invalid','sparse']){
+  let result:string[]=[],calls=0;
+  await requestWatchTitleLines(text,width,1,(t,samples)=>{
+   calls++;
+   const bad=samples?.map(()=>0);
+   if(bad)bad[bad.length-1]=mode==='negative'?-1:NaN;
+   const sampleWidthsPx=mode==='sparse'?Array<number>(samples?.length??0):mode==='missing'?undefined:mode==='partial'?[0]:mode==='invalid'?{} as number[]:bad;
+   return {result:Promise.resolve({widthPx:measure(t),sampleWidthsPx}),cancel(){}};
+  },value=>result=value,e=>{throw e;},candidates).done;
+  expect(result).toEqual(expected);
+  expect(calls).toBe(candidates.size);
+ }
+});
