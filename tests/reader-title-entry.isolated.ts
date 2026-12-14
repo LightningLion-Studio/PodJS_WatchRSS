@@ -331,3 +331,17 @@ test("planning settled callbacks are untracked and report native success only af
   await settle();
   expect(states).toEqual([{settled: false, native: false}, {settled: true, native: true}]);
 });
+
+test("matching native line breaks keep the shaped title, a new width still requests geometry", async () => {
+  const hook = mount();
+  await settle();
+  const before = layouts.length;
+  hook.setText("主页");
+  await settle();
+  expect(layouts.slice(before).map(it => it.options.text)).toEqual(["主页"]);
+  expect(hook.states.at(-1)).toEqual({settled: true, native: true});
+  hook.setWidth(180);
+  await settle();
+  expect(layouts.slice(before).map(it => it.options.text)).toEqual(["主页", "主页"]);
+  expect(hook.states.at(-1)).toEqual({settled: true, native: true});
+});

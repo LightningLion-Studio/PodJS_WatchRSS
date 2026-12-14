@@ -20,7 +20,11 @@ export function clampReaderTitle(title:string,maxChars=MAX_READER_TITLE_CHARS):s
 }
 export type ReaderTitleLayoutState = {settled:boolean;native:boolean};
 export function useReaderTitle(title:Accessor<string>,width:Accessor<number>,preset:Accessor<ReaderPreset>,fonts:Accessor<ReaderFontResolver>,profile:"compose"|"preview"="compose",onLayoutState?:(state:ReaderTitleLayoutState)=>void){
- const [lines,setLines]=createSignal<string[]>([]);
+ // Keep an in-flight paragraph when native widths confirm the exact same
+ // breaks. Readiness is reported independently, even for an unchanged title.
+ const [lines,setLines]=createSignal<string[]>([],{
+  equals:(a,b)=>a.length===b.length&&a.every((line,i)=>line===b[i]),
+ });
  createEffect(()=>{
   const text=clampReaderTitle(title()),w=width(),p=preset(),resolve=fonts(),font=presetContentFont(p,'title'),spec=resolvedReaderStyle(p,'title');
   let current=true,native=false;
