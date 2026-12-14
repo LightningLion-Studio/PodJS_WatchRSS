@@ -25,7 +25,9 @@ for(const base of [import.meta.dir,framework]){
 }
 mock.module('@pocketjs/framework/renderer',()=>({createComponent,mergeProps,memo:createMemo,effect:createRenderEffect}));
 mock.module('@pocketjs/framework/host',()=>({getOps:()=>({measureText})}));
-mock.module('@pocketjs/framework/components',()=>({Text:(p:any)=>p,View:(p:any)=>p,Image:(p:any)=>p}));
+const titles:any[]=[];
+mock.module('@pocketjs/framework/components',()=>({Text:(p:any)=>{if(p.class?.includes('leading-[18]'))titles.push(p);return p;},View:(p:any)=>p,Image:(p:any)=>p}));
+mock.module('../src/ui/OfflineBadge.tsx',()=>({OfflineBadge:()=>null,OFFLINE_BADGE_SPACE:40}));
 mock.module('@podjs/framework/watch',()=>({getDisplayMetrics:()=>({density:2,logicalWidth:233,physicalWidth:466}),getFontMetrics:metrics,hasCapability:()=>true,lifecycle:()=> 'active',onLifecycleChange:(cb:(state:string)=>void)=>{watchers.add(cb);return()=>watchers.delete(cb);}}));
 const timers:{wait:number;cancelled:boolean;finish():void}[]=[];
 mock.module('@podjs/framework/services',()=>({
@@ -157,5 +159,38 @@ test('settling between swipes cancels speculative reads without delaying origina
   setActive(false);timers[2]!.finish();await settle();
   expect(released).toEqual([['0'],['2']]);
   expect(prepared).toHaveLength(2);
+ }finally{stop();}
+});
+
+test('recycling a card updates its text and action target without remounting existing title lines',()=>{
+ const items=['甲','乙','丙'].map((value,i)=>({...fixtures[i]!,title:value.repeat(i===2?2:50)}));
+ const opened:string[]=[];
+ let cycle!:(index:number)=>void;
+ titles.length=0;
+ const stop=createRoot(dispose=>{
+  RssFeedScreen({items:items as any,width:233,height:193,title:'文章',refreshing:false,loadingMore:false,
+   canNext:false,onOpen:item=>opened.push(item.id),onActions(){},onFavorite(){},onWatchLater(){},onRefresh(){},onNext(){}});
+  const rows=list.indexedEntries.entries;
+  const [current,setCurrent]=createSignal(rows[0]);
+  const card=rows[0].render(current);
+  // Read the same child accessors a mounted renderer would observe.
+  const visit=(x:any):void=>{if(typeof x==='function')visit(x());else if(Array.isArray(x))x.forEach(visit);};
+  createRenderEffect(()=>visit(card.children));
+  cycle=(i:number)=>{setCurrent(rows[i]);card.onOpen();};
+  return dispose;
+ });
+ try{
+  const rows=list.indexedEntries.entries;
+  expect(titles.length).toBe(2);
+  expect(titles.map(line=>line.children)).toEqual(rows[0].data.geometry.title);
+  cycle(1);
+  expect(titles.length).toBe(2);
+  expect(titles.map(line=>line.children)).toEqual(rows[1].data.geometry.title);
+  cycle(2);
+  expect(titles[0].children).toBe('丙丙');
+  cycle(0);
+  expect(titles).toHaveLength(3);
+  expect([titles[0].children,titles[2].children]).toEqual(rows[0].data.geometry.title);
+  expect(opened).toEqual(['1','2','0']);
  }finally{stop();}
 });

@@ -5,7 +5,7 @@ import {shareActionEnabled} from "../sharing/policy.ts";
 import { getOps } from "@pocketjs/framework/host";
 import { RemoteImage } from "./RemoteImage.tsx";
 import { measuredLines, watchTitleLines } from "../reader/measured-text.ts";
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
+import { For, Index, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { Image, Text, View } from "@pocketjs/framework/components";
 import type { Scroller } from "@pocketjs/framework/kinetics";
 import { ScrollEntries, type ScrollEntry, type IndexedScrollEntries } from "./ScrollEntries.tsx";
@@ -129,7 +129,7 @@ export function RssFeedScreen(props:{width:number;height:number;title:string;act
       <Show when={image()}>{url=><RemoteImage url={url()} width={props.width-36} height={geometry().height} fit="cover" class="absolute left-[0] top-[0]"/>}</Show>
       <Show when={image()}><View class="absolute inset-0 bg-gradient-to-b from-transparent to-[#0b1211b3]"/></Show>
       <Show when={!article().read}><View class="absolute w-[7] h-[7] rounded-full bg-[#ff6026]" style={{insetL:geometry().padding,insetT:geometry().top+6}}/></Show>
-      <For each={geometry().title}>{(line,index)=><Text class="absolute text-sm leading-[18] text-[#f5f5f5]" style={{insetL:geometry().padding+(index()===0?geometry().firstIndent:0),insetR:geometry().rightPadding,insetT:geometry().top+index()*18}}>{line}</Text>}</For>
+      <Index each={geometry().title}>{(line,index)=><Text class="absolute text-sm leading-[18] text-[#f5f5f5]" style={{insetL:geometry().padding+(index===0?geometry().firstIndent:0),insetR:geometry().rightPadding,insetT:geometry().top+index*18}}>{line()}</Text>}</Index>
       <Text class={image()?"absolute text-[9px] leading-[9.9] text-[#b6b6b6cc]":"absolute text-[9px] leading-[9.9] text-[#b6b6b6b3]"} style={{insetL:geometry().padding,insetR:geometry().rightPadding,insetT:geometry().top+2+geometry().title.length*18}}>{geometry().summary}</Text>
       <OfflineBadge kind="article" id={article().offlineCandidate ? id() : undefined} scrolling={scrolling()}/>
     </>;
