@@ -13,6 +13,7 @@ import { OriginalWebConfirm } from "./OriginalWebConfirm.tsx";
 import { createGesture } from "@pocketjs/framework/gesture";
 import {managedCache} from "../cache/host.ts";
 import {prefetchInlineImages} from "../cache/prefetch.ts";
+import {readerHeaderView} from "./reader-header-view";
 import {clampReaderTitle,useReaderTitle} from "./reader-title.ts";
 import {headerAlignment,headerTitleMaxWidth,listVerticalPadding} from "./responsive-layout.ts";
 import {useReaderFonts} from "./reader-fonts.ts";
@@ -185,14 +186,14 @@ function ReaderScreenImpl(props:{
    return content.filter(block=>block.type==="text"||!isRestrictedMediaUrl(resolveUrl(block.url,current.link)??block.url));
   });
   const originalRestricted=()=>props.teenMode&&isRestrictedMediaUrl(article().link);
-  let originalButton:NodeMirror|undefined;
   let originalGesture:ReturnType<typeof createGesture>|undefined;
-  const bindOriginalButton=(node:NodeMirror)=>{
-   originalButton=node;
+  const bindOriginalButton=(node:NodeMirror)=>createEffect(()=>{
+   // Only a mounted, visible action should own long press. The effect is
+   // cleaned up on hide, including while the detached controls are cached.
+   if(!showActions())return;
    originalGesture?.dispose();
-   // Register after the enclosing ScrollEntries so this button owns its long press.
-   originalGesture=createGesture({region:{node:()=>props.active&&!webWarning()?originalButton:undefined},onTap:()=>source.toggle(),onLongPress:()=>{handle()?.pause();setWebWarning(true);}});
-  };
+   originalGesture=createGesture({region:{node:()=>props.active&&!webWarning()?node:undefined},onTap:()=>source.toggle(),onLongPress:()=>{handle()?.pause();setWebWarning(true);}});
+  });
   onCleanup(()=>originalGesture?.dispose());
   createEffect(()=>{
    if(!props.active||article().importedText)return;
@@ -238,7 +239,10 @@ function ReaderScreenImpl(props:{
     const radius = Math.min(props.width, props.height) / 2 - 4;
     return Math.floor(Math.min(limit, 2 * Math.sqrt(Math.max(0, radius * radius - distance * distance))));
   });
-  const pillWidth = () => (actionWidth() - summarySize() - (props.llmEnabled ? 2 * actionGap : actionGap)) / 2;
+  const rawPillWidth = () => (actionWidth() - summarySize() - (props.llmEnabled ? 2 * actionGap : actionGap)) / 2;
+  const showActions=createMemo(()=>rawPillWidth()>=32);
+  // Detached text must never acquire a negative width or scale.
+  const pillWidth=createMemo(()=>Math.max(32,rawPillWidth()));
   const originalLabel = () => source.enabled() ? "阅读RSS" : "阅读原文";
   const pill = (label: () => string, right: boolean, press: () => void) => {
     const labelWidth = createMemo(() => Math.max(1, getOps().measureText(label(), bodyFont().fontSlot)));
@@ -261,7 +265,8 @@ function ReaderScreenImpl(props:{
   };
   const actionRow: ScrollEntry = {
     height: actionsHeight,
-    render: () => <Show when={pillWidth() >= 32}><View class="absolute"
+    render: () => {
+     const draw=()=> <View class="absolute"
       style={{ insetL:(chromeContentWidth() - actionWidth()) / 2, width:actionWidth(), height:actionsHeight }}>
       {!imported() && !originalRestricted() && source.canRead() ? pill(originalLabel, false, source.toggle) : null}
       {props.llmEnabled ? <View onPress={toggleSummary} focusable
@@ -271,12 +276,15 @@ function ReaderScreenImpl(props:{
           bgColor:expanded() ? chrome().summaryAction : chrome().action,
           borderWidth:chrome().dark ? 0 : 1, borderColor:chrome().border }}>{summaryIcon(loading() ? 18 : 26)}</View> : null}
       {!imported() ? pill(() => "大声朗读", true, () => { handle()?.pause(); props.onSpeak(speechArticle()); }) : null}
-    </View></Show>,
+    </View>;
+     const view=props.pageMode?draw:readerHeaderView(draw);
+     return <Show when={showActions()}>{_visible=>view()}</Show>;
+    },
   };
   const titleHeader=createMemo<ScrollEntry[]>(()=>{
     const align=headerAlignment();
     const entry:ScrollEntry={height:titleLayout().height,render:()=> <View onPress={()=>handle()?.tap()} class="absolute inset-0">{titleRects().map(rect=><View debugName="SpeechTitleHighlight" class="absolute" style={{insetL:rect.left,insetT:rect.top,width:rect.width,height:rect.height,bgColor:highlightColor()}}/>)}{titleRows().map(row=><View class="absolute left-[0] right-[0]" style={{insetT:row.top,height:row.lineHeight}}>{requiresReaderSystemText(row.text,props.preset,"title")&&hasCapability("text.raster")?<SystemTextLine pixelScale={getDisplayMetrics().physicalWidth/getDisplayMetrics().logicalWidth} options={systemTextOptions({...row,textAlign:align.numericAlign},"title",props.fontSize,chromeWidth()-28,getDisplayMetrics().physicalWidth/getDisplayMetrics().logicalWidth,props.preset,getFontMetrics(row.fontSlot),fonts())} onCarets={positions=>setTitleCarets(previous=>{const next=new Map(previous);if(positions)next.set(row,positions);else next.delete(row);return next;})} fallback={<Text class={align.round ? "absolute text-center text-lg font-bold" : "absolute text-left text-lg font-bold"} style={{insetL:0,insetT:row.textOffsetY??0,width:(chromeWidth()-28)/row.scale,fontSlot:row.fontSlot,scale:row.scale,originX:-.5,originY:-.5,lineHeight:row.lineHeight/row.scale,textColor:row.color}}>{row.text}</Text>}/>:<Text class={align.round ? "absolute text-center text-lg font-bold" : "absolute text-left text-lg font-bold"} style={{insetL:0,insetT:row.textOffsetY??0,width:(chromeWidth()-28)/row.scale,fontSlot:row.fontSlot,scale:row.scale,originX:-.5,originY:-.5,lineHeight:row.lineHeight/row.scale,textColor:row.color}}>{row.text}</Text>}</View>)}</View>};
-    return props.pageMode?titleRows().map(row=>({height:row.height,render:()=> <View class="absolute inset-0 overflow-hidden"><View class="absolute left-[0] right-[0]" style={{insetT:-row.top,height:entry.height}}>{entry.render()}</View></View>})):[entry];
+    return props.pageMode?titleRows().map(row=>({height:row.height,render:()=> <View class="absolute inset-0 overflow-hidden"><View class="absolute left-[0] right-[0]" style={{insetT:-row.top,height:entry.height}}>{entry.render()}</View></View>})):[{...entry,render:entry.height<=props.height?readerHeaderView(entry.render):entry.render}];
   });
   const header=createMemo<ScrollEntry[]>(()=>[
    spacer(listVerticalPadding(22,10)),
