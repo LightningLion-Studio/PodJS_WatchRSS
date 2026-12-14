@@ -121,6 +121,11 @@ framework `service-bench` example on that bundle. It compares raw JSON projectio
 and async feed mapping with the existing parser, including malformed values,
 duplicates, numeric edge cases, Unicode and cancellation.
 
+Build `scripts/bench/comment-layout.ts` as a browser IIFE and run it with the PodJS
+`reader-entry` example and a WatchRSS `main.pak`. It checks 12,000 mixed-language
+rich comments against the portable path, including each fragment's exact text,
+position, color, width and line height. The time samples exclude screen drawing.
+
 Run `bun build scripts/bench/playback-queue.ts --target=browser --format=iife --outfile=/tmp/queue.js`
 and then `cargo run --release -p podjs-runtime --example service-bench -- /tmp/queue.js` in the framework checkout.
 The synthetic 40- and 200-item queues exercise repeat saves and cold restore with production selection,

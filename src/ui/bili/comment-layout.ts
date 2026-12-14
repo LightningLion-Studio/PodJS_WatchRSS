@@ -1,3 +1,4 @@
+import { tryAtlasRun } from '@podjs/framework/text-lines';
 import type { BiliCommentContent } from '../../bili/types.ts';
 export type CommentRun = { text: string; color?: string; image?: string; emote?: boolean };
 /** Links remain literal, as in native CommentRichText. Mentions are styled, not navigable. */
@@ -22,7 +23,7 @@ export function commentRuns(content?: BiliCommentContent): CommentRun[] {
 }
 export interface PositionedRun extends CommentRun { x: number; y: number; width: number }
 /** Measure with the same font slot used for rendering; no six-line truncation. */
-export function layoutCommentRuns(runs: CommentRun[], width: number, measure: (text: string) => number, lineHeight = 21, emoteSize = 20) {
+export function layoutCommentRuns(runs: CommentRun[], width: number, measure: (text: string) => number, lineHeight = 21, emoteSize = 20, atlasSlot?: number) {
   const fragments: PositionedRun[] = [];
   let x = 0, y = 0;
   const newline = () => { x = 0; y += lineHeight; };
@@ -30,6 +31,24 @@ export function layoutCommentRuns(runs: CommentRun[], width: number, measure: (t
     if (run.emote) {
       if (x > 0 && x + emoteSize > width) newline();
       fragments.push({ ...run, x, y, width: emoteSize }); x += emoteSize; continue;
+    }
+    const previous = fragments.at(-1);
+    if (atlasSlot !== undefined && run.text.length >= 4 &&
+        (!previous || previous.emote || previous.y !== y || previous.color !== run.color)) {
+      const pairs = tryAtlasRun(run.text, width, atlasSlot, x);
+      if (pairs) {
+        let start = 0;
+        for (let i = 0; i < pairs.length; i += 2) {
+          const end = pairs[i]!, size = pairs[i + 1]!;
+          if (i) newline();
+          if (end > start) {
+            fragments.push({ text: run.text.slice(start, end), color: run.color, x, y, width: size });
+            x += size;
+          }
+          start = end;
+        }
+        continue;
+      }
     }
     for (const char of run.text) {
       if (char === '\r') continue;

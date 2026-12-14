@@ -35,7 +35,7 @@ export function commentEntry(comment: BiliComment, width: number, uploaderMid?: 
   const badgesWidth = (up ? 25 : 0) + (top ? 30 : 0);
   const names = wrap(comment.member?.name ?? '', nameWidth - badgesWidth, 8);
   const nameHeight = Math.max(17, names.length * 17), headerHeight = Math.max(36, nameHeight + 14);
-  const rich = comment.content ? layoutCommentRuns(commentRuns(comment.content), contentWidth, s => measure(s, 22)) : { fragments: [], height: 0 };
+  const rich = comment.content ? layoutCommentRuns(commentRuns(comment.content), contentWidth, s => measure(s, 22), 21, 20, 22) : { fragments: [], height: 0 };
   const bodyTop = 12 + headerHeight + 8;
   const pictures = comment.content?.pictures ?? [], picturesTop = bodyTop + rich.height + 8;
   const actionTop = bodyTop + rich.height + (pictures.length ? 108 : 0) + 8;
