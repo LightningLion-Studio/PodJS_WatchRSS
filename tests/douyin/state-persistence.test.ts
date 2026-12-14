@@ -4,6 +4,7 @@ import type {SqlDatabase} from '../../src/core/types.ts';
 import {DouyinSqlStateStorage,type DouyinStateChange} from '../../src/douyin/state-storage.ts';
 import {DouyinHistoryStore,HISTORY_INDEX_KEY,historyRowKey,compactDouyinHistory} from '../../src/douyin/history-store.ts';
 import {DouyinFeedStore,FEED_KEY,RECENT_KEY,QUEUE_KEY,PLAYBACK_ITEMS_KEY,snapshotRecordKey,normalizeItems,normalizeItemsInTurns} from '../../src/douyin/feed-store.ts';
+import {douyinCodecRuntimePolicy} from '../../src/douyin/playback-selector.ts';
 import {DouyinClient} from '../../src/douyin/client.ts';
 import type {DouyinItem} from '../../src/douyin/types.ts';
 const item=(id:string):DouyinItem=>({awemeId:id,description:'title '+id,authorName:'作者🙂',authorId:'discard',createdAtSeconds:9,likeCount:3,commentCount:4,shareCount:5,collectCount:6,playUrl:'https://video/'+id,coverUrl:'https://cover/'+id,durationMs:100,variants:[{playUrl:'https://selected/'+id,codec:'h264',width:960,height:540,bitrate:10}]});
@@ -167,6 +168,32 @@ test('short playback rows share bounded SQL transactions; history lookup reads o
   expect(await history.find('row-3')).toMatchObject({item:{awemeId:'row-3'}});
   expect(reads.filter(key=>key.includes('history.row'))).toHaveLength(1);
  }finally{f.raw.close();}
+});
+
+test('cold queue restore reads metadata once and uses the final codec policy across all chunks',async()=>{
+ const f=fixture();
+ const hw={codec:'h265',width:480,height:832,playUrl:'https://video/hevc',bitrate:500} as const;
+ const avc={codec:'h264',width:360,height:640,playUrl:'https://video/avc',bitrate:500} as const;
+ try{
+  douyinCodecRuntimePolicy.confirmHevcSize(hw,false);
+  const items=Array.from({length:8},(_,i)=>({...item(String(i)),variants:[avc,hw],playUrl:avc.playUrl}));
+  await new DouyinFeedStore(f.storage).save(QUEUE_KEY,{items,cursor:'end',hasMore:false,anchorAwemeId:'3',savedAtMillis:1,resolved:{}});
+  const read=f.storage.getMany.bind(f.storage),sizes:number[]=[];
+  let chunk=0;
+  f.storage.getMany=async keys=>{
+   sizes.push(keys.length);
+   if(keys.length===4&&++chunk===2)douyinCodecRuntimePolicy.confirmHevcSize(hw,true,true);
+   return read(keys);
+  };
+  const store=new DouyinFeedStore(f.storage);
+  const restored=await store.read(QUEUE_KEY);
+  expect(restored.items.map(row=>row.playUrl)).toEqual(items.map(()=>hw.playUrl));
+  expect(restored.anchorAwemeId).toBe('3');
+  expect(sizes).toEqual([2,4,4]);
+  douyinCodecRuntimePolicy.confirmHevcSize(hw,false);
+  await store.save(QUEUE_KEY,restored);
+  expect((await store.read(QUEUE_KEY)).items.map(row=>row.playUrl)).toEqual(items.map(()=>avc.playUrl));
+ }finally{douyinCodecRuntimePolicy.confirmHevcSize(hw,false);f.raw.close();}
 });
 
 test('a playback anchor change reads ownership once and leaves unchanged item and ownership rows untouched',async()=>{

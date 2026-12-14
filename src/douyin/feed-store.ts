@@ -45,7 +45,7 @@ export const PLAYBACK_ITEMS_KEY='douyin.playback-items.v2';
 const SNAPSHOTS=[FEED_KEY,RECENT_KEY,QUEUE_KEY];
 const OBSOLETE_RESOLUTION_KEY='douyin.resolution-rejections.v1';
 
-function snapshotWithItems(snapshot:RecentFeed,items:DouyinItem[],discarded:Iterable<string>):RecentFeed {
+function snapshotWithItems(snapshot:Omit<RecentFeed,'items'>,items:DouyinItem[],discarded:Iterable<string>):RecentFeed {
   const anchorAwemeId=items.some(item=>item.awemeId===snapshot.anchorAwemeId)?snapshot.anchorAwemeId:null;
   const original=snapshot.resolved??{};
   let resolved=original;
@@ -148,31 +148,52 @@ export class DouyinFeedStore {
       };
     }catch{return;}
   }
-  private async readVersioned(metadata:SnapshotRecord):Promise<RecentFeed>{
-    const items:DouyinItem[]=[];
+  private async readVersioned(metadata:SnapshotRecord){
+    // Admit and select while each four-row block is hot. Do not hold the
+    // event loop for a second traversal of up to 200 full variant lists.
+    const candidates:DouyinItem[]=[],items:DouyinItem[]=[],seen=new Set<string>(),discarded=new Set<string>();
+    const policy=selectionPolicy();
+    let changed=false,reselect=false;
     for(let i=0;i<metadata.ids.length;i+=4){
       const ids=metadata.ids.slice(i,i+4),rows=await readDouyinState(this.storage,ids.map(playbackItemKey));
+      if(rows.length!==ids.length)throw Error('Missing Douyin playback item');
+      if(selectionPolicy()!==policy)reselect=true;
       for(let j=0;j<rows.length;j++){
-        if(rows[j]===null)throw Error('Missing Douyin playback item');
-        const stored=JSON.parse(rows[j]!),item=stored.item;if(item?.awemeId!==ids[j])throw Error('Invalid Douyin playback item');
+        if(rows[j]==null)throw Error('Missing Douyin playback item');
+        const stored=JSON.parse(rows[j]!),item=stored.item;
+        if(item?.awemeId!==ids[j])throw Error('Invalid Douyin playback item');
         const memo={fields:itemFields(item),resolvedAtMillis:Number(stored.resolvedAtMillis)||0};
-        this.persisted.set(item.awemeId,memo);this.durableItems.set(item,{...memo,revision:this.revision(item.awemeId,true)});items.push(item);
+        this.persisted.set(item.awemeId,memo);
+        const revision=this.revision(item.awemeId,true);
+        const admitted=admitDouyinItem(item);
+        if(admitted!==item)changed=true;
+        if(!admitted){discarded.add(item.awemeId);continue;}
+        candidates.push(admitted);
+        if(reselect)continue;
+        const selected=normalizeItem(applyPreferredDouyinPlayback(admitted),seen);
+        if(selected===item)this.durableItems.set(item,{...memo,revision,policy});
+        if(selected)items.push(selected);
       }
       await yieldWorkTurn().result;
     }
+    // Decoder discovery or a memory warning can change selection while I/O
+    // is pending. The published snapshot must follow one consistent policy.
+    const result=reselect||selectionPolicy()!==policy?normalizeItems(candidates):items;
     const {ids:_,...fields}=metadata;
-    return {...fields,items};
+    return {snapshot:snapshotWithItems(fields,result,discarded),changed};
   }
   read(key:string):Promise<RecentFeed>{return this.enqueue(async()=>{
     await yieldWorkTurn().result;
+    let metadata:SnapshotRecord|null;
     if(!this.obsoleteCleaned){
-      if((await this.storage.get(OBSOLETE_RESOLUTION_KEY))?.startsWith('['))await this.storage.remove(OBSOLETE_RESOLUTION_KEY);
+      const [obsolete,raw]=await readDouyinState(this.storage,[OBSOLETE_RESOLUTION_KEY,snapshotRecordKey(key)]);
+      if(obsolete?.startsWith('['))await this.storage.remove(OBSOLETE_RESOLUTION_KEY);
       this.obsoleteCleaned=true;
-    }
-    const metadata=await this.metadata(key);
-    const raw=metadata?await this.readVersioned(metadata):await this.readLegacy(key);
-    if(!raw)return emptyRecentFeed();
-    const {snapshot,changed}=filterSnapshot(raw,key===QUEUE_KEY?200:40);
+      metadata=this.decodeMetadata(key,raw??null);
+    }else metadata=await this.metadata(key);
+    const legacy=metadata?undefined:await this.readLegacy(key);
+    if(!metadata&&!legacy)return emptyRecentFeed();
+    const {snapshot,changed}=metadata?await this.readVersioned(metadata):filterSnapshot(legacy!,key===QUEUE_KEY?200:40);
     // V2 owns restore once published, including after an interrupted migration.
     if(!metadata||changed)await this.saveNow(key,snapshot,changed);
     if(!metadata||await this.storage.get(key)!==null)await this.storage.remove(key);
