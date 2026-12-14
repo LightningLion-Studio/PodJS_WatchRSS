@@ -25,8 +25,9 @@ for(const base of [import.meta.dir,framework]){
 }
 mock.module('@pocketjs/framework/renderer',()=>({createComponent,mergeProps,memo:createMemo,effect:createRenderEffect}));
 mock.module('@pocketjs/framework/host',()=>({getOps:()=>({measureText})}));
-const titles:any[]=[];
-mock.module('@pocketjs/framework/components',()=>({Text:(p:any)=>{if(p.class?.includes('leading-[18]'))titles.push(p);return p;},View:(p:any)=>p,Image:(p:any)=>p}));
+type TextProps={class?:string;children?:unknown};
+const titles:TextProps[]=[];
+mock.module('@pocketjs/framework/components',()=>({Text:(p:TextProps)=>{if(p.class?.includes('leading-[18]'))titles.push(p);return p;},View:(p:unknown)=>p,Image:(p:unknown)=>p}));
 mock.module('../src/ui/OfflineBadge.tsx',()=>({OfflineBadge:()=>null,OFFLINE_BADGE_SPACE:40}));
 mock.module('@podjs/framework/watch',()=>({getDisplayMetrics:()=>({density:2,logicalWidth:233,physicalWidth:466}),getFontMetrics:metrics,hasCapability:()=>true,lifecycle:()=> 'active',onLifecycleChange:(cb:(state:string)=>void)=>{watchers.add(cb);return()=>watchers.delete(cb);}}));
 const timers:{wait:number;cancelled:boolean;finish():void}[]=[];
@@ -50,13 +51,13 @@ mock.module('../src/ui/ScrollEntries.tsx',()=>({ScrollEntries:(props:any)=>{
 const {RssFeedScreen}=await import('../src/ui/RssScreens.tsx');
 const {measuredLines}=await import('../src/reader/measured-text.ts');
 const fixtures=Array.from({length:300},(_,i)=>({
- id:String(i),title:'离线阅读标题'+i+'文本'.repeat(18),excerpt:'离线摘要'+i+'内容'.repeat(63),read:false,
+ id:String(i),content:'',title:'离线阅读标题'+i+'文本'.repeat(18),excerpt:'离线摘要'+i+'内容'.repeat(63),read:false,
 }));
 const settle=async()=>{for(let i=0;i<12;i++)await Promise.resolve();};
 test('RSS geometry only measures new or changed cards and invalidates with host geometry',async()=>{
  const [items,setItems]=createSignal(fixtures.slice(0,270)),[width,setWidth]=createSignal(233);
  const stop=createRoot(dispose=>{
-  RssFeedScreen({get items(){return items() as any;},get width(){return width();},height:193,title:'离线',
+  RssFeedScreen({get items(){return items();},get width(){return width();},height:193,title:'离线',
    refreshing:false,loadingMore:false,canNext:false,onOpen(){},onActions(){},onFavorite(){},onWatchLater(){},onRefresh(){},onNext(){}});
   return dispose;
  });
@@ -113,7 +114,7 @@ test('RSS geometry only measures new or changed cards and invalidates with host 
 test('only visible articles request originals when the list has a continue-reading header',()=>{
  const requested:string[][]=[];
  const stop=createRoot(dispose=>{
-  RssFeedScreen({items:fixtures.slice(0,3) as any,width:233,height:193,title:'文章',
+  RssFeedScreen({items:fixtures.slice(0,3),width:233,height:193,title:'文章',
    leading:[{height:54,render:()=>null}],originalEnabled:true,onOriginalContents:ids=>requested.push(ids),
    refreshing:false,loadingMore:false,canNext:false,onOpen(){},onActions(){},onFavorite(){},onWatchLater(){},onRefresh(){},onNext(){}});
   return dispose;
@@ -134,7 +135,7 @@ test('settling between swipes cancels speculative reads without delaying origina
  const [active,setActive]=createSignal(true);
  const items=fixtures.slice(0,3);
  const stop=createRoot(dispose=>{
-  RssFeedScreen({items:items as any,width:233,height:193,title:'文章',get active(){return active();},
+  RssFeedScreen({items,width:233,height:193,title:'文章',get active(){return active();},
    originalEnabled:true,onOriginalContents:ids=>originals.push(ids),
    onPrepareVisible:rows=>{const ids=rows.map(row=>row.id);prepared.push(ids);return ()=>released.push(ids);},
    refreshing:false,loadingMore:false,canNext:false,onOpen(){},onActions(){},onFavorite(){},onWatchLater(){},onRefresh(){},onNext(){}});
@@ -168,13 +169,13 @@ test('recycling a card updates its text and action target without remounting exi
  let cycle!:(index:number)=>void;
  titles.length=0;
  const stop=createRoot(dispose=>{
-  RssFeedScreen({items:items as any,width:233,height:193,title:'文章',refreshing:false,loadingMore:false,
+  RssFeedScreen({items,width:233,height:193,title:'文章',refreshing:false,loadingMore:false,
    canNext:false,onOpen:item=>opened.push(item.id),onActions(){},onFavorite(){},onWatchLater(){},onRefresh(){},onNext(){}});
   const rows=list.indexedEntries.entries;
   const [current,setCurrent]=createSignal(rows[0]);
   const card=rows[0].render(current);
   // Read the same child accessors a mounted renderer would observe.
-  const visit=(x:any):void=>{if(typeof x==='function')visit(x());else if(Array.isArray(x))x.forEach(visit);};
+  const visit=(x:unknown):void=>{if(typeof x==='function')visit(x());else if(Array.isArray(x))x.forEach(visit);};
   createRenderEffect(()=>visit(card.children));
   cycle=(i:number)=>{setCurrent(rows[i]);card.onOpen();};
   return dispose;

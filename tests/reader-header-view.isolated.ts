@@ -80,7 +80,7 @@ test('a conditional header keeps only one detached native tree across visibility
  createRoot(dispose=>{
   close=dispose;
   const view=readerHeaderView(()=>createElement('view') as unknown as JSX.Element);
-  const content=createComponent(Show,{get when(){return shown();},keyed:true as const,children:(_active:unknown)=>view()});
+  const content=createComponent(Show,{get when(){return shown();},keyed:true as const,children:(active:unknown)=>active?view():null});
   insert(row,content as unknown as NodeMirror);
  });
  const first=row.children[0]!;

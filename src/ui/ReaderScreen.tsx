@@ -278,7 +278,7 @@ function ReaderScreenImpl(props:{
       {!imported() ? pill(() => "大声朗读", true, () => { handle()?.pause(); props.onSpeak(speechArticle()); }) : null}
     </View>;
      const view=props.pageMode?draw:readerHeaderView(draw);
-     return <Show when={showActions()}>{_visible=>view()}</Show>;
+     return <Show when={showActions()}>{visible=>visible()&&view()}</Show>;
     },
   };
   const titleHeader=createMemo<ScrollEntry[]>(()=>{
