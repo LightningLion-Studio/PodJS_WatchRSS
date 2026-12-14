@@ -1,4 +1,4 @@
-import { BiliDetailPreload } from './detail-preload.ts';
+import { BiliDetailPreload, type PlaybackRequested } from './detail-preload.ts';
 import type { BiliClient } from './client.ts';
 import type { BiliInteraction, BiliItem, BiliVideoDetail } from './types.ts';
 import type { BrowseStore } from './browse.ts';
@@ -28,6 +28,7 @@ export class BiliDetailController {
   private disposed = false;
   private userSelected = false;
   private preload?: BiliDetailPreload;
+  readonly playbackRequested: PlaybackRequested = (target, request) => this.preload?.adopt(target, request);
   constructor(private client: Client, private store: BrowseStore, private target: DetailTarget, private local: (target: DetailTarget) => Promise<BiliVideoDetail | undefined>, private changed: (state: DetailState) => void = () => {}, private network?: Pick<import('../network/recovery.ts').NetworkWork,'run'>) {
     if (client.resolvePlayback) this.preload = new BiliDetailPreload({ resolvePlayback: input => client.resolvePlayback!(input) });
   }

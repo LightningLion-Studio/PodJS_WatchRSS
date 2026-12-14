@@ -22,7 +22,11 @@ const hostExports = { ...await import('@pocketjs/framework/host') };
 mock.module('@pocketjs/framework/host', () => ({ ...hostExports, getOps: () => ({ measureText: (text: string) => { if (text.includes('界')) descriptionMeasures++; return text.length * 7; } }) }));
 const realWatch = await import('@podjs/framework/watch');
 mock.module('@podjs/framework/watch', () => ({ ...realWatch, getDisplayMetrics: () => ({ shape: 'round', logicalWidth: 233, logicalHeight: 233, physicalWidth: 466, physicalHeight: 466 }), kv: { get: () => undefined, set() {} } }));
-mock.module('@podjs/framework/services', () => ({ delay: () => ({ result: Promise.resolve(), cancel() {} }), hostOperation: () => ({ result: Promise.resolve(), cancel() {} }) }));
+let firePreload:(()=>void)|undefined;
+mock.module('@podjs/framework/services', () => ({ delay: (ms:number) => ({
+ result: ms===750 ? new Promise<void>(resolve=>{firePreload=resolve;}) : Promise.resolve(),
+ cancel() {if(ms===750)firePreload=undefined;}
+}), hostOperation: () => ({ result: Promise.resolve(), cancel() {} }) }));
 mock.module('../src/ui/ScrollEntries.tsx', () => ({ ScrollEntries: (props: any) => element({ get children() { return props.entries.map((entry: any) => entry.render()); } }) }));
 let rss: any;
 mock.module('../src/ui/ReaderBody.tsx', () => ({ReaderBody:(props:any)=>element({
@@ -162,4 +166,33 @@ test('collapsed detail measures its visible description once across part selecti
   expect(expanded).toBe(desc);
   find(desc).props.onPress();
   expect(nodes(find(desc)).some(node=>node.props.children==='▼')).toBe(true);
+});
+
+test('online quick play passes the scheduled part to the controller outside the route payload in both layouts',async()=>{
+ for(const originalContentEnabled of [true,false]){
+  let calls=0;
+  const playUrl={acceptQuality:[],acceptDescription:[],durl:[{url:'https://fixture.invalid/video',backupUrl:[]}]};
+  const root=createRoot(stop=>{
+   stops.push(stop);
+   return BiliScreen({
+    width:233,height:233,route:{name:'detail',aid:7,cid:19},settings:{originalContentEnabled},
+    client:{getSession:async()=>null,detail:async()=>({item:{aid:7,cid:19,title:'fixture'},pages:[{cid:19,page:1,part:'first'}]}),
+     resolvePlayback:async()=>{calls++;return playUrl;}} as never,
+    onNavigate:(route,observe)=>{
+     expect(route).toMatchObject({name:'player',aid:7,cid:19});
+     expect(route).not.toHaveProperty('observe');
+     calls++;observe?.({aid:7,cid:19},Promise.resolve(playUrl));
+    },onBack(){},
+   });
+  });
+  await flush();
+  expect(firePreload).toBeDefined();
+  if(originalContentEnabled)nodes(root).find(node=>node.props.accessibilityLabel==='播放')!.props.onPress();
+  else rss.onPlay();
+  await flush();
+  expect(calls).toBe(1);
+  firePreload!();await flush();
+  expect(calls).toBe(1);
+  stops.pop()!();firePreload=undefined;
+ }
 });

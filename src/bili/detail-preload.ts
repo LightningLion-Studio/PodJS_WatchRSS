@@ -5,6 +5,7 @@ import type { BiliClient } from './client.ts';
 import type { BiliPlayUrl } from './types.ts';
 
 type Target = { aid?: number; bvid?: string; cid: number };
+export type PlaybackRequested = (target: Target, request: Promise<BiliPlayUrl>) => void;
 export interface DetailPreloadClock {
   now(): number;
   schedule(callback: () => void, delay: number): () => void;
@@ -41,8 +42,19 @@ export class BiliDetailPreload {
     this.cache.delete(id);
     if (this.pending?.key === id) return this.pending.promise;
     if (id === this.selected) { this.cancelTimer?.(); this.cancelTimer = undefined; }
+    return this.track(id, () => this.client.resolvePlayback({ ...target, preferMp4: true }));
+  }
+  /** A tap may beat the 750 ms timer. Share the controller's request with
+   * that timer, keeping its retry if the foreground request fails early. */
+  adopt(target: Target, request: Promise<BiliPlayUrl>) {
+    if (this.disposed || !this.cancelTimer || key(target) !== this.selected) return;
+    this.checkNetwork();
+    if (this.pending) return;
+    void this.track(this.selected, () => request).catch(() => {});
+  }
+  private track(id: string, request: () => Promise<BiliPlayUrl>) {
     const generation = this.generation, networkEpoch=this.networkEpoch;
-    const promise = this.client.resolvePlayback({ ...target, preferMp4: true }).then(source => {
+    const promise = request().then(source => {
       this.checkNetwork();
       if(videoOptEnabled('recovery')&&networkEpoch!==this.networkEpoch)throw new Error('playback_network_changed');
       if (!this.disposed && generation === this.generation) {

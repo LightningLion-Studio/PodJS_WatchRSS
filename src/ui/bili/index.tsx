@@ -6,6 +6,7 @@ import {useModalInput} from '../modal-input.ts';
 import type {ModalInput,ModalInputRecovery} from '../service.ts';
 import {restoredSignal,booleanState,stringState} from '../route-activity.tsx';
 import { CommentScreen } from "./CommentScreen.tsx";
+import type { PlaybackRequested } from "../../bili/detail-preload.ts";
 import { BiliDetailController, type DetailState, type DetailTarget } from "../../bili/detail.ts";
 import { BiliFeedBrowser, BiliSearchHistory, favoritePager, historyPager, searchPager, type BrowseState } from "../../bili/browse.ts";
 import { BiliFavoriteFolders, favoriteFolderCount, favoriteFolderId, favoriteFolderTitle, type FavoriteFoldersState } from "../../bili/favorites.ts";
@@ -63,7 +64,7 @@ export interface BiliScreenProps {
   onShare?:ShareHandler;
   loadLocalDetail?: (target: DetailTarget) => Promise<import("../../bili/types.ts").BiliVideoDetail | undefined>;
   height: number; width?: number; route: BiliRoute; client: BiliClient; preset?: ReaderPreset; active?: boolean;
-  onNavigate: (route: BiliRoute) => void; onBack: () => void;
+  onNavigate: (route: BiliRoute, playbackRequested?: PlaybackRequested) => void; onBack: () => void;
   input?: BiliInput; inputRecovery?:ModalInputRecovery; onOpenUrl?: (url: string) => void; onError?: (message: string) => void;
   settings?: { showOriginalContent?: boolean; originalContentEnabled?: boolean; onOriginalContentChange?: (enabled: boolean) => void; showContinuePlaybackInBackground?: boolean; continuePlaybackInBackgroundEnabled?: boolean; onContinuePlaybackInBackgroundChange?: (enabled: boolean) => void; onSyncWatchRecords?: () => void; deleteEnabled?: boolean; onDeleteChannel?: () => void | Promise<void> };
   ref?: (value: BiliScreenRef) => void;
@@ -558,7 +559,7 @@ function DetailScreen(props: BiliScreenProps & { route: Extract<BiliRoute, { nam
       // Reuse a warm C07 source if one exists; otherwise the playback controller resolves remotely
       // and falls back to the cached offline preview (M3). Never start a fresh resolve here.
       const source = await own.warmPlayback()?.catch(() => undefined);
-      if (!disposed && controller === own && own.selectedCid() === actual) props.onNavigate({ name: "player", cid: actual, aid: data?.item.aid, bvid: data?.item.bvid, source, title: data?.item.title, cover: data?.item.cover, author: data?.item.owner?.name, description: data?.desc });
+      if (!disposed && controller === own && own.selectedCid() === actual) props.onNavigate({ name: "player", cid: actual, aid: data?.item.aid, bvid: data?.item.bvid, source, title: data?.item.title, cover: data?.item.cover, author: data?.item.owner?.name, description: data?.desc }, own.playbackRequested);
     } catch (error) { if (!disposed) fail(props, error); } finally { if (!disposed) setBusy(""); }
   }
   function share() {
@@ -689,7 +690,7 @@ function RssDetailScreen(props: BiliScreenProps & { route: Extract<BiliRoute, { 
       // Reuse a warm C07 source if one exists; otherwise the playback controller resolves remotely
       // and falls back to the cached offline preview (M3). Never start a fresh resolve here.
       const source = await own.warmPlayback()?.catch(() => undefined);
-      if (!disposed && controller === own && own.selectedCid() === actual) props.onNavigate({ name: "player", cid: actual, aid: data?.item.aid, bvid: data?.item.bvid, source, title: data?.item.title, cover: data?.item.cover, author: data?.item.owner?.name, description: data?.desc });
+      if (!disposed && controller === own && own.selectedCid() === actual) props.onNavigate({ name: "player", cid: actual, aid: data?.item.aid, bvid: data?.item.bvid, source, title: data?.item.title, cover: data?.item.cover, author: data?.item.owner?.name, description: data?.desc }, own.playbackRequested);
     } catch (error) { if (!disposed) fail(props, error); } finally { if (!disposed) setBusy(""); }
   }
   const preset = createMemo(() => props.preset ?? defaultReaderPreset());

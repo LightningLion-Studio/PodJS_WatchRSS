@@ -43,6 +43,7 @@ import { biliClient, biliPreviewCache, douyinClient, douyinPreload, douyinStock 
 import { resolveBiliPlaybackWithPreview, createBiliPlaybackRetry, douyinDetail } from "../../playback.ts";
 import { biliVideoTarget, douyinVideoTarget } from "../../reader/media.ts";
 import type { SettingsState } from "../../settings/index.ts";
+import type { PlaybackRequested } from "../../bili/detail-preload.ts";
 import type { BiliRoute } from "../bili/index.tsx";
 import type { DouyinPlayRequest, DouyinRoute } from "../douyin/index.tsx";
 import type { AppServices, Article, Channel } from "../service.ts";
@@ -249,7 +250,7 @@ export function createMediaRouteController(
     }
   }
 
-  const biliNavigate = async (route: BiliRoute,memory?:RouteEntry["memory"]) => {
+  const biliNavigate = async (route: BiliRoute, memory?: RouteEntry["memory"], playbackRequested?: PlaybackRequested) => {
     if(blockPlatform())return;
     if (route.name !== "player") {
       dependencies.setPage("bili", { biliRoute: route });
@@ -282,7 +283,13 @@ export function createMediaRouteController(
       };
       const trace=new VideoPlaybackTrace('bili'),apiStarted=Date.now();
       const {remote: source,source: initialSource} = await (dependencies.network?.()??directNetworkWork).run(()=>resolveBiliPlaybackWithPreview(
-        () => route.source&&(route.source.apiSource!=='watch'||biliClient.watchApiEnabled()) ? Promise.resolve(route.source) : biliClient.resolvePlayback({aid: Number(route.aid) || undefined,bvid: route.bvid,cid: Number(route.cid),preferMp4: true}),
+        () => {
+          if (route.source && (route.source.apiSource !== 'watch' || biliClient.watchApiEnabled())) return Promise.resolve(route.source);
+          const target = { aid: Number(route.aid) || undefined, bvid: route.bvid, cid: Number(route.cid) };
+          const request = biliClient.resolvePlayback({ ...target, preferMp4: true });
+          playbackRequested?.(target, request);
+          return request;
+        },
         localPreview,route.title ?? "哔哩哔哩",headers,
       ));
       trace.setBiliRoute(source.apiSource);trace.event('api',{apiMs:Date.now()-apiStarted,cacheHit:route.source?1:0});trace.event('candidate',{candidate:0});registerVideoResolution(initialSource.url??initialSource.videoUrl??'',trace);

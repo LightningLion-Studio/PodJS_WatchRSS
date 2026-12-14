@@ -110,3 +110,18 @@ test('saved RSS video link without CID recovers the cached page when detail look
   expect(f.entry.page).toBe('video'); expect(f.entry.playback?.url).toBe(local.path);
   expect(f.entry.videoTarget).toMatchObject({kind:'bili',cid:local.cid});
 });
+
+test('a fast detail tap reports only the remote request and keeps the normal offline preview fallback', async () => {
+  let calls=0, release!:(error:Error)=>void;
+  const pending=new Promise<never>((_,reject)=>{release=reject;});
+  resolveRemote=()=>{calls++;return pending;};lookup=async()=>local;
+  const f=fixture(), seen:unknown[]=[];
+  const open=f.controller.biliNavigate(route,undefined,(target,request)=>{seen.push(target,request);});
+  await flush();
+  expect(calls).toBe(1);
+  expect(seen[0]).toEqual({aid:7,bvid:route.bvid,cid:19});
+  expect(seen[1]).toBe(pending);
+  release(Error('offline'));await open;
+  expect(f.entry.playback).toMatchObject({url:local.path,headers:{}});
+  expect(calls).toBe(1);
+});

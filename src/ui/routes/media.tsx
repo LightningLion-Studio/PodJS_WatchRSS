@@ -13,6 +13,7 @@ import {
   douyinStock,
   loadLocalBiliDetail,
 } from "../../media-services.ts";
+import type { PlaybackRequested } from "../../bili/detail-preload.ts";
 import { BiliScreen, type BiliRoute } from "../bili/index.tsx";
 import {
   DouyinScreen,
@@ -63,7 +64,7 @@ interface MediaRoutesProps {
   ) => void;
   deleteBuiltin: (platform: "bili" | "douyin") => Promise<void>;
   share: ShareHandler;
-  openBili: (route: BiliRoute) => Promise<void>;
+  openBili: (route: BiliRoute, memory?: RouteEntry["memory"], playbackRequested?: PlaybackRequested) => Promise<void>;
   openDouyin: (route: DouyinRoute) => Promise<void>;
   playDouyin: (request: DouyinPlayRequest) => void;
   primeDouyinEntry?:(entry:RouteEntry,owner:unknown,items:import("../../douyin/types.ts").DouyinItem[],anchor:string|null,seq?:number)=>void;
@@ -137,9 +138,9 @@ export function MediaRoutes(props: MediaRoutesProps) {
             onDeleteChannel: () => props.deleteBuiltin("bili"),
             onSyncWatchRecords: () => props.openHttpExport("bili"),
           }}
-          onNavigate={(route) =>
+          onNavigate={(route, playbackRequested) =>
             void props
-              .openBili(route)
+              .openBili(route, undefined, playbackRequested)
               .catch((error) => props.setError(String(error)))
           }
           onBack={() => props.popPage()}
