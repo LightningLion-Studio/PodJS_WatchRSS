@@ -1,4 +1,4 @@
-import {RECENT_RECOMMENDATION_LIMIT,recentRecommendationIds,rememberRecommendationIds} from '../media/recommendation-history.ts';
+import {RECENT_RECOMMENDATION_LIMIT,recentRecommendationSet,updateRecommendationSet} from '../media/recommendation-history.ts';
 import {md5} from './portable.ts';
 import type {BiliItem,BiliSession} from './types.ts';
 import type {BrowseStore} from './browse.ts';
@@ -14,14 +14,18 @@ export function biliFeedScope(session:BiliSession|null|undefined):string {
 }
 export const feedCacheKey=(scope='anonymous')=>`watchrss.bili.feed-cache.v2:${encodeURIComponent(scope)}`;
 export const feedSeenKey=(scope='anonymous')=>`watchrss.bili.feed-seen.v1:${encodeURIComponent(scope)}`;
+const validId=(id:string)=>/^(aid:[1-9]\d*|bvid:\S+)$/.test(id);
 /** Oldest to newest insertion order; only displayed items advance recency. */
 export class BiliRecommendationHistory {
  constructor(private store:BrowseStore,private scope:string){}
- read():string[] {
-  const raw=this.store.get<unknown>(feedSeenKey(this.scope));
-  return recentRecommendationIds(raw,id=>/^(aid:[1-9]\d*|bvid:\S+)$/.test(id));
+ readSet():Set<string> {
+  return recentRecommendationSet(this.store.get<unknown>(feedSeenKey(this.scope)),validId);
  }
+ read():string[] {return [...this.readSet()];}
  remember(items:readonly BiliItem[]) {
-  this.store.set(feedSeenKey(this.scope),rememberRecommendationIds(this.read(),items.map(recommendationId).filter((id):id is string=>!!id)));
+  const key=feedSeenKey(this.scope),raw=this.store.get<unknown>(key);
+  const next=updateRecommendationSet(recentRecommendationSet(raw,validId),items.map(recommendationId).filter((id):id is string=>!!id));
+  if(Array.isArray(raw)&&raw.length===next.length&&next.every((id,i)=>id===raw[i]))return;
+  this.store.set(key,next);
  }
 }

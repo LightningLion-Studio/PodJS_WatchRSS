@@ -79,3 +79,36 @@ test('a real watch HTTP failure falls back to Web and shares the same displayed-
   const ids=watch||++webCalls===1?[1,2,3,4,5]:[6,7,8,9,10];return{status:failed?500:200,headers:{},body:new TextEncoder().encode(JSON.stringify({code:0,data:watch?{items:ids.map(aid=>({aid,cid:aid,item_type:'ugc'})),page_next:'{"pn":2}'}:{item:ids.map(aid=>({aid,goto:'av'}))}}))};
  }}});const b=new BiliFeedBrowser(c,s);await b.refresh();await b.refresh();expect(b.state.items.map(x=>x.aid)).toEqual([6,7,8,9,10]);expect(urls.map(x=>new URL(x).hostname)).toEqual(['app.bilibili.com','app.bilibili.com','api.bilibili.com','api.bilibili.com']);expect(new URL(urls.at(-1)!).searchParams.get('fresh_idx')).toBe('1');
 });
+
+test('a repeated cached prefix skips unchanged history writes but still repairs invalid storage',async()=>{
+ const key=feedSeenKey('anonymous');
+ let writes=0,reads=0;
+ class CountedStore extends Store {
+  override get<T=unknown>(k:string){if(k===key)reads++;return super.get<T>(k);}
+  override set<T>(k:string,v:T){if(k===key)writes++;super.set(k,v);}
+ }
+ const s=new CountedStore(),h=new BiliRecommendationHistory(s,'anonymous');
+ s.values.set(key,['aid:1','aid:2','aid:3']);s.set(feedCacheKey(),items(1,2,3));
+ const b=new BiliFeedBrowser({feed:async()=>page([])},s);
+ await b.refresh();
+ expect(b.state.items).toEqual(items(1,2,3));expect(writes).toBe(0);expect(reads).toBe(2);
+ h.remember(items(2));expect(writes).toBe(1);expect(h.read()).toEqual(['aid:1','aid:3','aid:2']);
+ s.values.set(key,['aid:1',null,'title:bad','aid:3','aid:2','aid:1']);
+ h.remember(items(2));expect(writes).toBe(2);expect(s.values.get(key)).toEqual(['aid:1','aid:3','aid:2']);
+ h.remember([]);expect(writes).toBe(2);
+});
+
+test('a late page sees history changed by another browser while awaiting the server',async()=>{
+ const s=new Store(),h=new BiliRecommendationHistory(s,'anonymous'),late=deferred<BiliFeedPage>();
+ let calls=0;const b=new BiliFeedBrowser({feed:async()=>++calls===1?page([1],'watch','next'):late.promise},s);
+ const work=b.refresh();await Promise.resolve();h.remember(items(8,9));late.resolve(page([9,2],'watch'));await work;
+ expect(b.state.items).toEqual(items(1,2));expect(h.read()).toEqual(['aid:8','aid:9','aid:1','aid:2']);
+});
+
+test('an oversized record deduplicates before truncation without promoting the oldest ID',()=>{
+ const s=new Store(),h=new BiliRecommendationHistory(s,'legacy');
+ const ids=Array.from({length:514},(_,i)=>'aid:'+(i+1));
+ s.set(feedSeenKey('legacy'),[...ids,'aid:1','aid:3',{},'bad']);
+ expect(h.read()).toEqual(ids.slice(2));
+ h.remember(items(2));expect(s.values.get(feedSeenKey('legacy'))).toEqual([...ids.slice(3),'aid:2']);
+});

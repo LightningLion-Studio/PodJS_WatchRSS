@@ -5,9 +5,9 @@ import {PlaybackCache,playbackPayloadBytes} from './cache-budget.ts';
 import {decodeDiagnostic,douyinRequestDiagnostic,douyinRetryAfter} from './request-diagnostics.ts';
 import {douyinBench} from './bench.ts';
 import {douyinMediaExpiry} from './media-expiry.ts';
-import {rememberRecommendationIds} from '../media/recommendation-history.ts';
+import {updateRecommendationSet} from '../media/recommendation-history.ts';
 import {douyinRequestProfile,resolveDouyinRequestConfig,DOUYIN_USER_AGENT,DOUYIN_REFERER,type DouyinRequestConfig} from './request-config.ts';
-import {douyinFeedSeenKey,readDouyinSeenIds,filterDouyinRecommendations} from './recommendations.ts';
+import {douyinFeedSeenKey,readDouyinSeenIds,readDouyinSeenRecord,selectUnseenDouyinPage} from './recommendations.ts';
 import {Douyin403Policy,verifyDouyinLoginCookie,DOUYIN_AUTH403_COOLDOWN_KEY,type DouyinApiCategory,type Douyin403Decision,type Douyin403Metric} from './auth403.ts';
 import {boundedVideoPageSize} from '../media/traffic-policy.ts';
 import {decodableDouyinItem,videoOptEnabled,VideoPlaybackTrace,registerVideoResolution} from '../media/video-opt.ts';
@@ -401,10 +401,10 @@ export class DouyinClient {
       return await this.enqueueCookie(async():Promise<DouyinResult<DouyinFeedPage>>=>{
         stage('storage_enter');
         if(input.background&&!input.background.isCurrent()||!cookie||!this.currentAuth(generation))return fail('CANCELLED',formatDouyinError('CANCELLED'));
-        const previous=await readDouyinSeenIds(storage,key);
+        const {ids}=await readDouyinSeenRecord(storage,key);
         stage('seen_read');
         if(!this.currentAuth(generation))return fail('CANCELLED',formatDouyinError('CANCELLED'));
-        const filtered=filterDouyinRecommendations(parsed.items,previous);
+        const filtered=selectUnseenDouyinPage(parsed.items,ids);
         // Empty/duplicate pages keep the server continuation; the queue bounds refill work.
         const data={...parsed,items:filtered.items};
         // Queue the durable write before returning; logout/account replacement
@@ -521,8 +521,11 @@ export class DouyinClient {
       const cookie=await this.readCookie();
       if(cookie)await this.enqueueCookie(async()=>{
         if(!this.currentAuth(generation))return;
-        const store=this.options.historyStorage??this.options.secureStorage,key=douyinFeedSeenKey(cookie),previous=await readDouyinSeenIds(store,key);
-        if(this.currentAuth(generation))await store.set(key,JSON.stringify(rememberRecommendationIds(previous,[item.awemeId])));
+        const store=this.options.historyStorage??this.options.secureStorage,key=douyinFeedSeenKey(cookie);
+        const {raw,ids}=await readDouyinSeenRecord(store,key);
+        if(!this.currentAuth(generation))return;
+        const next=JSON.stringify(updateRecommendationSet(ids,[item.awemeId]));
+        if(next!==raw)await store.set(key,next);
       });
     })();return remember;
   }

@@ -98,8 +98,11 @@ export class BiliFeedBrowser {
         let page:import('./types.ts').BiliFeedPage;
         try{page=await this.client.feed(Object.keys(params).length?params:undefined);}catch(error){if(!attempt)throw error;break;}
         if(!valid())return;
-        const seen=new Set(history.read());
-        for(const item of page.items){const id=recommendationId(item);if(id&&(seen.has(id)||batch.has(id))){filtered++;continue;}if(id)batch.add(id);fresh.push(item);}
+        if(page.items.length){
+          // Another browser may have displayed items while this page was in flight.
+          const seen=history.readSet();
+          for(const item of page.items){const id=recommendationId(item);if(id&&(seen.has(id)||batch.has(id))){filtered++;continue;}if(id)batch.add(id);fresh.push(item);}
+        }
         if(page.source==='watch'){
           const next=page.nextPage;
           canLoadMore=!!next&&next!==params.page_next;

@@ -154,3 +154,21 @@ test('cancelling an active verification releases its foreground download',async(
  if(!('result' in op))throw Error('fixture operation');
  await until(()=>started);op.cancel();expect(cancelled).toBe(true);expect(await op.result).toBe('unknown');
 });
+
+test('presenting the same clip suppresses only byte-identical seen history writes',async()=>{
+ let writes=0;
+ const f=fixture(),key=douyinFeedSeenKey((await f.client.readCookie())!);
+ const set=f.secure.set;
+ f.secure.set=async(k,v)=>{if(k===key)writes++;await set(k,v);};
+ f.replies.push(page(['7','8']));
+ const result=await f.client.fetchFeedPage();if(!result.ok)throw Error('feed');
+ const [a,b]=result.data.items;
+ await f.client.recordPresented(a!);await f.client.recordPresented(a!);
+ expect(writes).toBe(1);
+ await f.client.recordPresented(b!);await f.client.recordPresented(a!);
+ expect(writes).toBe(3);expect(f.values.get(key)).toBe('["8","7"]');
+ f.values.set(key,'["8",null,"7","8"]');await f.client.recordPresented(a!);
+ expect(writes).toBe(4);expect(f.values.get(key)).toBe('["8","7"]');
+ f.values.set(key,' [ "8", "7" ]');await f.client.recordPresented(a!);
+ expect(writes).toBe(5);expect(f.values.get(key)).toBe('["8","7"]');
+});
