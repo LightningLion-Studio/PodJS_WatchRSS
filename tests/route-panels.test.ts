@@ -9,7 +9,7 @@ test("each Page opens the panel containing its Show condition", async () => {
   const pageType = (await source("types.ts")).match(/export type Page\s*=([^;]+);/)![1]!;
   const pages = Array.from(pageType.matchAll(/["']([^"']+)["']/g), match => match[1]!);
   const owners = new Map<string, string>();
-  for (const panel of ["home", "rss", "saved", "media", "settings", "notes", "info", "phone", "reader"]) {
+  for (const panel of ["home", "rss", "saved", "media", "settings", "notes", "info", "phone", "reader"] as const) {
     const screens = await source(panel + ".tsx");
     const matches = new Set<string>();
     for (const [condition] of screens.matchAll(/<Show\s+when=\{[^}]+}/g)) {
