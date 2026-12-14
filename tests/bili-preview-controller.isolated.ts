@@ -3,6 +3,7 @@ import { plugin } from 'bun';
 import { createRequire } from 'node:module';
 import { createComponent, createMemo, createRenderEffect, createRoot, mergeProps } from 'solid-js';
 import type { RouteEntry } from '../src/ui/routes/types.ts';
+import type { BiliScreenProps } from '../src/ui/bili/index.tsx';
 const require = createRequire(import.meta.url), { transformSync } = require('@babel/core');
 plugin({ name: 'bili-preview-routes', setup(builder) {
   builder.onLoad({ filter: /\/ui\/routes\/media\.tsx$/ }, async args => ({ contents: transformSync(await Bun.file(args.path).text(), {
@@ -15,7 +16,8 @@ plugin({ name: 'bili-preview-routes', setup(builder) {
 mock.module('@pocketjs/framework/renderer', () => ({ createComponent, mergeProps, memo: createMemo, effect: createRenderEffect }));
 let player: any;
 mock.module('../src/ui/VideoPlayerScreen.tsx', () => ({ VideoPlayerScreen: (props: any) => { player = props; return null; } }));
-mock.module('../src/ui/bili/index.tsx', () => ({ BiliScreen: () => null }));
+let biliProps: BiliScreenProps | undefined;
+mock.module('../src/ui/bili/index.tsx', () => ({ BiliScreen: (props: BiliScreenProps) => { biliProps=props; return null; } }));
 mock.module('../src/ui/douyin/index.tsx', () => ({ DouyinScreen: () => null }));
 mock.module('../src/ui/PlatformNotice.tsx', () => ({ PendingDisclosure: () => null }));
 const values = new Map<string, any>();
@@ -33,7 +35,7 @@ mock.module('../src/media-services.ts', () => ({
 const { createMediaRouteController } = await import('../src/ui/routes/media-controller.ts');
 const { MediaRoutes } = await import('../src/ui/routes/media.tsx');
 const stops: (() => void)[] = [];
-afterEach(() => { stops.splice(0).forEach(stop => stop()); values.clear(); });
+afterEach(() => { stops.splice(0).forEach(stop => stop()); values.clear(); biliProps=undefined; });
 function fixture() {
   let entry: RouteEntry = { page: 'home' }, source: any;
   const errors: string[] = [];
@@ -116,12 +118,20 @@ test('a fast detail tap reports only the remote request and keeps the normal off
   const pending=new Promise<never>((_,reject)=>{release=reject;});
   resolveRemote=()=>{calls++;return pending;};lookup=async()=>local;
   const f=fixture(), seen:unknown[]=[];
-  const open=f.controller.biliNavigate(route,undefined,(target,request)=>{seen.push(target,request);});
+  await f.controller.biliNavigate({name:'detail',aid:7,bvid:route.bvid,cid:19});
+  createRoot(stop=>{
+    stops.push(stop);
+    return MediaRoutes({entry:f.entry,page:()=> 'bili',active:()=>true,preset:()=>undefined,
+      openBili:f.controller.biliNavigate,setError:(message:string)=>f.errors.push(message),
+    } as never);
+  });
+  expect(biliProps?.route.name).toBe('detail');
+  biliProps!.onNavigate(route,(target,request)=>{seen.push(target,request);});
   await flush();
   expect(calls).toBe(1);
   expect(seen[0]).toEqual({aid:7,bvid:route.bvid,cid:19});
   expect(seen[1]).toBe(pending);
-  release(Error('offline'));await open;
+  release(Error('offline'));await flush();
   expect(f.entry.playback).toMatchObject({url:local.path,headers:{}});
   expect(calls).toBe(1);
 });
