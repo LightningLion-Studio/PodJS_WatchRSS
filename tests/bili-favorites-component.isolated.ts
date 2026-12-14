@@ -14,7 +14,8 @@ type Node = { props: any };
 const element = (props: any): Node => ({ props });
 mock.module('@pocketjs/framework/renderer', () => ({ createComponent, mergeProps, memo: createMemo, effect: createRenderEffect }));
 mock.module('@pocketjs/framework/components', () => ({ FocusScope: element, View: element, Text: element, Image: element }));
-mock.module('@pocketjs/framework/host', () => ({ getOps: () => ({ measureText: (text: string) => Array.from(text).length * 12 }) }));
+const hostExports = { ...await import('@pocketjs/framework/host') };
+mock.module('@pocketjs/framework/host', () => ({ ...hostExports, getOps: () => ({ measureText: (text: string) => Array.from(text).length * 12 }) }));
 const memory = new Map<string, unknown>();
 const realWatch = await import('@podjs/framework/watch');
 mock.module('@podjs/framework/watch', () => ({ ...realWatch, getDisplayMetrics: () => ({ shape: 'round', logicalWidth: 233, logicalHeight: 233, physicalWidth: 466, physicalHeight: 466 }),
