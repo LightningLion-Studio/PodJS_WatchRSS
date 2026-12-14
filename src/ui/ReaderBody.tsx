@@ -1,3 +1,4 @@
+import {takeFirstText} from '../reader/first-text';
 import {progressiveReaderAllowed,refreshWatchClientFeatures} from '../cloud/client-features-host';
 import {debugGate} from '../debug/gate';
 import {readerTextLineOptions,requiresReaderSystemText} from '../reader/system-text';
@@ -115,7 +116,7 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
 }) {
   const progressivePage=props.progressiveReader===true&&props.pageMode===true;
   const useRing=progressivePage&&!(debugGate.allowed&&kv.get<boolean>("watchrss.reader.disable-native-ring")===true);
-  const textCache=props.pageMode?createSystemTextCache({maxEntries:48,maxBytes:6*1024*1024}):createSystemTextCache();
+  const textCache=props.pageMode?createSystemTextCache({maxEntries:48,maxBytes:6*1024*1024}):takeFirstText(props.blocks)??createSystemTextCache();
   const fontGeometry=createFontGeometryRevision([0,1,2,3,7,8,10,33,34,35,36,37]);
   const textEnvironment=createMemo(()=>{
     // Re-read host facts when the reader configuration changes.

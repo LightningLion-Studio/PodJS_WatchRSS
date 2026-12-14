@@ -171,3 +171,17 @@ test('reopening prepares the retained article without another parse, and never s
   prep.clear();
  }finally{f.sql.close();}
 });
+test('a saved position can reuse parsed content without warming the top of the document',async()=>{
+ const f=await feed();
+ try{
+  f.sql.run("UPDATE articles SET reading_progress=0.7 WHERE id=1");
+  f.sql.run("INSERT INTO article_reading_state(article_id,progress,changed_at,position_bytes,position_hash,state_json) VALUES(2,0.4,0,0,'',NULL)");
+  const prep=new ArticlePreparation(f.db,()=>true,idle,async raw=>parseContent(raw));
+  let shapes=0;
+  for(const id of [1,2]){
+   prep.prepare(channel,[item(id)],()=>{shapes++;return undefined;});await turn();
+   expect(await prep.take('90',String(id),body(id))).toEqual(parseContent(body(id)));
+  }
+  expect(shapes).toBe(0);prep.clear();
+ }finally{f.sql.close();}
+});

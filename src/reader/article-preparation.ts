@@ -15,7 +15,7 @@ class ParseSignal implements ContentSignal {
  cancel(){this.aborted=true;this.listener?.();this.listener=undefined;}
 }
 type FinishLayout=(promote:boolean)=>void;
-type PrepareLayout=(blocks:readonly ContentBlock[])=>FinishLayout|undefined;
+export type PrepareLayout=(blocks:readonly ContentBlock[])=>FinishLayout|undefined;
 type Entry={layout?:FinishLayout;raw:string}&(
  {signal:ParseSignal;blocks:Promise<ContentBlock[]|undefined>}|{retained:readonly ContentBlock[]}
 );
@@ -52,14 +52,17 @@ export class ArticlePreparation {
    session.idle=this.idle();await session.idle.result;session.idle=undefined;
   };
   await idle();if(!valid())return;
-  const rows=await this.db.query(`SELECT a.id,a.content FROM articles a JOIN channels c ON c.id=a.channel_id
+  const rows=await this.db.query(`SELECT a.id,a.content,COALESCE(r.progress,a.reading_progress,0) AS progress
+   FROM articles a JOIN channels c ON c.id=a.channel_id
+   LEFT JOIN article_reading_state r ON r.article_id=a.id
    WHERE c.id=? AND c.url=? AND a.id IN (${ids.map(()=>'?').join(',')})
     AND length(CAST(a.content AS BLOB)) BETWEEN 1 AND 32768
-    AND NOT EXISTS(SELECT 1 FROM article_register_state r WHERE r.item_id=a.id AND r.body_pending=1)`,
+    AND NOT EXISTS(SELECT 1 FROM article_register_state b WHERE b.item_id=a.id AND b.body_pending=1)`,
    [Number(channel.id),channel.url,...ids],'reader.prepareLocal');
   for(const id of ids){
    if(this.session!==session)return;
-   const raw=rows.find(row=>Number(row.id)===id)?.content;
+   const row=rows.find(row=>Number(row.id)===id),raw=row?.content;
+   const shape=id===ids[0]&&Number(row?.progress??0)===0?prepareLayout:undefined;
    if(typeof raw!=='string'||!raw.trim()||importedTextFileName(raw))continue;
    await idle();if(!valid())return;
    const key=String(id);
@@ -67,9 +70,9 @@ export class ArticlePreparation {
    // Use that array for shaping only. Foreground rechecks all media fields.
    if(previous?.id===key&&previous.channelId===channel.id&&previous.rawContent===raw&&
       previous.contentBlocks&&!previous.readerBodyState&&!previous.importedText){
-    if(id===ids[0]&&prepareLayout){
+    if(shape){
      try{
-      const layout=prepareLayout(previous.contentBlocks);
+      const layout=shape(previous.contentBlocks);
       if(layout)session.entries.set(key,{raw,retained:previous.contentBlocks,layout});
      }catch{/* Foreground will shape normally. */}
     }
@@ -80,10 +83,10 @@ export class ArticlePreparation {
    session.entries.set(key,{raw,signal,blocks});
    const result=await blocks;
    if(!result||result.length>256){session.entries.delete(key);continue;}
-   if(id===ids[0]&&prepareLayout&&session.entries.has(key)){
+   if(shape&&session.entries.has(key)){
     await idle();if(!valid())return;
     const entry=session.entries.get(key);
-    if(entry)try{entry.layout=prepareLayout(result);}catch{/* Keep the parsed content. */}
+    if(entry)try{entry.layout=shape(result);}catch{/* Keep the parsed content. */}
    }
   }
  }

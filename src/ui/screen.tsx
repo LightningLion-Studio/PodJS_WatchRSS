@@ -1,3 +1,6 @@
+import {prepareReaderFirstBatch} from '../reader/platform-layout';
+import {prepareFirstText} from '../reader/first-text';
+import {createSystemTextCache,prefetchSystemTextLines} from '@podjs/framework/text';
 import {coalescedRead} from "../core/coalesced-read";
 import {yieldIdleFrame,requestFramePreparation,cancelFramePreparation} from '@podjs/framework/text-layout';
 import {onMemoryTrim,memoryPressureLevel} from '@podjs/framework/memory';
@@ -111,6 +114,7 @@ import {
   mediaVolume,
   hostOperation,
   delay,
+  textLayout,
 } from "@podjs/framework/services";
 import { layoutText } from "../reader/index.ts";
 import type { AppServices, Article, Channel, ArticleQuery } from "./service.ts";
@@ -231,9 +235,16 @@ export default function WatchRSS(props: {
   const [systemShareCount, setSystemShareCount] = createSignal(0);
   const routeServices: AppServices = Object.assign(Object.create(props.services), {
     prepareArticleContents: props.services.prepareArticleContents
-      ? (channel:Channel,visible:readonly Article[])=>props.services.prepareArticleContents!(channel,visible,{
-        width:width-28,pixelScale:metrics.physicalWidth/metrics.logicalWidth,preset:readerPreset(),previous:untrack(article),
-      })
+      ? (channel:Channel,visible:readonly Article[])=>{
+        const bodyWidth=width-28,scale=metrics.physicalWidth/metrics.logicalWidth,preset=readerPreset();
+        const shape=!teenMode()&&!settings().readerPageMode&&hasCapability('text.layout');
+        const raster=shape&&hasCapability('text.raster');
+        return props.services.prepareArticleContents!(channel,visible,shape?blocks=>
+          prepareReaderFirstBatch(blocks,bodyWidth,scale,preset,args=>textLayout.layoutBatch(args),
+            raster?layouts=>prepareFirstText(blocks,layouts,bodyWidth,scale,preset,{
+              create:createSystemTextCache,prefetch:prefetchSystemTextLines,timeout:delay,
+            }):undefined):undefined,untrack(article));
+      }
       : undefined,
     input: async (...args: Parameters<AppServices["input"]>) => {
       setNativeInputCount(count => count + 1);

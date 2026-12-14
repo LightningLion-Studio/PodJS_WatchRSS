@@ -92,9 +92,8 @@ export interface AppServices {
   createSummary(id:string,preset:()=>number,changed:(state:import("../llm/summary.ts").SummaryState)=>void,network?:import("../network/recovery.ts").NetworkWork):import("../llm/summary.ts").SummarySession;
   listChannels(): Promise<Channel[]>;
   setOriginalUpdatesPaused(channelId:string,paused:boolean):void;
-  prepareArticleContents?(channel:Channel,visible:readonly Article[],layout?:{
-    width:number;pixelScale:number;preset:import('../reader/preset').ReaderPreset;previous?:Article|null;
-  }):()=>void;
+  prepareArticleContents?(channel:Channel,visible:readonly Article[],
+    prepareLayout?:import('../reader/article-preparation').PrepareLayout,previous?:Article|null):()=>void;
   requestOriginalContents(channelId:string,articleIds:string[]):Promise<void>;
   subscribeChannel(listener:(event:{id:string;kind:"refresh"|"original"|"error"|"library"|"notes";message?:string;origin?:"local"|"remote"})=>void):()=>void;
   getChannelPlaybackSettings(id:string):Promise<{hasPlayableMedia:boolean;continuePlaybackInBackground:boolean}>;

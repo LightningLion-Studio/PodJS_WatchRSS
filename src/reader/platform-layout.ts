@@ -42,7 +42,8 @@ function sameRequest(a:ParagraphRequest,b:ParagraphRequest){
   return keys.length===Object.keys(b).length&&keys.every(key=>Object.prototype.hasOwnProperty.call(b,key)&&Object.is(a[key],b[key]));
 }
 export function prepareReaderFirstBatch(blocks:readonly ContentBlock[],width:number,pixelScale:number,preset:ReaderPreset,
-  request:(args:readonly ParagraphRequest[])=>ParagraphBatchOperation){
+  request:(args:readonly ParagraphRequest[])=>ParagraphBatchOperation,
+  prefetch?:(layouts:NativeBlockLayouts)=>((promote:boolean)=>void)|undefined){
   if(blocks.length>256)return;
   const first:TextBlock[]=[];
   let units=0;
@@ -58,6 +59,7 @@ export function prepareReaderFirstBatch(blocks:readonly ContentBlock[],width:num
   const resolve=readerFontResolver({});
   const args=first.map(block=>paragraphArgs(block,width,preset.body.fontSizeSp,pixelScale,preset,resolve,'compose').args);
   let active=true,ready:PreparedBatch|undefined,operation:ParagraphBatchOperation;
+  let finishText:((promote:boolean)=>void)|undefined;
   try{operation=request(args);}catch{return;}
   void operation.result.then(({results})=>{
     if(!active||!Array.isArray(results)||results.length!==args.length)return;
@@ -67,12 +69,14 @@ export function prepareReaderFirstBatch(blocks:readonly ContentBlock[],width:num
       return readParagraphLines(args[i]!.text,args[i]!,value.lines,pixelScale);
     });
     ready={blocks:first,args,pixelScale,lines};
+    if(prefetch)finishText=prefetch(new Map(first.map((block,i)=>[block,lines[i]!] as const)));
   }).catch(()=>{/* A normal foreground request will retry. */});
   return (promote:boolean)=>{
     if(!active)return;
     active=false;
     if(!ready){try{operation.cancel();}catch{/* best effort */}}
     else if(promote)preparedBatches.set(blocks,ready);
+    finishText?.(promote);
   };
 }
 
