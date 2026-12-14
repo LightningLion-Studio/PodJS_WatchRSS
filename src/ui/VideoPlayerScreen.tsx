@@ -261,6 +261,8 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   let crownPosition = 0;
   let crownGuard: CrownVolumeGuardState = { lastEventMs: Number.NEGATIVE_INFINITY };
   let preparedLoop:boolean|undefined;
+  let interruptedSelection = -1;
+  let lastSelectionAt = Number.NEGATIVE_INFINITY;
   const advanceGeneration = () => {
     preparedLoop=undefined;
     volumeDirty = observedAudio = undefined;
@@ -602,6 +604,9 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     if(props.onReload&&!usingSessions())retiredNativeGeneration=Math.max(retiredNativeGeneration,state()?.sourceGeneration??-1);
     resetViewing(props.source);
     const previous=latestState,sameSource=preparedSource===props.source,fromDetail=detailReload?.source===props.source;
+    // If another swipe already interrupted startup, keep both speculative
+    // decoders off the foreground path. Readiness or a drag still warms them.
+    const waitForSelection = !sameSource && interruptedSelection === generation;
     const source=resourceAttempt?{...props.source,resumePositionMs:resourceAttempt.positionMs}
       :props.onReload&&reloadResume!==undefined?{...props.source,resumePositionMs:reloadResume,bypassCache:fromDetail||props.source.bypassCache===false?props.source.bypassCache:true}
       :sameSource&&videoSessionOwner!==sessionOwner&&previous?{...props.source,resumePositionMs:previous.positionMs}
@@ -613,7 +618,8 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     const resumePosition=source.resumePositionMs??0;
     const startAtCheckpoint=!resourceAttempt&&(source.platform==='bili'||source.platform==='douyin')&&
       Number.isSafeInteger(resumePosition)&&resumePosition>0;
-    const op=media.prepare({...source,...(startAtCheckpoint?{initialPositionMs:resumePosition}:{}),startupSeq,clientGeneration:ownGeneration,...(source.platform==='douyin'?{maxVideoShortEdge:DOUYIN_MAX_SHORT_EDGE}:{}),...(!usingSessions()&&douyinPlayback()?{cacheOnlyAdmissionRetry:true}:{}),...(resourceAttempt?{cacheOnlyPrepare:true,bypassCache:false}:freshPrepare&&!fromDetail?{bypassCache:true}:{}),...(pendingBenchmark?{benchmark:pendingBenchmark}:{}),loop:loopMode()==="single",bounds:{...restingBounds(),visible:props.active},autoplay:prepareAutoplay} as VideoPrepare);freshPrepare=false;prepareOp=op;void Promise.resolve().then(()=>{if(!disposed&&ownGeneration===generation&&!resourceAttempt&&!fromDetail)warmEarly();});
+    const op=media.prepare({...source,...(startAtCheckpoint?{initialPositionMs:resumePosition}:{}),startupSeq,clientGeneration:ownGeneration,...(source.platform==='douyin'?{maxVideoShortEdge:DOUYIN_MAX_SHORT_EDGE}:{}),...(!usingSessions()&&douyinPlayback()?{cacheOnlyAdmissionRetry:true}:{}),...(resourceAttempt?{cacheOnlyPrepare:true,bypassCache:false}:freshPrepare&&!fromDetail?{bypassCache:true}:{}),...(pendingBenchmark?{benchmark:pendingBenchmark}:{}),loop:loopMode()==="single",bounds:{...restingBounds(),visible:props.active},autoplay:prepareAutoplay} as VideoPrepare);freshPrepare=false;prepareOp=op;
+    if(!waitForSelection)void Promise.resolve().then(()=>{if(!disposed&&ownGeneration===generation&&!resourceAttempt&&!fromDetail)warmEarly();});
     if(resourceAttempt||props.onReload||Number.isFinite(source.recoveryDeadlineMs)&&!recoveredSources.has(props.source))
       armLiveFrameDeadline(source,ownGeneration,resourceAttempt);
     if (handoff()) setHandoff(false);
@@ -1112,6 +1118,11 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
       const authorized=selectedDelta===1?(sessionPool?.preparingSourceFor(selectedKey)??(direction==='up'?forwardTarget:backwardTarget)):undefined;
       const decoded=selectedDelta===1&&usingSessions()?sessionPool!.sourceFor(selectedKey)??(dragTarget&&sessionPool!.hasStandby(dragTarget.key)?dragTarget:undefined):undefined;
       const ownGeneration=advanceGeneration();neighborRevision++;dragRevision++;
+      // Outside a rapid burst the early prewarm is useful even while the
+      // previous clip is buffering. Ignore clock rollbacks and first swipes.
+      const selectedAt=Date.now(),gap=selectedAt-lastSelectionAt;
+      lastSelectionAt=selectedAt;
+      if(gap>=0&&gap<850&&!decoded&&!ready()&&!firstFrame())interruptedSelection=ownGeneration;
       if(pendingBenchmark)benchmark.mark('startup_stage',pendingBenchmark.seq,{startup_stage:'candidate_start',generation:ownGeneration});
       prepareOp?.cancel();pollTimer?.cancel();recoveryDeadline.cancel();
       forwardTarget=undefined;backwardTarget=undefined;forwardWarm=undefined;backwardWarm=undefined;forwardResolved=false;

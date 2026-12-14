@@ -688,6 +688,51 @@ test('DYLOSS a new swipe interrupts boundary settling without losing either dire
  }finally{(globalThis as any).pod=original;}
 });
 
+for(const [reverse,gap] of [[false,620],[true,620],[false,1000],[false,-1]] as const)
+test(`interrupted cold selections schedule speculative work by cadence, reverse=${reverse}, gap=${gap}`,async()=>{
+ const realNow=Date.now;let now=3000;Date.now=()=>now;
+ sessionsCapable=true;decoderLimit=3;initial='available';gestures.length=0;sessionCalls.length=0;sessionStates.clear();ticks=[];
+ const source=(id:number)=>({platform:'douyin' as const,immersive:true,awemeId:String(id),url:'managed/'+id,title:String(id)});
+ let selected=10,finish!:()=>void;
+ const neighbour=(direction:'next'|'previous',distance=1)=>selected+(direction==='next'?distance:-distance);
+ replacementPrepareGate=new Promise<void>(resolve=>{finish=resolve;});
+ try{
+  createRoot(stop=>{
+   stops.push(stop);
+   const [value,set]=createSignal(source(selected));
+   return VideoPlayerScreen({get source(){return value();},width:233,height:233,active:true,offset:0,round:true,
+    onPrevious:()=>{},onNext:()=>{},canSelectTarget:()=>true,
+    onAdjacentKey:(direction,distance)=>String(neighbour(direction,distance)),
+    onPrepareAdjacent:async(direction,distance)=>{const id=neighbour(direction,distance);return {key:String(id),source:source(id)};},
+    onSelectTarget:(direction,distance)=>{selected=neighbour(direction,distance);set(source(selected));},
+   });
+  });
+  const prepared=(warm:boolean)=>sessionCalls.filter(c=>c.method==='prepare'&&!!c.prewarm===warm).map(c=>c.awemeId);
+  const fling=async(sign=-1)=>{
+   const g=gestures[0];g.onPanStart({dy:sign*12});g.onPanMove({dy:sign*120});g.onPanEnd({vy:sign*2400});await flush();await flush();
+  };
+  await flush();await flush();
+  expect(prepared(true)).toContain('11');
+  await fling();expect(selected).toBe(12);
+  expect(prepared(true)).toContain('13');
+  now+=gap;
+  await fling();expect(selected).toBe(14);
+  expect(prepared(false)).toEqual(['10','12','14']);
+  const deferred=gap===620;
+  if(deferred)expect(prepared(true)).not.toContain('15');
+  else expect(prepared(true)).toContain('15');
+  if(reverse){
+   await fling(1);expect(selected).toBe(12);
+   expect(prepared(false)).toEqual(['10','12','14','12']);
+  }
+  const count=prepared(true).length;
+  finish();await flush();await flush();
+  const resumed=prepared(true).slice(count);
+  expect(resumed.filter(key=>key===String(selected+1))).toHaveLength(deferred?1:0);
+  if(reverse)expect(resumed).not.toContain('15');
+ }finally{Date.now=realNow;replacementPrepareGate=undefined;}
+});
+
 test('DYSWAP release publishes the decoded neighbour in the immediate-selection path',async()=>{
  sessionsCapable=true;decoderLimit=3;initial='available';gestures.length=0;sessionCalls.length=0;sessionStates.clear();ticks=[];
  const source=(id:string)=>({platform:'douyin' as const,immersive:true,awemeId:id,url:'managed/'+id,title:id});
