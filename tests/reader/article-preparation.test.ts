@@ -126,3 +126,48 @@ test('single-snapshot open includes only small, published direct bodies with no 
   expect(attempts).toBe(2);
  }finally{f.sql.close();}
 });
+test('only the first visible parse prepares layout, with one handoff or cancellation per session',async()=>{
+ const f=await feed(),tasks:boolean[][]=[];
+ try{
+  const prep=new ArticlePreparation(f.db,()=>true,idle,async raw=>parseContent(raw));
+  const layout=(blocks:readonly ContentBlock[])=>{
+   expect(blocks).toEqual(parseContent(body(3)));
+   const events:boolean[]=[];tasks.push(events);
+   return (promote:boolean)=>{events.push(promote);};
+  };
+  const stop=prep.prepare(channel,[item(3),item(2)],layout);
+  await turn();expect(tasks).toEqual([[]]);
+  expect(prep.take('90','3','changed')).toBeUndefined();
+  expect(await prep.take('90','2',body(2))).toEqual(parseContent(body(2)));
+  expect(tasks).toEqual([[]]);stop();stop();expect(tasks).toEqual([[false]]);
+  const done=prep.prepare(channel,[item(3),item(2)],layout);
+  await turn();expect(await prep.take('90','3',body(3))).toEqual(parseContent(body(3)));
+  done();expect(tasks).toEqual([[false],[true]]);
+  prep.prepare(channel,[item(3)],()=>{throw new Error('no platform shaping');});
+  await turn();expect(await prep.take('90','3',body(3))).toEqual(parseContent(body(3)));
+  prep.clear();
+ }finally{f.sql.close();}
+});
+test('reopening prepares the retained article without another parse, and never supplies it as new media',async()=>{
+ const f=await feed(),retained=appendArticleMedia(parseContent(body(3)),{videoUrl:'https://feed.test/media'});
+ const previous={...item(3),contentBlocks:retained,rawContent:body(3)};
+ const finishes:boolean[]=[];let parses=0,shapes=0;
+ const layout=(blocks:readonly ContentBlock[])=>{
+  expect(blocks).toBe(retained);shapes++;
+  return (promote:boolean)=>{finishes.push(promote);};
+ };
+ try{
+  const prep=new ArticlePreparation(f.db,()=>true,idle,async raw=>{parses++;return parseContent(raw);});
+  prep.prepare(channel,[item(3)],layout,previous);
+  await turn();expect(parses).toBe(0);expect(shapes).toBe(1);
+  expect(prep.take('90','3',body(3),retained)).toBeUndefined();
+  expect(finishes).toEqual([true]);
+  prep.prepare(channel,[item(3)],layout,previous);await turn();
+  expect(prep.take('90','3',body(3))).toBeUndefined();
+  prep.clear();expect(finishes).toEqual([true,false]);
+  f.sql.run('UPDATE articles SET content=? WHERE id=3',[body(30)]);
+  prep.prepare(channel,[item(3)],undefined,previous);await turn();expect(parses).toBe(1);
+  expect(await prep.take('90','3',body(30))).toEqual(parseContent(body(30)));
+  prep.clear();
+ }finally{f.sql.close();}
+});

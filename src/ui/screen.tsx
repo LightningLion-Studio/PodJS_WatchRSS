@@ -230,6 +230,11 @@ export default function WatchRSS(props: {
   const [nativeInputCount, setNativeInputCount] = createSignal(0);
   const [systemShareCount, setSystemShareCount] = createSignal(0);
   const routeServices: AppServices = Object.assign(Object.create(props.services), {
+    prepareArticleContents: props.services.prepareArticleContents
+      ? (channel:Channel,visible:readonly Article[])=>props.services.prepareArticleContents!(channel,visible,{
+        width:width-28,pixelScale:metrics.physicalWidth/metrics.logicalWidth,preset:readerPreset(),previous:untrack(article),
+      })
+      : undefined,
     input: async (...args: Parameters<AppServices["input"]>) => {
       setNativeInputCount(count => count + 1);
       try { return await props.services.input(...args); }

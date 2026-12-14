@@ -67,6 +67,7 @@ import {createSummarySession,summaryAccountStore} from "./llm/runtime.ts";
 import {readCloudAccountStatus,subscribeCloudAccountStatus} from './cloud/status';
 import {accountStatusSnapshot} from "./account/status.ts";
 import {ArticlePreparation} from './reader/article-preparation';
+import {prepareReaderFirstBatch} from './reader/platform-layout';
 import {memoryPressureLevel,onMemoryTrim} from '@podjs/framework/memory';
 import { appendArticleMedia, reusableArticleContent, buildArticleBlocksAsync } from "./reader/media.ts";
 import {readOfflineMedia} from "./reader/offline-media.ts";
@@ -80,7 +81,7 @@ import {ttsTransport} from './tts/transport.ts';
 import { searchSnippet } from "./rss/search-snippet.ts";
 import {normalizeAddChannelUrl,validAddChannelUrl} from "./rss/add-channel.ts";
 import { MemoRepository } from "./notes/index.ts";
-import { uri, sqlite, textInput, http, hostOperation, type DownloadResult, fileChunks, base64ToBytes, utf8ToString, delay } from "@podjs/framework/services";
+import { uri, sqlite, textInput, textLayout, http, hostOperation, type DownloadResult, fileChunks, base64ToBytes, utf8ToString, delay } from "@podjs/framework/services";
 import { initializeSchema, WatchRssRepository, parseFeed, resolveUrl } from "./core/index.ts";
 import type { SqlCancellationCheck, SqlDatabase, SqlParams } from "./core/types.ts";
 import type { AppServices, Article, ArticleQuery, Note, AddChannelPreview } from "./ui/service.ts";
@@ -439,8 +440,10 @@ const reportDownload = (id: string): DownloadListener => event => {
 const articlePreparation=new ArticlePreparation(db,source=>!libraryWriteBlocked&&!libraryClearOperation.running&&
   memoryPressureLevel()===0&&allowsRssSource(teenModeEnabled(),source));
 export const services: AppServices = {
-  prepareArticleContents(channel,visible){
-    const cancel=articlePreparation.prepare(channel,visible);
+  prepareArticleContents(channel,visible,layout){
+    const cancel=articlePreparation.prepare(channel,visible,layout&&hasCapability('text.layout')
+      ?blocks=>prepareReaderFirstBatch(blocks,layout.width,layout.pixelScale,layout.preset,args=>textLayout.layoutBatch(args))
+      :undefined,layout?.previous);
     const trim=onMemoryTrim(4,level=>{if(level>0)cancel();});
     const account=services.subscribeAccountStatus(cancel);
     return ()=>{trim();account();cancel();};
@@ -636,8 +639,8 @@ export const services: AppServices = {
     article.rawContent=String(body.rawContent??"");
     const reused=reusableArticleContent(previous,article);
     const useFallbackBlocks=!article.rawContent&&!!body.contentBlocks;
-    const prepared=!reused&&!useFallbackBlocks&&!article.readerBodyState&&!article.importedText
-      ?articlePreparation.take(article.channelId,id,article.rawContent):undefined;
+    const prepared=!useFallbackBlocks&&!article.readerBodyState&&!article.importedText
+      ?articlePreparation.take(article.channelId,id,article.rawContent,reused?.contentBlocks):undefined;
     const parsed=prepared&&await prepared;
     article.contentBlocks=reused?.contentBlocks??(useFallbackBlocks?body.contentBlocks!:parsed
       ?traceServiceWork("reader.preparedLocalHit",()=>appendArticleMedia(parsed,article))

@@ -1,5 +1,5 @@
 import type {TextLayoutOptions} from "@podjs/framework/services";
-import {readerFontPixels,readerLinePixels} from "./font-assets.ts";
+import {readerFontPixels,readerLinePixels,readerFontResolver} from "./font-assets.ts";
 import type {ReaderFontResolver,ReaderFontOptions} from "./font-assets.ts";
 import type {ContentBlock} from "./content.ts";
 import {DEFAULT_READER_TEXT, resolvedReaderStyle, type ReaderPreset} from "./preset.ts";
@@ -28,6 +28,54 @@ function readParagraphLines(text:string,args:ParagraphRequest,lines:PlatformPara
     return {...line,paragraph:Object.assign(Object.create(shared),{lineIndex}),height:(line.bottomPx!-line.topPx!)/pixelScale,baseline:(line.baselinePx!-line.topPx!)/pixelScale};
   });
 }
+type PreparedBatch={
+  blocks:TextBlock[];
+  args:ParagraphRequest[];
+  pixelScale:number;
+  lines:readonly (readonly ParagraphLine[])[];
+};
+// A prepared result belongs to one exact parse. It must never pin the article,
+// survive a second layout, or substitute for a new geometry or font revision.
+const preparedBatches=new WeakMap<readonly ContentBlock[],PreparedBatch>();
+function sameRequest(a:ParagraphRequest,b:ParagraphRequest){
+  const keys=Object.keys(a) as (keyof ParagraphRequest)[];
+  return keys.length===Object.keys(b).length&&keys.every(key=>Object.prototype.hasOwnProperty.call(b,key)&&Object.is(a[key],b[key]));
+}
+export function prepareReaderFirstBatch(blocks:readonly ContentBlock[],width:number,pixelScale:number,preset:ReaderPreset,
+  request:(args:readonly ParagraphRequest[])=>ParagraphBatchOperation){
+  if(blocks.length>256)return;
+  const first:TextBlock[]=[];
+  let units=0;
+  for(const block of blocks){
+    if(block.type!=='text')continue;
+    if(block.text.length>8192)return;
+    if(first.length===4)continue;
+    units+=block.text.length;
+    if(units>4096||(block.style==='body'?preset.body:resolvedReaderStyle(preset,block.style)).fontAssetId)return;
+    first.push(block);
+  }
+  if(!first.length)return;
+  const resolve=readerFontResolver({});
+  const args=first.map(block=>paragraphArgs(block,width,preset.body.fontSizeSp,pixelScale,preset,resolve,'compose').args);
+  let active=true,ready:PreparedBatch|undefined,operation:ParagraphBatchOperation;
+  try{operation=request(args);}catch{return;}
+  void operation.result.then(({results})=>{
+    if(!active||!Array.isArray(results)||results.length!==args.length)return;
+    let count=0;
+    const lines=results.map((value,i)=>{
+      if('error' in value||(count+=value.lines.length)>256)throw new Error('Unusable prepared paragraph');
+      return readParagraphLines(args[i]!.text,args[i]!,value.lines,pixelScale);
+    });
+    ready={blocks:first,args,pixelScale,lines};
+  }).catch(()=>{/* A normal foreground request will retry. */});
+  return (promote:boolean)=>{
+    if(!active)return;
+    active=false;
+    if(!ready){try{operation.cancel();}catch{/* best effort */}}
+    else if(promote)preparedBatches.set(blocks,ready);
+  };
+}
+
 /** One request in flight per reader; cancellation also suppresses already queued replies. */
 export function requestReaderLayout(blocks:readonly ContentBlock[],width:number,fontSize:number,pixelScale:number,preset:ReaderPreset|undefined,
   request:(args:ParagraphRequest)=>ParagraphOperation,update:(layouts:NativeBlockLayouts)=>void,onError:(error:unknown)=>void,resolveFont?:ReaderFontResolver,profile:"compose"|"preview"="compose",publication?:LayoutPublication) {
@@ -127,6 +175,20 @@ function requestReaderLayoutBatchedLegacy(blocks:readonly ContentBlock[],width:n
       if(size<1)throw new Error('Invalid paragraph batch size');
       const batch=texts.slice(offset,offset+size).map(block=>({block,...paragraphArgs(block,width,fontSize,pixelScale,preset,resolveFont,'compose')}));
       try{
+        const warm=offset===0&&preparedBatches.get(blocks);
+        if(warm){
+          preparedBatches.delete(blocks);
+          if(warm.pixelScale===pixelScale&&warm.blocks.length===size&&
+            batch.every((item,i)=>item.block===warm.blocks[i]&&sameRequest(item.args,warm.args[i]!))){
+            // Retain the cancellation boundary and the normal first publication.
+            await Promise.resolve();
+            if(cancelled)return;
+            warm.lines.forEach((lines,i)=>layouts.set(batch[i]!.block,lines));
+            update(new Map(layouts));
+            offset+=size;
+            continue;
+          }
+        }
         current=requestBatch(batch.map(item=>item.args));
         const result=await current.result;
         if(cancelled)return;

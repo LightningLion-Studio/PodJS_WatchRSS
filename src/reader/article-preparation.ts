@@ -14,7 +14,11 @@ class ParseSignal implements ContentSignal {
  removeEventListener(_type:'abort',listener:()=>void){if(this.listener===listener)this.listener=undefined;}
  cancel(){this.aborted=true;this.listener?.();this.listener=undefined;}
 }
-type Entry={raw:string;signal:ParseSignal;blocks:Promise<ContentBlock[]|undefined>};
+type FinishLayout=(promote:boolean)=>void;
+type PrepareLayout=(blocks:readonly ContentBlock[])=>FinishLayout|undefined;
+type Entry={layout?:FinishLayout;raw:string}&(
+ {signal:ParseSignal;blocks:Promise<ContentBlock[]|undefined>}|{retained:readonly ContentBlock[]}
+);
 type Session={channel:Channel;entries:Map<string,Entry>;idle?:ReturnType<typeof yieldIdleFrame>};
 
 /** One visible feed owns at most two small local parses. No network, markers,
@@ -25,7 +29,7 @@ export class ArticlePreparation {
  constructor(private db:Pick<SqlDatabase,'query'>,private allowed:(source:string)=>boolean,
   private idle=yieldIdleFrame,private parse=parseContentAsync){}
 
- prepare(channel:Channel,visible:readonly Article[]):()=>void {
+ prepare(channel:Channel,visible:readonly Article[],prepareLayout?:PrepareLayout,previous?:Article|null):()=>void {
   this.clear();
   if(!/^https?:\/\//i.test(channel.url)||isImportedContentUrl(channel.url)||!this.allowed(channel.url))return ()=>{};
   const ids:number[]=[];
@@ -38,10 +42,10 @@ export class ArticlePreparation {
   const session:Session={channel,entries:new Map()};
   this.session=session;
   const cancel=()=>{if(this.session===session)this.clear();};
-  void this.run(session,ids).catch(cancel);
+  void this.run(session,ids,prepareLayout,previous).catch(cancel);
   return cancel;
  }
- private async run(session:Session,ids:number[]){
+ private async run(session:Session,ids:number[],prepareLayout?:PrepareLayout,previous?:Article|null){
   const {channel}=session;
   const valid=()=>this.session===session&&this.allowed(channel.url);
   const idle=async()=>{
@@ -58,20 +62,43 @@ export class ArticlePreparation {
    const raw=rows.find(row=>Number(row.id)===id)?.content;
    if(typeof raw!=='string'||!raw.trim()||importedTextFileName(raw))continue;
    await idle();if(!valid())return;
+   const key=String(id);
+   // The reader may still own the exact input and the media it appended.
+   // Use that array for shaping only. Foreground rechecks all media fields.
+   if(previous?.id===key&&previous.channelId===channel.id&&previous.rawContent===raw&&
+      previous.contentBlocks&&!previous.readerBodyState&&!previous.importedText){
+    if(id===ids[0]&&prepareLayout){
+     try{
+      const layout=prepareLayout(previous.contentBlocks);
+      if(layout)session.entries.set(key,{raw,retained:previous.contentBlocks,layout});
+     }catch{/* Foreground will shape normally. */}
+    }
+    continue;
+   }
    const signal=new ParseSignal();
    const blocks=this.parse(raw,signal).catch(()=>undefined);
-   const key=String(id);
    session.entries.set(key,{raw,signal,blocks});
    const result=await blocks;
-   if(!result||result.length>256)session.entries.delete(key);
+   if(!result||result.length>256){session.entries.delete(key);continue;}
+   if(id===ids[0]&&prepareLayout&&session.entries.has(key)){
+    await idle();if(!valid())return;
+    const entry=session.entries.get(key);
+    if(entry)try{entry.layout=prepareLayout(result);}catch{/* Keep the parsed content. */}
+   }
   }
  }
- take(channelId:string|undefined,id:string,raw:string){
+ take(channelId:string|undefined,id:string,raw:string,reused?:readonly ContentBlock[]){
   const session=this.session,entry=session?.entries.get(id);
   if(!session||!entry||session.channel.id!==channelId||entry.raw!==raw||!this.allowed(session.channel.url))return;
   // A promoted parse must outlive its former list even if the slow-open
   // download screen takes ownership while the parser is still yielding.
   session.entries.delete(id);
+  if('retained' in entry){
+   entry.layout?.(entry.retained===reused);
+   return;
+  }
+  if(reused){entry.signal.cancel();entry.layout?.(false);return;}
+  entry.layout?.(true);
   return entry.blocks;
  }
  clear(){
@@ -79,7 +106,7 @@ export class ArticlePreparation {
   if(!session)return;
   this.session=undefined;
   session.idle?.cancel();
-  for(const entry of session.entries.values())entry.signal.cancel();
+  for(const entry of session.entries.values()){if('signal' in entry)entry.signal.cancel();entry.layout?.(false);}
   session.entries.clear();
  }
 }
