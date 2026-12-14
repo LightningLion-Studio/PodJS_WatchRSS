@@ -50,7 +50,9 @@ mock.module('@podjs/framework/media-prefix-cache',()=>({
   clear:()=>{clears++;stages.clear();live.clear();return result({removedBytes:0});},
  },
 }));
-mock.module('@podjs/framework/services',()=>({...realServices,video:{restoreFrame:async()=>null},discovery:{networkSnapshot:async()=>({active:true,internet:true,validated:true,wifi:false,cellular:false,bluetooth:true})},onNetworkChange:(fn:()=>void)=>{change=fn;return ()=>{};}}));
+const bt={active:true,internet:true,validated:true,wifi:false,cellular:false,bluetooth:true};
+let snapshot=async()=>bt;
+mock.module('@podjs/framework/services',()=>({...realServices,video:{restoreFrame:async()=>null},discovery:{networkSnapshot:()=>snapshot()},onNetworkChange:(fn:()=>void)=>{change=fn;return ()=>{};}}));
 mock.module('../src/cache/host.ts',()=>({managedCache:{stats:async()=>{if(oldStatsFails)throw Error('fixture old-cache access');return {bucketBytes:{'douyin-preload':legacyBytes}};},clearBucket:async()=>{oldClears++;await producer.clear();},registerProducer:(_name:string,p:any)=>{producer=p;}}}));
 const {createHostDouyinPreload}=await import('../src/douyin/preload-host.ts');
 const flush=async()=>{for(let i=0;i<300;i++)await Promise.resolve();};
@@ -718,4 +720,54 @@ test('a successful prefix writes failure history only when it clears a recorded 
   send(true);send(true);send(false);send(true);send(true);
   expect(writes.filter(key=>key==='watchrss.douyin.prefetch-failures')).toHaveLength(2);
  }finally{host.stop(owner);(globalThis as any).pod=original;}
+});
+
+const probeClient={resolvePlayback:async(id:string)=>({ok:true,data:items.find(x=>x.awemeId===id)}),buildPlaybackHeaders:async()=>({})};
+test('overlapping windows share a pending network read, never a completed decision',async()=>{
+ const host=createHostDouyinPreload(probeClient as any),owner={};
+ let calls=0;const old=snapshot;
+ try{
+  windows=[];snapshot=async()=>{calls++;return bt;};
+  host.allowBluetooth(true,owner);
+  for(const item of items)host.start(owner,items as any,item.awemeId,'active');
+  await flush();expect(calls).toBe(1);
+  expect(windows.at(-1).items[0].uri).toContain('/d.mp4');
+  host.start(owner,items as any,'b','active');await flush();
+  expect(calls).toBe(2);expect(windows.at(-1).items[0].uri).toContain('/b.mp4');
+  for(let i=0;i<10;i++)change();
+  await flush();expect(calls).toBe(3);
+  host.allowBluetooth(false,owner);await flush();
+  expect(calls).toBe(4);expect(windows.at(-1).items).toEqual([]);
+ }finally{host.stop();snapshot=old;}
+});
+
+test('a stale Wi-Fi probe cannot reopen a window after the route loses consent',async()=>{
+ const host=createHostDouyinPreload(probeClient as any),owner={};
+ const old=snapshot;let unblock!:(value:typeof bt)=>void;
+ try{
+  windows=[];snapshot=()=>new Promise(resolve=>{unblock=resolve;});
+  host.allowBluetooth(true,owner);host.start(owner,items as any,'a','active');
+  snapshot=async()=>bt;host.allowBluetooth(false,owner);await flush();
+  expect(windows.at(-1).items).toEqual([]);
+  unblock({...bt,bluetooth:false,wifi:true});await flush();
+  expect(windows.every(win=>!win.items.length)).toBe(true);
+  host.allowBluetooth(true,owner);await flush();
+  expect(windows.at(-1).items.length).toBeGreaterThan(0);
+ }finally{host.stop();snapshot=old;}
+});
+
+test('network read failure, stop and owner rotation never pin a stale probe',async()=>{
+ const host=createHostDouyinPreload(probeClient as any),owner={},other={};
+ const old=snapshot;let calls=0,finish!:(value:typeof bt)=>void;
+ try{
+  windows=[];snapshot=async()=>{calls++;throw Error('unavailable');};
+  host.start(owner,items as any,'a','active');await flush();
+  snapshot=()=>{calls++;return new Promise(resolve=>{finish=resolve;});};
+  host.start(owner,items as any,'a','active');
+  snapshot=async()=>{calls++;return bt;};
+  host.start(other,items as any,'b','active');await flush();
+  expect(calls).toBe(3);expect(windows.at(-1).items).toEqual([]);
+  host.stop(other);finish({...bt,bluetooth:false,wifi:true});await flush();
+  expect(windows.every(win=>!win.items.length)).toBe(true);
+ }finally{host.stop();snapshot=old;}
 });

@@ -61,7 +61,14 @@ export function createHostDouyinPreload(client:DouyinClient,stock?:import('./sto
   appLogger.i('DouyinProxy',`oldWholeFilesRemoved bytes=${bytes}`);
  })().catch(()=>{appLogger.w('DouyinProxy','legacy cache cleanup failed; playback continues');});
  const stats=async()=>{const s=await mediaPrefixCache.stats().result;appLogger.i('DouyinProxy',`cache files=${s.files} bytes=${s.bytes} downloadedBytes=${s.downloadedBytes} cacheReadBytes=${s.cacheReadBytes} networkReadBytes=${s.networkReadBytes} maxBytes=${s.maxBytes}`);return s;};
- const allowed=async()=>douyinPreloadAllowed(await discovery.networkSnapshot(),bluetoothOwners.has(owner));
+ // Only share the in-flight bridge read. Every later window rechecks the
+ // network; Bluetooth consent belongs to the current route, not the snapshot.
+ let networkRead:ReturnType<typeof discovery.networkSnapshot>|undefined;
+ const allowed=async()=>{
+  const pending=networkRead??=discovery.networkSnapshot();
+  try{return douyinPreloadAllowed(await pending,bluetoothOwners.has(owner));}
+  finally{if(networkRead===pending)networkRead=undefined;}
+ };
  const playbackLookup=async(id:string)=>{
   if(!stock?.playbackReady)return stock?.lookup(id);
   const ready=await stock.playbackReady(id);
@@ -222,9 +229,15 @@ export function createHostDouyinPreload(client:DouyinClient,stock?:import('./sto
   void completion.finally(()=>{if(pending.get(id)===completion)pending.delete(id);}).catch(()=>{});
   return work;
  };
- const run=async(own:number)=>{
-  if(!plan)return;const cfg=douyinPrestoreConfig(kv.get('watchrss.douyin.prestore.v1'));const enabled=Date.now()>=trafficStoppedUntil&&await allowed();if(own!==generation)return;lastAllowed=enabled;
+ const run=async(own:number,observed?:boolean):Promise<void>=>{
+  if(!plan)return;
+  const epoch=networkGeneration;
+  const enabled=Date.now()>=trafficStoppedUntil&&(observed??await allowed());
+  if(own!==generation)return;
+  if(epoch!==networkGeneration)return run(own);
+  lastAllowed=enabled;
   if(!enabled){published.clear();await mediaPrefixCache.window([]).result;return;}
+  const cfg=douyinPrestoreConfig(kv.get('watchrss.douyin.prestore.v1'));
   await cleanupOldFiles();if(own!==generation||!plan)return;
   results.begin();const mode=plan.mode;
   const pressured=processMemoryBudgetBytes()>0&&memoryPressureLevel()>=2;
@@ -357,10 +370,19 @@ export function createHostDouyinPreload(client:DouyinClient,stock?:import('./sto
  const stop=(expected?:unknown)=>{
   if(expected!==undefined){bluetoothOwners.delete(expected);if(expected!==owner)return;}else bluetoothOwners.clear();
   unsubscribeMemory?.();unsubscribeMemory=undefined;
-  stock?.suspend?.();sources.clear();registered.clear();published.clear();results.begin();resultOff?.();resultOff=undefined;generation++;networkGeneration++;lastAllowed=undefined;ownerHeaders=undefined;owner=undefined;plan=undefined;unsubscribe?.();unsubscribe=undefined;
+  stock?.suspend?.();sources.clear();registered.clear();published.clear();results.begin();resultOff?.();resultOff=undefined;generation++;networkGeneration++;networkRead=undefined;lastAllowed=undefined;ownerHeaders=undefined;owner=undefined;plan=undefined;unsubscribe?.();unsubscribe=undefined;
   void mediaPrefixCache.window([]).result.catch(()=>{});
  };
- const networkChanged=()=>{const op=++networkGeneration;void allowed().then(value=>{if(op!==networkGeneration||!plan||value===lastAllowed)return;void run(++generation).catch(()=>appLogger.w('DouyinProxy','window failed'));}).catch(()=>{});};
+ const networkChanged=()=>{
+  const op=++networkGeneration;networkRead=undefined;
+  // Connectivity listeners may report loss and replacement in one turn.
+  void Promise.resolve().then(async()=>{
+   if(op!==networkGeneration||!plan)return;
+   const value=await allowed();
+   if(op!==networkGeneration||!plan||value===lastAllowed)return;
+   void run(++generation,value).catch(()=>appLogger.w('DouyinProxy','window failed'));
+  }).catch(()=>{});
+ };
  managedCache.registerProducer('douyin-preload',{pins:()=>new Set<string>(),async clear(){if(migrating)return;trafficStoppedUntil=0;stop();await mediaPrefixCache.clear().result;await video.clearFrames?.();kv.delete?.('watchrss.douyin.prefetch-failures');stock?.clear();}});
  client.subscribeAuth?.(state=>{if(state!=='logged-in'){trafficStoppedUntil=0;stop();}});
  const cancelled=()=>Object.assign(new Error('播放来源已更换'),{code:'CANCELLED'});
@@ -427,7 +449,7 @@ export function createHostDouyinPreload(client:DouyinClient,stock?:import('./sto
   },stop,stats,
   allowBluetooth(value:boolean,expected:unknown){if(bluetoothOwners.has(expected)===value)return;if(value)bluetoothOwners.add(expected);else bluetoothOwners.delete(expected);if(expected===owner)networkChanged();},
   start(next:unknown,items:readonly DouyinItem[],anchor:string|undefined,mode:'active'|'entry',hooks?:DouyinPrefetchHooks){
-   if(next!==owner){published.clear();client.resetPrefetchFailures?.();results.begin(true);unsubscribe?.();unsubscribe=undefined;lastAllowed=undefined;}owner=next;plan={items,anchor,mode,hooks};
+   if(next!==owner){networkGeneration++;networkRead=undefined;published.clear();client.resetPrefetchFailures?.();results.begin(true);unsubscribe?.();unsubscribe=undefined;lastAllowed=undefined;}owner=next;plan={items,anchor,mode,hooks};
    unsubscribeMemory??=onMemoryTrim(30,trimMemory);
    resultOff??=mediaPrefixCache.onResult?.(event=>{void consume(event).catch(()=>appLogger.w('DouyinProxy','prefetch result handling failed'));});
    unsubscribe??=onNetworkChange(networkChanged,networkChanged);void run(++generation).catch(()=>appLogger.w('DouyinProxy','window failed'));
