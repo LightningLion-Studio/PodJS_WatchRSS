@@ -49,19 +49,30 @@ export function ReaderTextRow(props: {
   const style = createMemo(() => props.preset
     ? (props.style === "body" ? props.preset.body : resolvedReaderStyle(props.preset, props.style))
     : { ...DEFAULT_READER_TEXT, fontSizeSp: props.fontSize });
-  const fallback = (visible?:()=>boolean) => <Text {...(visible?{accessibilityHidden:true}:{})} class={readerTextClass(props.row.fontSlot)} style={{
-    ...(visible?{opacity:visible()?1:0}:{}),
-    insetT: props.row.textOffsetY ?? 0,
-    width: props.width / props.row.scale,
-    fontSlot: props.row.fontSlot,
-    scale: props.row.scale,
-    originX: -.5,
-    originY: -.5,
-    lineHeight: props.row.lineHeight / props.row.scale,
-    textColor: props.row.color,
-    tracking: (props.row.tracking ?? 0) / props.row.scale,
-    textAlign: props.textAlign ?? props.row.textAlign ?? 0,
-  }}>{props.row.text}</Text>;
+  const fallback = (visible?:()=>boolean) => {
+    // A texture hit can recycle the line while the fallback is invisible.
+    // Keep only its last label and scalar style, never the old paragraph.
+    // When a request misses or fails, read all current properties together.
+    const snapshot = () => {
+      const line = props.row;
+      return {text: line.text, style: {
+        insetT: line.textOffsetY ?? 0,
+        width: props.width / line.scale,
+        fontSlot: line.fontSlot,
+        scale: line.scale,
+        originX: -.5,
+        originY: -.5,
+        lineHeight: line.lineHeight / line.scale,
+        textColor: line.color,
+        tracking: (line.tracking ?? 0) / line.scale,
+        textAlign: props.textAlign ?? line.textAlign ?? 0,
+      }};
+    };
+    const shown = createMemo<ReturnType<typeof snapshot>>(previous =>
+      visible && !visible() && previous ? previous : snapshot());
+    return <Text {...(visible?{accessibilityHidden:true}:{})} class={readerTextClass(shown().style.fontSlot)}
+      style={visible?{...shown().style,opacity:visible()?1:0}:shown().style}>{shown().text}</Text>;
+  };
   const raster = createMemo(() => requiresReaderSystemText(props.row.text, props.preset, props.style) && environment().rasterSupported);
   const options = createMemo(() => raster() ? readerTextLineOptions(row(), props.style, props.fontSize, props.width, pixelScale(), props.preset, environment().fontMetrics(props.row.fontSlot), props.fonts, props.profile,props.rasterHeightExtraPx??0,environment().revision) : undefined, undefined, { equals: sameTextOptions });
   const textWidth = () => Math.min(props.width, getOps().measureText(props.row.text, props.row.fontSlot) * props.row.scale);

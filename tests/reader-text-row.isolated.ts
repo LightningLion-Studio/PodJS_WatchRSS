@@ -65,3 +65,27 @@ test('same-options reflow keeps options, onCarets and renderFallback stable acro
   expect(events.at(-1)).toEqual({positions:[0,12],owner:reflowed});
  }finally{dispose();}
 });
+
+test('a covered fallback does not relayout recycled rows and reveals the latest text and geometry',()=>{
+ const [value,setValue]=createSignal(row),[visible,setVisible]=createSignal(true);
+ let dispose!:()=>void,props:any;
+ createRoot(stop=>{
+  dispose=stop;
+  const line=raster(ReaderTextRow({get row(){return value();},top:0,style:'body',fontSize:16,width:205}));
+  props=line.props.renderFallback(visible).props;
+ });
+ try{
+  expect(props.children).toBe(row.text);
+  expect(props.style.opacity).toBe(1);
+  setVisible(false);
+  for(let i=0;i<4;i++)setValue({...row,text:'新行'+i,fontSlot:36,lineHeight:26,scale:2});
+  expect(props.style.opacity).toBe(0);
+  expect(props.children).toBe(row.text);
+  expect(props.accessibilityHidden).toBe(true);
+  setVisible(true);
+  expect(props.children).toBe('新行3');
+  expect(props.style).toMatchObject({opacity:1,fontSlot:36,lineHeight:13,width:102.5});
+  setValue({...row,text:'再次更改'});
+  expect(props.children).toBe('再次更改');
+ }finally{dispose();}
+});
