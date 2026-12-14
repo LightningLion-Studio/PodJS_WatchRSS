@@ -11,14 +11,26 @@ type Node = { kind: string; props: Record<string, any> };
 function element(kind: string, props: Node['props']): Node { const rendered = Object.create(props); Object.defineProperty(rendered, 'children', { get: createMemo(() => props.children) }); return { kind, props: rendered }; }
 mock.module('@pocketjs/framework/renderer', () => ({ createComponent, mergeProps, memo: createMemo, effect: createRenderEffect }));
 mock.module('@pocketjs/framework/components', () => ({ View: (p: Node['props']) => element('View', p), Text: (p: Node['props']) => element('Text', p), Image: (p: Node['props']) => element('Image', p) }));
-mock.module('@pocketjs/framework/host', () => ({ getOps: () => ({ measureText: (s: string, slot: number) => Array.from(s).length * (slot === 22 ? 17 : slot === 8 ? 14 : 12) }) }));
+const bodyMeasurements:string[]=[];
+mock.module('@pocketjs/framework/host', () => ({ getOps: () => ({ measureText: (s: string, slot: number) => {
+ if(slot===22)bodyMeasurements.push(s);
+ return Array.from(s).length * (slot === 22 ? 17 : slot === 8 ? 14 : 12);
+} }) }));
 mock.module('@pocketjs/framework/gesture', () => ({ createGesture: () => {} }));
 mock.module('@pocketjs/framework/kinetics', () => ({ createScroller: () => ({ offset: () => 0, step() {}, stop() {} }) }));
 mock.module('@pocketjs/framework/lifecycle', () => ({ onFrame: () => {} }));
 mock.module('../src/ui/RemoteImage.tsx', () => ({ RemoteImage: (p: Node['props']) => element('RemoteImage', p) }));
 mock.module('../src/ui/WatchProgressIndicator.tsx', () => ({ WatchProgressIndicator: (p: Node['props']) => element('Progress', p) }));
 let scroll: any;
-mock.module('../src/ui/ScrollEntries.tsx', () => ({ ScrollEntries: (p: Node['props']) => { scroll = p; return element('ScrollEntries', { children: createMemo(() => p.entries.map((entry: any) => entry.render())) }); } }));
+mock.module('../src/ui/ScrollEntries.tsx', () => ({ ScrollEntries: (p: Node['props']) => { scroll = p;
+ // Immediate scrolling clamps against a reactive maximum in the host scroller.
+ // Bound the probe so a dependency cycle fails instead of hanging the runner.
+ let resets=0;
+ p.ref?.({scroller:{scrollTo(){
+   if(++resets>4)throw Error('comment route reset subscribed to its own list');
+   return p.entries.length;
+ }}});
+ return element('ScrollEntries', { children: createMemo(() => p.entries.map((entry: any) => entry.render())) }); } }));
 const { CommentScreen } = await import('../src/ui/bili/CommentScreen.tsx');
 const stops: (() => void)[] = []; afterEach(() => { for (const stop of stops.splice(0)) stop(); });
 const settle = () => new Promise<void>(resolve => setTimeout(resolve, 0));
@@ -62,8 +74,13 @@ test('loading spinner and first-load auth error allow retry without a login gate
 test('append errors keep existing comments and retry the failed cursor', async () => {
   const calls: number[] = []; let fail = true;
   const f = mount({ comments: async ({ next }: any) => { calls.push(next); if (next && fail) { fail = false; throw Error('断网'); } return { topReplies: [], replies: [{ rpid: next + 1, content: { message: next ? '第二页' : '第一页' } }], cursor: { next: 7, isEnd: !!next } }; } }); await settle();
+  const first=scroll.entries[0];
+  bodyMeasurements.length=0;
   scroll.onSettledRange(0, scroll.entries.length - 1); await settle(); expect(text(f.root)).toContain('第一页'); expect(text(f.root)).toContain('加载失败:');
   nodes(f.root).find(n => n.props.onPress && text(n).includes('加载失败:'))!.props.onPress(); await settle(); expect(calls).toEqual([0, 7, 7]); expect(text(f.root)).toContain('第二页');
+  expect(scroll.entries[0]).toBe(first);
+  expect(bodyMeasurements).toEqual(['第','第二','第二页']);
+  expect(scroll.reuseEntries).toBe(true);
 });
 test('pull refresh starts first page again and removes old items', async () => {
   let calls = 0;

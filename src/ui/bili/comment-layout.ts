@@ -4,10 +4,11 @@ export type CommentRun = { text: string; color?: string; image?: string; emote?:
 export function commentRuns(content?: BiliCommentContent): CommentRun[] {
   const message = content?.message ?? '', emotes = content?.emote ?? {};
   const keys = Object.keys(emotes).filter(Boolean).sort((a, b) => b.length - a.length);
+  if (!keys.length && !message.includes('@')) return message ? [{ text: message, color: undefined }] : [];
   const runs: CommentRun[] = [];
   let index = 0, mention = false;
   while (index < message.length) {
-    const key = keys.find(key => message.startsWith(key, index));
+    const key = keys.length ? keys.find(key => message.startsWith(key, index)) : undefined;
     if (key) { runs.push({ text: emotes[key]!.text ?? key, image: emotes[key]!.url, emote: true }); index += key.length; continue; }
     const char = String.fromCodePoint(message.codePointAt(index)!);
     if (/\s/u.test(char)) mention = false;
@@ -30,15 +31,19 @@ export function layoutCommentRuns(runs: CommentRun[], width: number, measure: (t
       if (x > 0 && x + emoteSize > width) newline();
       fragments.push({ ...run, x, y, width: emoteSize }); x += emoteSize; continue;
     }
-    for (const char of Array.from(run.text)) {
+    for (const char of run.text) {
       if (char === '\r') continue;
       if (char === '\n') { newline(); continue; }
       const last = fragments.at(-1);
       const joins = last && !last.emote && last.y === y && last.color === run.color;
-      const advance = joins ? measure(last.text + char) - measure(last.text) : measure(char);
+      // Keep whole-prefix shaping for kerning. Only remeasure the isolated
+      // character when a joined prefix crosses the line boundary.
+      const text = joins ? last.text + char : char;
+      const measured = measure(text);
+      const advance = joins ? measured - last.width : measured;
       if (x > 0 && x + advance > width) newline();
-      if (joins && last.y === y) { last.text += char; last.width = measure(last.text); x = last.x + last.width; }
-      else { const size = measure(char); fragments.push({ text: char, color: run.color, x, y, width: size }); x += size; }
+      if (joins && last.y === y) { last.text = text; last.width = measured; x = last.x + measured; }
+      else { const size = joins ? measure(char) : measured; fragments.push({ text: char, color: run.color, x, y, width: size }); x += size; }
     }
   }
   return { fragments, height: y + lineHeight };

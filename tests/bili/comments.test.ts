@@ -70,6 +70,16 @@ test('rich content consumes adjacent mentions/emotes without duplication and lea
   const runs = commentRuns({ message: '@人[笑][笑] https://example.test 尾😀', emote: { '[笑]': { url: 'image', text: '[笑]' } }, jumpUrl: { 'https://example.test': { title: '不替换' } } });
   expect(runs.map(r => r.text).join('')).toBe('@人[笑][笑] https://example.test 尾😀'); expect(runs.filter(r => r.emote)).toHaveLength(2); expect(runs[0]?.color).toBe('#00a1d6'); expect(runs.at(-1)?.color).toBeUndefined();
 });
+test('comment layout measures each new prefix once and uses the original kerning on wrap',()=>{
+  const measured:string[]=[];
+  const result=layoutCommentRuns([{text:'A'},{text:'V😀B\r\n界'}],19,text=>{
+    measured.push(text);
+    return Array.from(text).length*10-(text.startsWith('AV')?2:0);
+  });
+  expect(result.fragments.map(f=>[f.text,f.x,f.y,f.width])).toEqual([['AV',0,0,18],['😀',0,21,10],['B',0,42,10],['界',0,63,10]]);
+  expect(measured).toEqual(['A','AV','AV😀','😀','😀B','B','界']);
+});
+
 test('layout preserves entire long body/newlines, wraps inline image at full 20px width', () => {
   const text = '这是长正文'.repeat(40) + '\n尾😀'; const layout = layoutCommentRuns(commentRuns({ message: text }), 80, s => Array.from(s).length * 10);
   expect(layout.height).toBeGreaterThan(6 * 21); expect(layout.fragments.map(r => r.text).join('')).toBe(text.replace('\n', ''));

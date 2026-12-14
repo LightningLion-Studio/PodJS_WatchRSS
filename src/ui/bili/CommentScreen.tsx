@@ -1,6 +1,6 @@
 import {useCachedNetworkContent,useNetworkRecovery} from '../../network/context.ts';
 import {networkReadClient} from '../../network/recovery.ts';
-import { createEffect, createMemo, createSignal, onCleanup } from 'solid-js';
+import { createEffect, createMemo, createSignal, onCleanup, untrack } from 'solid-js';
 import { Image, Text, View, type NodeMirror } from '@pocketjs/framework/components';
 import { getOps } from '@pocketjs/framework/host';
 import { createGesture } from '@pocketjs/framework/gesture';
@@ -29,7 +29,7 @@ function PictureStrip(props: { pictures: NonNullable<NonNullable<BiliComment['co
     </View>
   </View>;
 }
-export function commentEntry(comment: BiliComment, width: number, uploaderMid?: number, onPress?: () => void): ScrollEntry {
+export function commentEntry(comment: BiliComment, width: number, uploaderMid?: number, onPress?: () => void, now?: () => number): ScrollEntry {
   const contentWidth = Math.max(1, width - 24), nameWidth = Math.max(1, contentWidth - 44);
   const up = comment.mid !== undefined && comment.mid === uploaderMid, top = comment.replyControl?.isUpTop === true;
   const badgesWidth = (up ? 25 : 0) + (top ? 30 : 0);
@@ -54,7 +54,7 @@ export function commentEntry(comment: BiliComment, width: number, uploaderMid?: 
     <Text class="absolute text-sm font-bold text-[#f5f5f5]" style={{ insetL: 56, insetT: 12, width: nameWidth - badgesWidth, height: nameHeight, lineHeight: 17, textColor: nameColor }}>{names.join('\n')}</Text>
     {up ? <View class="absolute rounded-[4] bg-[#ff6026]" style={{ insetL: width - 12 - badgesWidth + 4, insetT: 12 + (nameHeight - 15) / 2, width: 21, height: 15 }}><Text class="absolute left-[4] top-[2] text-[9px] leading-[11] text-black">UP</Text></View> : null}
     {top ? <View class="absolute right-[12] rounded-[4] bg-[#333333]" style={{ insetT: 12 + (nameHeight - 15) / 2, width: 26, height: 15 }}><Text class="absolute left-[4] top-[2] text-[9px] leading-[11] text-[#f5f5f5]">置顶</Text></View> : null}
-    <Text class="absolute left-[56] right-[12] text-xs leading-[14] text-[#b6b6b6]" style={{ insetT: 12 + nameHeight }}>{commentTime(comment.ctime)}</Text>
+    <Text class="absolute left-[56] right-[12] text-xs leading-[14] text-[#b6b6b6]" style={{ insetT: 12 + nameHeight }}>{commentTime(comment.ctime, now?.())}</Text>
     {rich.fragments.map(run => run.emote ? <View class="absolute" style={{ insetL: 12 + run.x, insetT: bodyTop + run.y + .5, width: 20, height: 20 }} accessibilityLabel={run.text}>{run.image ? <RemoteImage url={remoteUrl(run.image)} cacheBucket="bili-preview" width={20} height={20} fit="contain" /> : null}</View> : <Text class="absolute text-[17px] leading-[21]" style={{ insetL: 12 + run.x, insetT: bodyTop + run.y, width: run.width + 1, height: 21, textColor: run.color ?? '#f5f5f5' }}>{run.text}</Text>)}
     {pictures.length ? <View class="absolute left-[12]" style={{ insetT: picturesTop }}><PictureStrip pictures={pictures} width={contentWidth} /></View> : null}
     <Image src="../assets/icons/bili-comment-like.svg" class="absolute left-[12] w-[16] h-[16]" style={{ insetT: actionTop }} />
@@ -72,18 +72,42 @@ export function CommentScreen(props: BiliScreenProps & { route: Extract<BiliRout
   createEffect(() => {
     const route = props.route;
     const own = new BiliComments(networkReadClient(props.client,network,['comments','replies']), { oid: Number(route.oid), root: route.name === 'replies' ? Number(route.root) : undefined }, setState);
-    controller = own; listScroller?.scrollTo(0, { immediate: true }); setState(own.state); void own.refresh(); onCleanup(() => own.dispose());
+    controller = own;
+    // scrollTo reads the current content height while clamping. Subscribing
+    // this route effect to that height would restart it on its own response.
+    untrack(() => listScroller?.scrollTo(0, { immediate: true }));
+    setState(own.state); void own.refresh(); onCleanup(() => own.dispose());
   });
   const width = () => (props.width ?? 233) - 36;
   const status = (message: string, color = '#b6b6b6', action?: () => void): ScrollEntry => {
     const text = wrap(message, width() - 32, 1);
     return { height: Math.max(49, text.length * 17 + 32), render: () => <View class="absolute inset-0" onPress={action} focusable={!!action}><Text class="absolute left-[16] right-[16] top-[16] text-sm leading-[17] text-center" style={{ textColor: color }}>{text.join('\n')}</Text></View> };
   };
+  // The controller retains immutable comments on append and replaces them on
+  // refresh. Scope layout to this route and width, without retaining old pages.
+  const entryFor = createMemo(() => {
+    const route = props.route, w = width(), uploader = Number(route.uploaderMid);
+    const cards = new WeakMap<BiliComment, ScrollEntry>();
+    // Relative times still refresh on each list publication for mounted cards.
+    const now = () => { state(); return Date.now(); };
+    return (comment: BiliComment) => {
+      let entry = cards.get(comment);
+      if (!entry) {
+        const open = route.name === 'comments' && comment.rpid !== undefined
+          ? () => props.onNavigate({ name: 'replies', oid: route.oid, root: comment.rpid!, uploaderMid: route.uploaderMid })
+          : undefined;
+        entry = commentEntry(comment, w, uploader, open, now);
+        cards.set(comment, entry);
+      }
+      return entry;
+    };
+  });
   const entries = createMemo<ScrollEntry[]>(() => {
     const s = state(), reply = props.route.name === 'replies';
     const result: ScrollEntry[] = [];
-    if (reply && s.root) { result.push(commentEntry(s.root, width(), Number(props.route.uploaderMid))); result.push({ height: 43, render: () => <View class="absolute inset-0"><View class="absolute left-[0] right-[0] top-[0] h-[1] bg-[#2c3135]" /><Text class="absolute left-[18] top-[17] text-[21px] leading-[26] text-[#f5f5f5]">所有回复</Text></View> }); }
-    result.push(...s.items.map(comment => commentEntry(comment, width(), Number(props.route.uploaderMid), !reply && comment.rpid !== undefined ? () => props.onNavigate({ name: 'replies', oid: props.route.oid, root: comment.rpid!, uploaderMid: props.route.uploaderMid }) : undefined)));
+    if (reply && s.root) { result.push(entryFor()(s.root)); result.push({ height: 43, render: () => <View class="absolute inset-0"><View class="absolute left-[0] right-[0] top-[0] h-[1] bg-[#2c3135]" /><Text class="absolute left-[18] top-[17] text-[21px] leading-[26] text-[#f5f5f5]">所有回复</Text></View> }); }
+    const card = entryFor();
+    for (const item of s.items) result.push(card(item));
     if (s.loading) result.push({ height: 64, render: () => <View class="absolute inset-0 items-center justify-center"><WatchProgressIndicator size={32} /></View> });
     else if (s.error) result.push(status(`加载失败: ${s.error}`, '#e54d4d', () => void controller.retry()));
     else if (!reply && !s.items.length) result.push({ height: Math.max(70, props.height - 64), render: () => <View class="absolute inset-0 items-center justify-center"><Text class="text-[21px] leading-[26] text-[#b6b6b6]">暂无评论</Text><View class="h-[8]" /><Text class="text-sm leading-[17] text-[#b6b6b6]">快来发表第一条评论吧</Text></View> });
@@ -96,7 +120,7 @@ export function CommentScreen(props: BiliScreenProps & { route: Extract<BiliRout
       <Text class="absolute left-[56] right-[4] top-[19] text-[21px] leading-[26] text-[#f5f5f5]">{props.route.name === 'replies' ? '回复详情' : '评论'}</Text>
     </View>
     <View class="absolute left-[0] right-[0] top-[64] bottom-[0]">
-      <ScrollEntries height={Math.max(1, props.height - 64)} entries={entries()} padding={18} verticalPadding={0} gap={8} ref={value => { listScroller = value.scroller; props.ref?.(value); }} onRefresh={() => void controller.refresh()} onSettledRange={(_, last) => { const s = state(); if (!s.loading && !s.error && s.canLoadMore && last >= entries().length - 2) void controller.loadMore(); }} />
+      <ScrollEntries reuseEntries height={Math.max(1, props.height - 64)} entries={entries()} padding={18} verticalPadding={0} gap={8} ref={value => { listScroller = value.scroller; props.ref?.(value); }} onRefresh={() => void controller.refresh()} onSettledRange={(_, last) => { const s = state(); if (!s.loading && !s.error && s.canLoadMore && last >= entries().length - 2) void controller.loadMore(); }} />
     </View>
   </View>;
 }
