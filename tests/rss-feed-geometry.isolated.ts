@@ -27,7 +27,16 @@ mock.module('@pocketjs/framework/renderer',()=>({createComponent,mergeProps,memo
 mock.module('@pocketjs/framework/host',()=>({getOps:()=>({measureText})}));
 mock.module('@pocketjs/framework/components',()=>({Text:(p:any)=>p,View:(p:any)=>p,Image:(p:any)=>p}));
 mock.module('@podjs/framework/watch',()=>({getDisplayMetrics:()=>({density:2,logicalWidth:233,physicalWidth:466}),getFontMetrics:metrics,hasCapability:()=>true,lifecycle:()=> 'active',onLifecycleChange:(cb:(state:string)=>void)=>{watchers.add(cb);return()=>watchers.delete(cb);}}));
-mock.module('@podjs/framework/services',()=>({textLayout:{environment:async()=>({density:2,fontScale})}}));
+const timers:{wait:number;cancelled:boolean;finish():void}[]=[];
+mock.module('@podjs/framework/services',()=>({
+ textLayout:{environment:async()=>({density:2,fontScale})},
+ delay:(wait:number)=>{
+  let finish!:()=>void;
+  const result=new Promise<void>(accept=>{finish=accept;});
+  const task={wait,cancelled:false,finish};timers.push(task);
+  return {result,cancel(){task.cancelled=true;}};
+ },
+}));
 for(const path of ['DeleteConfirmDialog','RemoteImage','SwipeCard']){
  mock.module('../src/ui/'+path+'.tsx',()=>({[path]:(props:any)=>props}));
 }
@@ -115,4 +124,38 @@ test('only visible articles request originals when the list has a continue-readi
   list.onSettledRange(3,4);
   expect(requested).toEqual([['0'],['1','2']]);
  } finally { stop(); }
+});
+
+test('settling between swipes cancels speculative reads without delaying original requests',async()=>{
+ const prepared:string[][]=[],released:string[][]=[],originals:string[][]=[];
+ timers.length=0;
+ const [active,setActive]=createSignal(true);
+ const items=fixtures.slice(0,3);
+ const stop=createRoot(dispose=>{
+  RssFeedScreen({items:items as any,width:233,height:193,title:'文章',get active(){return active();},
+   originalEnabled:true,onOriginalContents:ids=>originals.push(ids),
+   onPrepareVisible:rows=>{const ids=rows.map(row=>row.id);prepared.push(ids);return ()=>released.push(ids);},
+   refreshing:false,loadingMore:false,canNext:false,onOpen(){},onActions(){},onFavorite(){},onWatchLater(){},onRefresh(){},onNext(){}});
+  return dispose;
+ });
+ try{
+  list.onSettledRange(1,1);
+  expect(prepared).toEqual([['0']]);
+  list.onScrollStateChange(true);
+  expect(released).toEqual([['0']]);
+  list.onScrollStateChange(false);list.onSettledRange(2,2);
+  expect(originals).toEqual([['0'],['1']]);
+  expect(prepared).toEqual([['0']]);
+  list.onScrollStateChange(true);
+  expect(timers[0]!.cancelled).toBe(true);
+  list.onScrollStateChange(false);list.onSettledRange(3,3);
+  timers[0]!.finish();await settle();
+  expect(prepared).toEqual([['0']]);
+  timers[1]!.finish();await settle();
+  expect(prepared).toEqual([['0'],['2']]);
+  list.onScrollStateChange(true);list.onScrollStateChange(false);list.onSettledRange(1,2);
+  setActive(false);timers[2]!.finish();await settle();
+  expect(released).toEqual([['0'],['2']]);
+  expect(prepared).toHaveLength(2);
+ }finally{stop();}
 });

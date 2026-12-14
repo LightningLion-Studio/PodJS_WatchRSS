@@ -14,6 +14,8 @@ import { headerAlignment, headerOffsetX, headerTitleMaxWidth, listVerticalPaddin
 import {createFeedCardLayouts, type FeedCardGeometry} from "./feed-card-layout.ts";
 import {createFontGeometryRevision} from "@podjs/framework/font-geometry";
 import {onMemoryTrim} from "@podjs/framework/memory";
+import {delay} from "@podjs/framework/services";
+import {hasCapability} from "@podjs/framework/watch";
 import type { Article } from "./service.ts";
 
 const fontSlot=(size:number)=>size===21?23:size===14?1:size===9?19:size===12?0:20;
@@ -42,14 +44,27 @@ export function RssFeedScreen(props:{width:number;height:number;title:string;act
   props.onBrowseReady?.(()=>!openSwipeId());
   createEffect(()=>{const id=openSwipeId();if(id&&!props.items.some(item=>item.id===id))setOpenSwipeId(null);});
   let lastAutoLoadCount=-1;
+  let afterScroll=false;
   const [settled,setSettled]=createSignal<{items:Article[];visible:Article[]}>();
   createEffect(()=>{
     const range=settled();
     if(!range||scrolling()||props.active===false||range.items!==props.items||!range.visible.length)return;
-    const stop=props.onPrepareVisible?.(range.visible);
-    // Some service adapters supply an async no-op for unknown operations.
-    // Only a synchronous disposer can be registered with Solid.
-    if(typeof stop==='function')onCleanup(stop);
+    const prepare=props.onPrepareVisible;
+    if(!prepare)return;
+    // The first viewport can start immediately. Between swipes wait for
+    // a quiet interval before opening SQLite or launching the rasterizer.
+    let cancelled=false,stop:(()=>void)|undefined;
+    const start=()=>{
+      if(cancelled)return;
+      afterScroll=false;
+      const dispose=prepare(range.visible);
+      // Some service adapters supply an async no-op for unknown operations.
+      if(typeof dispose==='function')stop=dispose;
+    };
+    const timer=afterScroll&&hasCapability('runtime.timer')?delay(220):undefined;
+    onCleanup(()=>{cancelled=true;timer?.cancel();stop?.();});
+    if(timer)void timer.result.then(start,()=>{});
+    else start();
   });
   function requestVisible(first:number,last:number) {
     const start=entries().length;
@@ -144,7 +159,7 @@ export function RssFeedScreen(props:{width:number;height:number;title:string;act
   return <ScrollEntries height={props.height} entries={entries()} indexedEntries={articles()} footerEntries={footer()} retainRows={6} recycleKey={recycleArticleKey} entryEquals={articleEntryEquals} verticalPadding={12} gap={articleGap} inputActive={()=>props.active??true} settleKey={props.originalEnabled} onSettledRange={(first,last)=>{
     requestVisible(first,last);
     if(props.canNext&&!props.loadingMore&&last>=props.items.length+(props.leading?.length??0)&&lastAutoLoadCount!==props.items.length){lastAutoLoadCount=props.items.length;props.onNext();}
-  }} onScrollStateChange={value=>{setScrolling(value);if(value){setSettled(undefined);setOpenSwipeId(null);}props.onOriginalPaused?.(value);}} onRefresh={props.onRefresh} ref={props.ref}/>;
+  }} onScrollStateChange={value=>{setScrolling(value);if(value){afterScroll=true;setSettled(undefined);setOpenSwipeId(null);}props.onOriginalPaused?.(value);}} onRefresh={props.onRefresh} ref={props.ref}/>;
 }
 export function RssActionsScreen(props:{width:number;height:number;article:Article;channelUrl?:string;onDelete:()=>void;onMarkUnread:()=>void;systemShare?:boolean;busy:boolean;onSave:(type:"favorite"|"watchLater",saved:boolean)=>void;onShare:()=>void;onBack:()=>void;ref?:(value:{scroller:Scroller;goBack:()=>boolean})=>void}) {
   const [confirm,setConfirm]=createSignal(false);
