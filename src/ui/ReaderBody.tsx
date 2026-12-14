@@ -239,7 +239,7 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
         // overscan there, including QuickJS hosts without browser timers.
         if(ready&&!untrack(prepared)&&!hasMedia()&&!props.autoStart&&!props.preparingChapter&&props.active&&
            scroller.offset()===0&&Number.isFinite(framePreparationSlackMs())){
-          cancelFirstWindow=fillFirstWindow(snapshot.entries,props.header?.length??0,viewportHeight-headerHeight(),fullWindow(),{
+          cancelFirstWindow=fillFirstWindow(snapshot.entries,props.header?.length??0,viewportHeight-headerHeight(),fullWindow()+untrack(headerReserve),{
             publish:setFirstWindow,request:requestFramePreparation,cancel:cancelFramePreparation,
           });
         }
@@ -1189,7 +1189,14 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
   const hasMedia=createMemo(()=>!imported&&props.blocks.some(block=>block.type!=="text"));
   const fullWindow=createMemo(()=>hasMedia()?0:Math.ceil((props.height+160)/Math.max(1,props.fontSize*(props.preset?.body.lineHeightEm??1.35))));
   const [firstWindow,setFirstWindow]=createSignal<number>();
-  const minimumRows=createMemo(()=>firstWindow()??fullWindow());
+  // Text rows can exchange owners with one another, never with title and
+  // action controls. Keep a small pool of text rows across the header edge.
+  const headerReserve=createMemo(()=>{
+    const count=props.header?.length??0,body=fullWindow();
+    return body&&count<=6&&body+count<=32&&!imported&&!windowed()&&!props.pageMode&&
+      props.active&&!memoryPressure()?count:0;
+  });
+  const minimumRows=(first=0)=>firstWindow()??fullWindow()+Math.max(0,headerReserve()-first);
   let cancelFirstWindow:(()=>void)|undefined;
   onCleanup(()=>cancelFirstWindow?.());
   const updateMediaRatio=(block:Exclude<ContentBlock,{type:"text"}>,blockIndex:number,width:number,height:number)=>{
