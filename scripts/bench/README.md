@@ -146,3 +146,44 @@ Use `--runtime=quickjs` with the builder and run the example against an isolated
 copy of a built package's `main.pak` and `pod.manifest.json`. Its image service
 currently returns synthetic 512x256 source geometry; this differs from the Bun
 runner's natural-size map and must not be described as a matching image decoder.
+
+## Paired WatchRSS workloads
+
+Build the runtime's QuickJS example with the same settings in each matching
+PodJS checkout. Install the app and framework dependencies in both trees.
+Use the new checkout to run the same offline workload source against both.
+The output path must be new and its parent directory must already exist.
+
+```sh
+(cd "$BEFORE_FRAMEWORK" && cargo build --release -p podjs-runtime --example service-bench)
+(cd "$AFTER_FRAMEWORK" && cargo build --release -p podjs-runtime --example service-bench)
+bun scripts/bench/compare-watch-paths.ts \
+  --before-app="$BEFORE_APP" --before-framework="$BEFORE_FRAMEWORK" \
+  --framework="$AFTER_FRAMEWORK" --runs=6 --out=/tmp/watchrss-comparison
+```
+
+The script accepts `--before-runner` and `--after-runner` for separate Cargo
+target directories. It alternates the process order, runs with native helpers
+and with `PODJS_BENCH_PORTABLE=1`, and writes raw samples and `summary.json`.
+Each time is the median of the per-process medians of five measured calls
+after warm-up. A missing workload or a changed output fingerprint fails the
+run. Counters report operations such as row lookups and text measurements.
+These are host CPU workloads. Use a watch to measure presentation and input
+latency.
+
+## Feed card geometry
+
+Run the following in the new app checkout after packaging. Use the matching
+runtime and the packaged WatchRSS font assets.
+
+```sh
+(cd "$AFTER_FRAMEWORK" && cargo build --release -p podjs-runtime --example reader-entry)
+bun build scripts/bench/feed-layout.ts --target=browser --format=iife --outfile=/tmp/feed-layout.js
+"$AFTER_FRAMEWORK/target/release/examples/reader-entry" /tmp/feed-layout.js \
+  "$AFTER_FRAMEWORK/dist/projects/com.lightningstudio.watchrss.podjs/android-watch/main.pak"
+```
+
+The fixture checks exact wrapping or an explicit fallback over 32,000 inputs,
+then compares every card in a fixed set of 24. Direct width calls exclude
+requests handled by the native line helper. Both paths must produce identical
+card geometry.
