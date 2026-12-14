@@ -22,20 +22,35 @@ function item(v:Obj){return {aid:n(v.aid??v.id),bvid:s(v.bvid??v.bv_id),cid:n(v.
 
 export class BiliClient {
  private watch:BiliWatchApi;
+ // The entry route and the mounted page can request the same cold read.
+ // Invalidation detaches that flight before any new account is published.
+ private sessionRead?:Promise<BiliSession|null>;
  private cfg:BiliConfig; private key:string; private session:BiliSession|null|undefined; private wbi:{imgKey:string;subKey:string}|null|undefined; private now:()=>number; private sleep:(ms:number)=>Promise<void>;
  constructor(private o:BiliClientOptions){this.cfg={...defaults,...o.config};this.key=o.storageKey??"watchrss.bili.session.v1";this.now=o.now??Date.now;this.sleep=o.sleep??(ms=>new Promise(r=>setTimeout(r,ms)));this.watch=new BiliWatchApi({transport:this.o.transport,config:()=>this.o.watchApi?.()??{},session:()=>this.getSession(),parsePlay:value=>this.play(value),now:()=>this.now(),cooldown:this.o.watchCooldown,event:event=>{appLogger.i('BiliRoute',JSON.stringify(event));this.o.onWatchRoute?.(event);}});}
  /** Forget memoized authentication/signing state after an external secure-store transaction. */
- invalidateSession(){this.session=undefined;this.wbi=undefined;}
+ invalidateSession(){this.sessionRead=undefined;this.session=undefined;this.wbi=undefined;}
  watchApiEnabled(){return this.o.watchApi?.().biliWatchApi!==false;}
- async getSession(){if(this.session!==undefined)return this.session;if(!this.o.secureStore)return this.session=null;const raw=await this.o.secureStore.get(this.key);if(!raw)return this.session=null;try{return this.session=JSON.parse(raw)}catch{throw new BiliError("auth","invalid_stored_session")}}
+ async getSession():Promise<BiliSession|null>{
+  if(this.session!==undefined)return this.session;
+  if(!this.o.secureStore)return this.session=null;
+  if(this.sessionRead)return this.sessionRead;
+  const read=Promise.resolve(this.o.secureStore.get(this.key)).then(raw=>{
+   if(this.sessionRead!==read)return null;
+   if(!raw)return this.session=null;
+   try{return this.session=JSON.parse(raw) as BiliSession|null;}
+   catch{throw new BiliError("auth","invalid_stored_session");}
+  });
+  this.sessionRead=read;
+  try{return await read;}finally{if(this.sessionRead===read)this.sessionRead=undefined;}
+ }
  async getLoginState():Promise<import("./types.ts").BiliLoginState>{const session=await this.getSession();return session?.cookies?.SESSDATA?{status:"authenticated",userId:session.cookies.DedeUserID}:{status:"anonymous"}}
  async clearSession(){
-  this.session=null;this.wbi=null;
+  this.sessionRead=undefined;this.session=null;this.wbi=null;
   await Promise.all([this.o.secureStore?.delete(this.key),this.o.secureStore?.delete(this.key+".wbi")]);
  }
  /** Settings logout also removes local interaction/progress and preview media, not feed/search/saved records. */
  async logout(){await this.clearSession();await this.o.onLogout?.()}
- private async save(session:BiliSession){this.session=session;if(!this.o.secureStore)throw new BiliError("unsupported","secure_store_required");await this.o.secureStore.set(this.key,JSON.stringify(session))}
+ private async save(session:BiliSession){this.sessionRead=undefined;this.session=session;if(!this.o.secureStore)throw new BiliError("unsupported","secure_store_required");await this.o.secureStore.set(this.key,JSON.stringify(session))}
  private async request(method:"GET"|"POST",path:string,params:Record<string,any>={},body?:Record<string,any>,cookies=true,extra:Record<string,string>={},acceptApiErrorData=false){appLogger.d('BiliClient',`${method} ${path}`);const nativeHistory=path==="/x/web-interface/history/cursor";const qs=query(params);const url=(path.startsWith("http")?path:this.cfg.webBaseUrl+path)+(qs?"?"+qs:"");const session=await this.getSession();const headers:Record<string,string>={"User-Agent":this.cfg.userAgent,"Accept-Language":this.cfg.acceptLanguage,"Accept":"application/json, text/plain, */*","Referer":this.cfg.referer,...extra};if(cookies&&session&&Object.keys(session.cookies).length)headers.Cookie=Object.keys(session.cookies).map(k=>k+"="+session.cookies[k]).join("; ");let bytes:Uint8Array|undefined;if(body){headers["Content-Type"]="application/x-www-form-urlencoded";bytes=utf8(query(body))}let r:BiliHttpResponse;try{r=await this.o.transport.request({method,url,headers,body:bytes})}catch(e){appLogger.e('BiliClient','Request failed');throw Object.assign(new BiliError("transport",e instanceof Error?e.message:String(e)),{cause:e})}appLogger.d('BiliClient',`response status=${r.status}`);if(!nativeHistory&&(r.status<200||r.status>=300))throw new BiliError("http","http_"+r.status,undefined,r.status);let j:Obj;try{j=JSON.parse(await decodeMediaText(r.body,'bili'));if(nativeHistory&&(!j||typeof j!=="object"||Array.isArray(j)))throw Error()}catch{throw new BiliError("api","invalid_json",nativeHistory?-1:undefined)};if(n(j.code)!==0&&!acceptApiErrorData)throw new BiliError(n(j.code)===-101||n(j.code)===-111?"auth":"api",s(j.message)??(nativeHistory?"":"api_error"),n(j.code)??(nativeHistory?-1:undefined),r.status);return {data:j.data as Obj,headers:r.headers,apiCode:n(j.code)??0}}
  private cookieHeaders(h:Record<string,string|string[]>){const values=Object.keys(h).filter(k=>k.toLowerCase()==="set-cookie").flatMap(k=>Array.isArray(h[k])?h[k] as string[]:[h[k] as string]);const out:Record<string,string>={};for(const line of values){for(const part of line.split(/,(?=[^;,]+=)/)){const pair=part.split(";",1)[0],i=pair.indexOf("=");if(i>0)out[pair.slice(0,i).trim()]=pair.slice(i+1).trim()}}return out}
  private async getHtml(url:string):Promise<string>{const session=await this.getSession(),headers:Record<string,string>={"User-Agent":this.cfg.userAgent,"Accept-Language":this.cfg.acceptLanguage,"Accept":"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8","Referer":this.cfg.referer};if(session&&Object.keys(session.cookies).length)headers.Cookie=Object.keys(session.cookies).map(k=>k+"="+session.cookies[k]).join("; ");let r:BiliHttpResponse;try{r=await this.o.transport.request({method:"GET",url,headers})}catch(e){appLogger.e('BiliClient','Request failed');throw Object.assign(new BiliError("transport",e instanceof Error?e.message:String(e)),{cause:e})}if(r.status<200||r.status>=300)throw new BiliError("http","http_"+r.status,undefined,r.status);return decodeMediaText(r.body,'bili')}

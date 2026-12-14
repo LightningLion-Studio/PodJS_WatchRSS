@@ -45,3 +45,44 @@ test('HEVC-only WBI DASH keeps the existing MP4 legacy fallback instead of enabl
  const result=await createBiliClient({transport,secureStore:store}).resolvePlayback({cid:8,bvid:'BVsafe',preferMp4:true});
  expect(result.durl[0]?.url).toBe('https://fixture/avc.mp4');expect(transport.requests).toHaveLength(2);
 });
+
+describe("concurrent Bili entry reads",()=>{
+ test("route, screen and login state share a cold lookup and retry a rejected read",async()=>{
+  const secureStore=new Store();let reads=0;
+  secureStore.get=async()=>{if(++reads===1)throw Error("disk failure");return null;};
+  const client=createBiliClient({transport:new Queue([]),secureStore});
+  const first=await Promise.allSettled([client.getSession(),client.getSession(),client.getLoginState()]);
+  expect(first.map(r=>r.status)).toEqual(["rejected","rejected","rejected"]);
+  expect(reads).toBe(1);
+  expect(await Promise.all([client.getSession(),client.getSession(),client.getLoginState()])).toEqual([null,null,{status:"anonymous"}]);
+  expect(reads).toBe(2);
+ });
+ test("a late read cannot restore a logged out account or overwrite newer state",async()=>{
+  const secureStore=new Store();
+  const pending:((s:string)=>void)[]=[];
+  secureStore.get=()=>new Promise<string>(done=>pending.push(done));
+  const client=createBiliClient({transport:new Queue([]),secureStore});
+  const old=client.getSession();
+  await client.clearSession();
+  pending[0]!(JSON.stringify({cookies:{},updatedAt:1}));
+  expect(await old).toBeNull();
+  expect(await client.getSession()).toBeNull();
+  client.invalidateSession();
+  const stale=client.getSession();
+  client.invalidateSession();
+  const current=client.getSession();
+  pending[2]!(JSON.stringify({cookies:{},updatedAt:3}));
+  expect((await current)?.updatedAt).toBe(3);
+  pending[1]!(JSON.stringify({cookies:{},updatedAt:2}));
+  expect(await stale).toBeNull();
+  expect((await client.getSession())?.updatedAt).toBe(3);
+ });
+ test("malformed local data can be repaired without recreating the client",async()=>{
+  const secureStore=new Store();let reads=0;
+  secureStore.get=async()=>++reads===1?"[":JSON.stringify({cookies:{},updatedAt:1});
+  const client=createBiliClient({transport:new Queue([]),secureStore});
+  await expect(client.getSession()).rejects.toThrow();
+  expect((await client.getSession())?.updatedAt).toBe(1);
+  expect(reads).toBe(2);
+ });
+});
