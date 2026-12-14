@@ -1,4 +1,5 @@
 import type {SystemTextCache,SystemTextLineOptions} from '@podjs/framework/text';
+import {processMemoryBudgetBytes} from '@podjs/framework/memory';
 import type {ContentBlock} from './content';
 import {contentLayoutSteps,type NativeBlockLayouts} from './content-layout';
 import {readerFontResolver} from './font-assets';
@@ -47,7 +48,10 @@ export function prepareFirstText(source:Source,layouts:NativeBlockLayouts,width:
  const resolve=readerFontResolver({}),size=preset.body.fontSizeSp,options:SystemTextLineOptions[]=[];
  // Native metrics only. Never wrap a missing paragraph or fetch a font on
  // behalf of an unseen row. The raster service rounds each side up to 2^n.
- let budget=512*1024;
+ // A round 466px display can expose a partial fifth line. Reserve no more
+ // than 1/256 of the process limit and keep the portable 512 KiB default.
+ const limit=processMemoryBudgetBytes();
+ let budget=limit?Math.min(768*1024,limit/256):512*1024;
  const extent=(n:number)=>2**Math.ceil(Math.log2(n));
  const rows=contentLayoutSteps(prefix,width,size,()=>{throw Error('unexpected text measurement');},{},undefined,undefined,preset,layouts);
  for(const row of rows){

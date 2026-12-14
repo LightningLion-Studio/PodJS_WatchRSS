@@ -50,6 +50,19 @@ test('only a small native prefix is prefetched and the same article adopts it on
  expect(f.counts()).toEqual([0,1,0]);
  f.cache.close();
 });
+test('first text stays within the process share, padded texture bytes and six rows',async()=>{
+ const root=globalThis as {pod?:{memoryBudgetBytes?:()=>number}};
+ const previous=root.pod;
+ try{
+  for(const [mb,rows] of [[16,0],[64,2],[128,4],[256,6],[512,6]] as const){
+   root.pod={...previous,memoryBudgetBytes:()=>mb*1024*1024};
+   const f=fixture(),done=f.start();
+   await Promise.resolve();
+   expect(f.lines).toHaveLength(rows);
+   done?.(false);
+  }
+ }finally{if(previous)root.pod=previous;else delete root.pod;}
+});
 test('a dropped, replaced or unclaimed handoff releases its resources exactly once',async()=>{
  const f=fixture(),done=f.start();await Promise.resolve();done?.(false);done?.(true);
  expect(f.counts()).toEqual([1,0,1]);expect(takeFirstText(f.blocks)).toBeUndefined();
