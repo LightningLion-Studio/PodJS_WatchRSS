@@ -98,11 +98,17 @@ async function executeLibraryMutation(sql:string,params?:SqlParams,traceLabel?:s
  const count=await sqlite.executeChanges(sql,params as (string|number|null)[],traceLabel);
  notifyLibrarySqlCommit([{sql}],[count],kind);
 }
+type SqlStatements=Parameters<SqlDatabase['transaction']>[0];
+async function commitLibraryChanges(statements:SqlStatements,kind?:LibraryMutationKind){
+ const counts=await sqlite.transactionChanges(statements as {sql:string;params?:(string|number|null)[]}[]);
+ notifyLibrarySqlCommit(statements,counts,kind);
+ return counts;
+}
 const clearDatabase: SqlDatabase = {
   query: (sql, params, traceLabel) => sqlite.query(sql, params as (string | number | null)[],traceLabel),
   execute: (sql,params,traceLabel)=>executeLibraryMutation(sql,params,traceLabel),
-  transaction: async statements => {const counts=await sqlite.transactionChanges(statements as { sql: string; params?: (string | number | null)[] }[]);notifyLibrarySqlCommit(statements,counts);},
-  transactionChanges: async statements => {const changes=await sqlite.transactionChanges(statements as { sql: string; params?: (string | number | null)[] }[]);notifyLibrarySqlCommit(statements,changes);return changes;},
+  transaction: async statements => {await commitLibraryChanges(statements);},
+  transactionChanges: statements=>commitLibraryChanges(statements),
 };
 export const db:SqlDatabase={query:clearDatabase.query,execute:async(...args)=>{assertLibraryWritable();return clearDatabase.execute(...args);},transaction:async statements=>{assertLibraryWritable();return clearDatabase.transaction(statements);},transactionChanges:async statements=>{assertLibraryWritable();return clearDatabase.transactionChanges!(statements);},async transactionChangesCancellable(statements,onCancel){
  assertLibraryWritable();
@@ -428,7 +434,20 @@ function mapNote(row: Record<string, unknown>): Note {
   return { id: String(row.id), articleId: String(row.article_id), title: String(row.title ?? "笔记"), body: String(row.body), updatedAt: String(row.updated_at) };
 }
 const readerSpeech = new ReaderSpeech(new ConfiguredSpeechPort(new TtsConfigStore(),ttsTransport,()=>summaryAccountStore.read()),()=>delay(200).result);
-const sqlReadingProgress = new SqlReadingProgressStore({query:async(q,p)=>{await init();return db.query(q,p);},execute:async(q,p)=>{await init();return db.execute(q,p);},transaction:async(s)=>{await init();return db.transaction(s);},transactionChanges:async(s)=>{await init();return db.transactionChanges!(s);}},new ReadingProgressStore({get:async key=>kv.get<string>(key)??null,set:async(key,value)=>{kv.set(key,value);}}));
+// This store only changes article_reading_state and articles.reading_progress.
+// Cloud scheduling still observes the commit. Neither table change creates
+// or cancels an offline media job, so leave the queue's retry timer alone.
+async function commitReadingProgress(statements:SqlStatements) {
+ await init();
+ assertLibraryWritable();
+ return commitLibraryChanges(statements,'reading-progress');
+}
+const sqlReadingProgress = new SqlReadingProgressStore({
+ query:async(q,p)=>{await init();return db.query(q,p);},
+ execute:async(q,p)=>{await init();return db.execute(q,p);},
+ transaction:async statements=>{await commitReadingProgress(statements);},
+ transactionChanges:commitReadingProgress,
+},new ReadingProgressStore({get:async key=>kv.get<string>(key)??null,set:async(key,value)=>{kv.set(key,value);}}));
 type DownloadListener = (event: import('./ui/service').ArticleDownloadProgress) => void;
 const downloadListeners = new Map<string, Set<DownloadListener>>();
 const reportDownload = (id: string): DownloadListener => event => {
@@ -909,7 +928,12 @@ const offlineMediaQueue=new OfflineMediaQueue(db,{
  schedule:(ms,run)=>{const timer=delay(ms);let cancelled=false;void timer.result.then(()=>{if(!cancelled)run();}).catch(()=>{});return()=>{cancelled=true;timer.cancel();};},
 });
 let offlineMediaStarted=false;
-function startOfflineMediaQueue(){if(offlineMediaStarted)return;offlineMediaStarted=true;subscribeLibraryMutations(()=>{void offlineMediaQueue.wake().catch(()=>{});});void yieldWorkTurn().result.then(()=>offlineMediaQueue.wake()).catch(()=>{});}
+function startOfflineMediaQueue(){
+ if(offlineMediaStarted)return;
+ offlineMediaStarted=true;
+ subscribeLibraryMutations(()=>{void offlineMediaQueue.wake().catch(()=>{});},{skipReadingProgress:true});
+ void yieldWorkTurn().result.then(()=>offlineMediaQueue.wake()).catch(()=>{});
+}
 
 let localRssPromotionStarted=false,promotingLocalRss:Promise<void>|undefined;
 /** Durable local marker is removed only after a successful public-pool merge. */

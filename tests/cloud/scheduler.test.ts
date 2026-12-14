@@ -26,6 +26,27 @@ test('events received while syncing schedule one trailing run and never overlap'
  s.foreground(true);s.trigger();s.trigger();expect(count).toBe(1);finish!(true);await settle();expect(timer).toBeDefined();now=CLOUD_INTERVAL;timer!();expect(count).toBe(2);finish!(true);await settle();s.dispose();
 });
 
+test('progress commits reach sync but leave the offline media retry timer alone',async()=>{
+ const {subscribeLibraryMutations,notifyLibrarySqlCommit}=await import('../../src/core/library-mutations');
+ const sync:string[]=[],media:string[]=[];
+ const stopSync=subscribeLibraryMutations(kind=>sync.push(kind));
+ const stopMedia=subscribeLibraryMutations(kind=>media.push(kind),{skipReadingProgress:true});
+ try {
+  const progress=[{sql:'INSERT INTO article_reading_state VALUES(?)'},{sql:'UPDATE articles SET reading_progress=? WHERE id=?'}];
+  notifyLibrarySqlCommit(progress,[0,0],'reading-progress');
+  notifyLibrarySqlCommit(progress,[1,1],'reading-progress');
+  // Unclassified transactions (including a merge that also changes saves)
+  // continue to wake both observers even if some statements change no rows.
+  notifyLibrarySqlCommit([...progress,{sql:'UPDATE article_saved_states SET saved=?'}],[1,1,1]);
+  notifyLibrarySqlCommit([{sql:'DELETE FROM article_saved_states WHERE article_id=?'}],[1]);
+  expect(sync).toEqual(['reading-progress','library','library']);
+  expect(media).toEqual(['library','library']);
+  stopMedia();
+  notifyLibrarySqlCommit(progress,[1,1]);
+  expect(sync).toHaveLength(4);
+  expect(media).toHaveLength(2);
+ } finally {stopMedia();stopSync();}
+});
 test('committed reading/save/source mutations notify scheduling without UI refresh or derived cache noise',async()=>{
  const {subscribeLibraryMutations,notifyLibrarySqlCommit}=await import('../../src/core/library-mutations');let calls=0;const stop=subscribeLibraryMutations(()=>{calls++;});
  notifyLibrarySqlCommit([{sql:'UPDATE articles SET is_read=1 WHERE id=?'}]);notifyLibrarySqlCommit([{sql:'INSERT INTO article_reading_state VALUES(?)'}]);notifyLibrarySqlCommit([{sql:'DELETE FROM article_saved_states WHERE article_id=?'}]);expect(calls).toBe(3);
