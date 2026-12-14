@@ -47,15 +47,42 @@ function sourceAddresses(){
 }
 
 function oversized(variant:DouyinVideoVariant):boolean {
-  const sides=[variant.width,variant.height].filter(n=>Number.isFinite(n)&&n>0);
+  const {width,height}=variant;
   const label=labeledResolution(variant);
-  const edge=sides.length===2?Math.min(...sides):normalizedDouyinResolution(variant)??0;
+  const edge=Number.isFinite(width)&&width>0&&Number.isFinite(height)&&height>0
+    ?Math.min(width,height):normalizedDouyinResolution(variant)??0;
   return edge>DOUYIN_MAX_SHORT_EDGE||(label??0)>DOUYIN_MAX_SHORT_EDGE;
+}
+
+// Most restored rows are already clean. Prove that every address has a
+// unique owner before returning the original DTO. The full mapper below
+// handles ambiguous aliases, oversized renditions and malformed input.
+function hasIndependentSources(item:DouyinItem):boolean {
+  const owned=new Set<string>();
+  for(const variant of item.variants){
+    const primary=canonicalAddress(variant?.playUrl);
+    if(!primary||owned.has(primary)||oversized(variant))return false;
+    owned.add(primary);
+    if(!Array.isArray(variant.playUrls))continue;
+    let repeated=false;
+    for(const url of variant.playUrls){
+      if(url===variant.playUrl){
+        if(repeated)return false;
+        repeated=true;
+        continue;
+      }
+      const mirror=canonicalAddress(url);
+      if(!mirror||owned.has(mirror))return false;
+      owned.add(mirror);
+    }
+  }
+  return !item.playUrl||owned.has(canonicalAddress(item.playUrl));
 }
 
 /** Shared by wire DTOs and legacy playback records before they enter the app. */
 export function admitDouyinItem<T extends DouyinItem>(item:T):T|undefined {
   if(!item||typeof item.playUrl!=='string'||!Array.isArray(item.variants)||!item.variants.length)return item;
+  if(hasIndependentSources(item))return item;
   const address=sourceAddresses();
   const variants=item.variants.filter(v=>!!address(v?.playUrl));
   if(!variants.length)return item;

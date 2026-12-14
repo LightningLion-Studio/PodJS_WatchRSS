@@ -4,6 +4,8 @@ import type {DouyinHistoryStorage} from './types.ts';
 export interface DouyinStateChange {key:string;value:string|null}
 export interface DouyinStateStorage extends DouyinHistoryStorage {
   apply?(changes:readonly DouyinStateChange[]):Promise<void>;
+  /** True only when each nonempty getMany crosses a host work turn. */
+  readonly batchReadsYield?:boolean;
   getMany?(keys:readonly string[]):Promise<(string|null)[]>;
 }
 export async function applyDouyinState(storage:DouyinStateStorage,changes:readonly DouyinStateChange[]):Promise<void>{
@@ -19,7 +21,10 @@ const LEGACY=new Set(['douyin.history.v1','douyin.watched.v1','douyin.feed.v1','
  * legacy KV adapter is read/deleted only during a one-time, resumable migration. */
 export class DouyinSqlStateStorage implements DouyinStateStorage {
   private ready?:Promise<SqlDatabase>;
-  constructor(private readonly database:()=>Promise<SqlDatabase>,private readonly legacy:DouyinHistoryStorage){}
+  readonly batchReadsYield:boolean;
+  constructor(private readonly database:()=>Promise<SqlDatabase>,private readonly legacy:DouyinHistoryStorage,options?:{batchReadsYield:boolean}){
+    this.batchReadsYield=options?.batchReadsYield===true;
+  }
   private db():Promise<SqlDatabase>{return this.ready??=(async()=>{const db=await this.database();await db.execute('CREATE TABLE IF NOT EXISTS douyin_local_state (key TEXT PRIMARY KEY NOT NULL,value TEXT NOT NULL)');return db;})().catch(error=>{this.ready=undefined;throw error;});}
   async get(key:string):Promise<string|null>{
     if(LEGACY.has(key))return this.legacy.get(key);

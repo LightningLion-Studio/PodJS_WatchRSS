@@ -15,6 +15,26 @@ const old=(variants:DouyinVideoVariant[],playUrl=high.playUrl):DouyinItem=>({
   likeCount:0,commentCount:0,shareCount:0,collectCount:0,playUrl,variants,
 });
 
+test('a clean mirror keeps its owner, while cross-owner aliases and repeated primaries are filtered',()=>{
+ const a=variant('a',480,854),b=variant('b',480,854);
+ const mirror='https://fixture.invalid/media?sig=f';
+ a.playUrls=[a.playUrl,mirror];
+ b.playUrls=[b.playUrl,'https://fixture.invalid/other'];
+ const input=old([a,b],mirror);
+ expect(admitDouyinItem(input)).toBe(input);
+ b.playUrls.push('HTTPS://FIXTURE.INVALID:443/dir/../media?sig=f#duplicate');
+ const filtered=admitDouyinItem(input)!;
+ expect(filtered.playUrl).toBe('');
+ expect(filtered.variants.map(v=>v.playUrls)).toEqual([[a.playUrl],[b.playUrl,'https://fixture.invalid/other']]);
+ a.playUrls=[a.playUrl,a.playUrl];
+ expect(admitDouyinItem(old([a],a.playUrl))!.variants[0]!.playUrls).toEqual([a.playUrl]);
+});
+
+test('the current address is canonicalized independently of variant address spelling',()=>{
+ const signed=variant('a',480,854,{playUrl:'https://%2561.example/clip'});
+ expect(admitDouyinItem(old([signed],'https://%61.example/clip'))!.playUrl).toBe('');
+});
+
 test('4K HEVC is rejected even after HEVC capability confirmation',()=>{
   const fourK=variant('4k',3840,2160,{codec:'h265'});
   const low=variant('480',480,854);

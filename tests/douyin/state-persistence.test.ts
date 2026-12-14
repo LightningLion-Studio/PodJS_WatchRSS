@@ -8,10 +8,10 @@ import {douyinCodecRuntimePolicy} from '../../src/douyin/playback-selector.ts';
 import {DouyinClient} from '../../src/douyin/client.ts';
 import type {DouyinItem} from '../../src/douyin/types.ts';
 const item=(id:string):DouyinItem=>({awemeId:id,description:'title '+id,authorName:'作者🙂',authorId:'discard',createdAtSeconds:9,likeCount:3,commentCount:4,shareCount:5,collectCount:6,playUrl:'https://video/'+id,coverUrl:'https://cover/'+id,durationMs:100,variants:[{playUrl:'https://selected/'+id,codec:'h264',width:960,height:540,bitrate:10}]});
-function fixture(){
+function fixture(batchReadsYield=false){
  const raw=new Database(':memory:'),legacy=new Map<string,string>();let transactions=0,failAt=0,removeFailures=0;const reads:string[]=[],changes:DouyinStateChange[][]=[];
  const db:SqlDatabase={query:async(sql,params=[])=>raw.query(sql).all(...params as any[]) as any,execute:async(sql,params=[])=>{raw.query(sql).run(...params as any[]);},transaction:async statements=>{transactions++;if(failAt===transactions)throw Error('disk failure');raw.transaction(()=>{for(const s of statements)raw.query(s.sql).run(...(s.params??[]) as any[]);})();}};
- const storage=new DouyinSqlStateStorage(async()=>db,{get:async key=>{reads.push(key);return legacy.get(key)??null;},set:async()=>{throw Error('legacy is read-only');},remove:async key=>{if(removeFailures-->0)throw Error('cleanup failure');legacy.delete(key);}});
+ const storage=new DouyinSqlStateStorage(async()=>db,{get:async key=>{reads.push(key);return legacy.get(key)??null;},set:async()=>{throw Error('legacy is read-only');},remove:async key=>{if(removeFailures-->0)throw Error('cleanup failure');legacy.delete(key);}},{batchReadsYield});
  const apply=storage.apply.bind(storage);storage.apply=async c=>{changes.push(c.map(x=>({...x})));await apply(c);};
  return {raw,legacy,storage,reads,changes,failNext:()=>failAt=transactions+1,failAfter:(n:number)=>failAt=transactions+n,failCleanup:()=>removeFailures=1};
 }
@@ -170,8 +170,8 @@ test('short playback rows share bounded SQL transactions; history lookup reads o
  }finally{f.raw.close();}
 });
 
-test('cold queue restore reads metadata once and uses the final codec policy across all chunks',async()=>{
- const f=fixture();
+for(const worker of [false,true])test('cold queue restore reads metadata once and uses the final codec policy across all chunks ('+(worker?'worker':'portable')+')',async()=>{
+ const f=fixture(worker);
  const hw={codec:'h265',width:480,height:832,playUrl:'https://video/hevc',bitrate:500} as const;
  const avc={codec:'h264',width:360,height:640,playUrl:'https://video/avc',bitrate:500} as const;
  try{
@@ -181,6 +181,7 @@ test('cold queue restore reads metadata once and uses the final codec policy acr
   const read=f.storage.getMany.bind(f.storage),sizes:number[]=[];
   let chunk=0;
   f.storage.getMany=async keys=>{
+   if(worker)await new Promise<void>(done=>setTimeout(done,1));
    sizes.push(keys.length);
    if(keys.length===4&&++chunk===2)douyinCodecRuntimePolicy.confirmHevcSize(hw,true,true);
    return read(keys);

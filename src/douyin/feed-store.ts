@@ -174,7 +174,9 @@ export class DouyinFeedStore {
         if(selected===item)this.durableItems.set(item,{...memo,revision,policy});
         if(selected)items.push(selected);
       }
-      await yieldWorkTurn().result;
+      // A worker query for the next four rows already returns control to
+      // the host. Keep the final yield and all portable adapter yields.
+      if(i+4>=metadata.ids.length||!this.storage.batchReadsYield)await yieldWorkTurn().result;
     }
     // Decoder discovery or a memory warning can change selection while I/O
     // is pending. The published snapshot must follow one consistent policy.
@@ -227,7 +229,8 @@ export class DouyinFeedStore {
     // bounded comparison, encoding and failure handling below.
     let cursor=0;
     while(cursor<snapshot.items.length&&items.length<limit){
-      await yieldWorkTurn().result;
+      // The ownership query above can supply the first work turn.
+      if(cursor||!this.storage.batchReadsYield)await yieldWorkTurn().result;
       traceServiceWork('douyin.store.normalize',()=>{
         const start=cursor,deadline=Date.now()+2,priorCount=compare.length,policy=selectionPolicy();
         do{
