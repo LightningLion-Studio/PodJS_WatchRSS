@@ -870,6 +870,16 @@ export default function WatchRSS(props: {
       setLoading(false);
     }
   }
+  // Publish the route and its loading state together. Mounting with the
+  // previous feed first would build and immediately dispose a whole list.
+  function openChannelFeed(channelId: string) {
+    return batch(() => {
+      setFeedVisibleCount(12);
+      setFeedHasMore(false);
+      setPage("articles", { channelId });
+      return loadFeedArticles(channelId, 12, true);
+    });
+  }
   async function loadFeedArticles(
     channelId: string,
     limit = feedVisibleCount(),
@@ -1880,10 +1890,7 @@ export default function WatchRSS(props: {
     else if (channel.url === "builtin:douyin")
       await douyinNavigate({ name: "entry" });
     else {
-      setFeedVisibleCount(12);
-      setFeedHasMore(false);
-      setPage("articles", { channelId: channel.id });
-      await loadFeedArticles(channel.id, 12, true);
+      await openChannelFeed(channel.id);
     }
   };
 
@@ -1980,10 +1987,7 @@ export default function WatchRSS(props: {
               openDouyin={douyinNavigate}
               openFeed={(channel) => {
                 if(!allowsRssSource(teenMode(),channel.url)){goHome();return;}
-                setFeedVisibleCount(12);
-                setFeedHasMore(false);
-                setPage("articles", { channelId: channel.id });
-                void loadFeedArticles(channel.id, 12, true);
+                void openChannelFeed(channel.id);
               }}
               channelAction={channelAction}
               openInformation={informationNavigate}
