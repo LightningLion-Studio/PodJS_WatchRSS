@@ -1,4 +1,4 @@
-import {hasShapedPrefix,takeFirstText} from '../reader/first-text';
+import {FIRST_TEXT_OVERSCAN,fillFirstWindow,hasShapedPrefix,takeFirstText} from '../reader/first-text';
 import {progressiveReaderAllowed,refreshWatchClientFeatures} from '../cloud/client-features-host';
 import {debugGate} from '../debug/gate';
 import {readerTextLineOptions,requiresReaderSystemText} from '../reader/system-text';
@@ -6,7 +6,7 @@ import frameworkLock from '../../framework.lock.json';
 import {watchAppVersion} from '../core/app-version';
 import {resolvedReaderStyle,type TypographyRole} from '../reader/preset';
 import {localPageIndex} from '../reader/book-page-index';
-import {requestFramePreparation,cancelFramePreparation} from '@podjs/framework/text-layout';
+import {framePreparationSlackMs,requestFramePreparation,cancelFramePreparation} from '@podjs/framework/text-layout';
 import {atlasWidthBatch} from '@podjs/framework/progressive-pages';
 import {ProgressiveBook,type BookPosition} from '../reader/progressive-book';
 import {SourcePageBook} from '../reader/source-page-book';
@@ -234,7 +234,17 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
       // A replacement preparation can start at row zero while the reader is
       // already farther down. Never shrink the published window to that prefix.
       if(geometry.height<(untrack(prepared)?.layout.height??0))return;
-      setPrepared({...snapshot,layout:geometry,complete:false,scope:source});
+      batch(()=>{
+        // Infinity denotes a host with no frame budget. Keep synchronous
+        // overscan there, including QuickJS hosts without browser timers.
+        if(ready&&!untrack(prepared)&&!hasMedia()&&!props.autoStart&&!props.preparingChapter&&props.active&&
+           scroller.offset()===0&&Number.isFinite(framePreparationSlackMs())){
+          cancelFirstWindow=fillFirstWindow(snapshot.entries,props.header?.length??0,viewportHeight-headerHeight(),fullWindow(),{
+            publish:setFirstWindow,request:requestFramePreparation,cancel:cancelFramePreparation,
+          });
+        }
+        setPrepared({...snapshot,layout:geometry,complete:false,scope:source});
+      });
     };
     const first=!untrack(prepared),revision=++preparationRevision;prefixPreparing=true;
     const previewRows=16;
@@ -1177,6 +1187,11 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
     return {minY:offset+geom.minScreenY,maxY:offset+geom.maxScreenY};
   });
   const hasMedia=createMemo(()=>!imported&&props.blocks.some(block=>block.type!=="text"));
+  const fullWindow=createMemo(()=>hasMedia()?0:Math.ceil((props.height+160)/Math.max(1,props.fontSize*(props.preset?.body.lineHeightEm??1.35))));
+  const [firstWindow,setFirstWindow]=createSignal<number>();
+  const minimumRows=createMemo(()=>firstWindow()??fullWindow());
+  let cancelFirstWindow:(()=>void)|undefined;
+  onCleanup(()=>cancelFirstWindow?.());
   const updateMediaRatio=(block:Exclude<ContentBlock,{type:"text"}>,blockIndex:number,width:number,height:number)=>{
     untrack(()=>{
       const ratio=width/height;
@@ -1227,7 +1242,7 @@ function ReaderBodyImpl(props:ReaderBodyProps&{
   return <View debugName="ReaderViewport" accessibilityHint={totalBookPages()===undefined?undefined:`共 ${totalBookPages()} 页`} class="absolute left-[0] right-[0]" style={{insetT:props.top??40,height:props.height,bgColor:props.preset?readerColor(props.preset.background.colorArgb):"#000000"}}>
     {props.preset&&<ReaderBackground background={props.preset.background} snapshot={backgrounds()} width={props.width} height={props.height} active={props.active}/>}
     <Show when={props.pageMode} fallback={<>
-    <ScrollEntries onOffsetChange={()=>saveAfterMovement(Date.now())} retainRows={0} reuseMinimum={!hasMedia()} recycleBufferRows={hasMedia()?0:2} minRows={hasMedia()?0:Math.ceil((props.height+160)/Math.max(1,props.fontSize*(props.preset?.body.lineHeightEm??1.35)))} recycleKey={entry=>(entry.data as ReaderRow|undefined)?.kind==="text"?"reader-text":undefined} entryEquals={(a,b)=>!!a.data&&!!b.data&&a.key===b.key&&a.top===b.top&&a.height===b.height&&a.onPress===b.onPress&&readerRowEquals(a.data as ReaderRow,b.data as ReaderRow)} onManualScroll={manualScroll} onScrollStateChange={moving=>{setScrolling(moving);props.onMoving?.(moving);if(moving&&!followingSpeech)manualScroll();if(!moving)saveAfterMovement(Date.now());}} controller={scroller} height={props.height} padding={14} verticalPadding={0} gap={0} inputActive={()=>props.active&&restored()} onLongPress={props.onSpeechControls?contact=>{if(tapTimer){tapTimer();tapTimer=undefined;}handle.pause();const anchor=pressedSpeechAnchor(layout(),blocks(),contact.startX-(props.touchOrigin?.left??0),contact.startY-(props.touchOrigin?.top??0)-(props.top??40),scroller.offset(),headerHeight(),props.width,(text,slot)=>getOps().measureText(text,slot),14,systemCaretsMap);if(anchor?.contentBlockIndex!==undefined)appLogger.d("ReadAloudTouch",`${imported?"imported chunk":"content block"}=${anchor.contentBlockIndex} position=Offset(${contact.startX}, ${contact.startY-(props.top??40)}) offset=${anchor.contentCharOffset??null} text=<redacted>`);props.onSpeechControls?.(imported&&anchor?.contentBlockIndex!==undefined?{importedChunkIndex:anchor.contentBlockIndex,importedCharOffset:anchor.contentCharOffset??0}:anchor);}:undefined} entries={props.header??[]} footerEntries={footerReady()?props.footer??[]:[]} indexedEntries={indexedEntries()}/>
+    <ScrollEntries onOffsetChange={()=>saveAfterMovement(Date.now())} retainRows={0} reuseMinimum={!hasMedia()} recycleBufferRows={hasMedia()?0:2} overscan={firstWindow()===undefined?80:FIRST_TEXT_OVERSCAN} minRows={minimumRows} recycleKey={entry=>(entry.data as ReaderRow|undefined)?.kind==="text"?"reader-text":undefined} entryEquals={(a,b)=>!!a.data&&!!b.data&&a.key===b.key&&a.top===b.top&&a.height===b.height&&a.onPress===b.onPress&&readerRowEquals(a.data as ReaderRow,b.data as ReaderRow)} onManualScroll={manualScroll} onScrollStateChange={moving=>{setScrolling(moving);props.onMoving?.(moving);if(moving&&!followingSpeech)manualScroll();if(!moving)saveAfterMovement(Date.now());}} controller={scroller} height={props.height} padding={14} verticalPadding={0} gap={0} inputActive={()=>props.active&&restored()} onLongPress={props.onSpeechControls?contact=>{if(tapTimer){tapTimer();tapTimer=undefined;}handle.pause();const anchor=pressedSpeechAnchor(layout(),blocks(),contact.startX-(props.touchOrigin?.left??0),contact.startY-(props.touchOrigin?.top??0)-(props.top??40),scroller.offset(),headerHeight(),props.width,(text,slot)=>getOps().measureText(text,slot),14,systemCaretsMap);if(anchor?.contentBlockIndex!==undefined)appLogger.d("ReadAloudTouch",`${imported?"imported chunk":"content block"}=${anchor.contentBlockIndex} position=Offset(${contact.startX}, ${contact.startY-(props.top??40)}) offset=${anchor.contentCharOffset??null} text=<redacted>`);props.onSpeechControls?.(imported&&anchor?.contentBlockIndex!==undefined?{importedChunkIndex:anchor.contentBlockIndex,importedCharOffset:anchor.contentCharOffset??0}:anchor);}:undefined} entries={props.header??[]} footerEntries={footerReady()?props.footer??[]:[]} indexedEntries={indexedEntries()}/>
     </>}><Show when={restored()&&!failedPageLayout()?bookPage():undefined} fallback={progressivePage?<View class="absolute inset-0 items-center justify-center">
       <Show when={failedPageLayout()}><View onPress={()=>progressiveBook()?.retry()} focusable accessibilityRole="button" class="h-[48] items-center justify-center">
         <Text class="text-sm text-[#f5f5f5]">排版失败，点此重试</Text>

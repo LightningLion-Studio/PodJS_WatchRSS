@@ -1,5 +1,5 @@
 import {expect,test} from 'bun:test';
-import {hasShapedPrefix,prepareFirstText,takeFirstText} from '../../src/reader/first-text';
+import {fillFirstWindow,hasShapedPrefix,prepareFirstText,takeFirstText} from '../../src/reader/first-text';
 import {prepareReaderFirstBatch} from '../../src/reader/platform-layout';
 import type {ContentBlock} from '../../src/reader/content';
 import {defaultReaderPreset} from '../../src/reader/preset';
@@ -83,4 +83,33 @@ test('unavailable raster, errors and pre-layout cancellation leave no pending ow
  const h=fixture();h.deps.timeout=()=>{throw Error('timer unavailable');};
  const ready=h.start();await Promise.resolve();ready?.(true);
  expect(h.counts()).toEqual([1,0,1]);expect(takeFirstText(h.blocks)).toBeUndefined();
+});
+
+test('first paint keeps edge rows and fills one spare row at a time',()=>{
+ const scheduled=new Set<()=>void>(),sizes:(number|undefined)[]=[];
+ const host={publish:(size:number|undefined)=>sizes.push(size),request:(fn:()=>void)=>scheduled.add(fn),cancel:(fn:()=>void)=>scheduled.delete(fn)};
+ const entries=Array.from({length:16},(_,i)=>({top:24*i}));
+ const tick=()=>{const fn=[...scheduled][0]!;scheduled.delete(fn);fn();};
+ // Two header entries, with the fifth body line exactly on the overscan edge.
+ const stop=fillFirstWindow(entries,2,92,10,host);
+ expect(sizes).toEqual([7]);
+ for(let i=0;i<3;i++)tick();
+ expect(sizes).toEqual([7,8,9,undefined]);
+ expect(scheduled.size).toBe(0);
+ stop?.();
+ expect(fillFirstWindow(entries,2,92,7,host)).toBeUndefined();
+ expect(fillFirstWindow(entries,2,92,99,host)).toBeUndefined();
+ expect(scheduled.size).toBe(0);
+});
+
+test('an article closed before the second frame leaves no scheduled padding or stale publication',()=>{
+ const scheduled=new Set<()=>void>(),sizes:(number|undefined)[]=[];
+ const stop=fillFirstWindow([{top:0},{top:32}],1,-10,9,{
+  publish:n=>sizes.push(n),request:fn=>scheduled.add(fn),cancel:fn=>scheduled.delete(fn),
+ });
+ const [late]=scheduled;
+ expect(sizes).toEqual([1]);
+ stop!();stop!();late!();
+ expect(scheduled.size).toBe(0);
+ expect(sizes).toEqual([1]);
 });

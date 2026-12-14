@@ -11,6 +11,32 @@ interface Host {
  prefetch(lines:readonly SystemTextLineOptions[],cache:SystemTextCache):()=>void;
  timeout(ms:number):{result:Promise<unknown>;cancel():void};
 }
+
+// The virtual list always covers the viewport, independently of this
+// minimum. Stage only spare text rows, never the document or its extent.
+export const FIRST_TEXT_OVERSCAN=4;
+export function fillFirstWindow(entries:readonly {top:number}[],headerRows:number,bodyHeight:number,minimum:number,host:{
+ publish(rows:number|undefined):void;
+ request(fn:()=>void):void;
+ cancel(fn:()=>void):void;
+}){
+ let count=headerRows;
+ for(const entry of entries){
+  if(entry.top>bodyHeight+FIRST_TEXT_OVERSCAN)break;
+  count++;
+ }
+ if(!Number.isSafeInteger(minimum)||count>=minimum||minimum>32)return;
+ let pending=true;
+ const fill=()=>{
+  if(!pending)return;
+  if(++count>=minimum){pending=false;host.publish(undefined);return;}
+  host.publish(count);
+  if(pending)host.request(fill);
+ };
+ host.publish(count);
+ host.request(fill);
+ return ()=>{if(pending){pending=false;host.cancel(fill);}};
+}
 type Source=readonly ContentBlock[];
 type Handoff={cache:SystemTextCache;cancel():void;discard():void};
 const pending=new WeakMap<Source,Handoff>();

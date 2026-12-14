@@ -7,7 +7,7 @@ import {routeActivity} from './route-activity.tsx';
 import {routeMemory} from '../navigation/activity-navigation.ts';
 import {listVerticalPadding} from './responsive-layout.ts';
 export type {ScrollEntry,PositionedScrollEntry,IndexedScrollEntries} from "@podjs/framework/variable-list";
-type Props=Omit<Parameters<typeof VariableList>[0],"restorationOwner"|"overscan"|"refreshDistance">;
+type Props=Omit<Parameters<typeof VariableList>[0],"restorationOwner"|"refreshDistance">;
 export function ScrollEntries(props:Props) {
  const metrics=getDisplayMetrics();
  const defaultRound=createMemo(()=>metrics.shape==='round'&&!props.controller&&!props.fixed?{
