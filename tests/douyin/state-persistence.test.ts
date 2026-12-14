@@ -156,6 +156,79 @@ test('RVRESCAP4-03 rewrites all affected snapshots by source and preserves unrel
  }finally{f.raw.close();}
 });
 
+for(const cost of [0,1,3])test(`queue encoding respects the time and row budgets (${cost}ms per encode)`,async()=>{
+ const f=fixture(true),originalNow=Date.now;
+ let now=originalNow(),group=0;
+ const groups:number[]=[];
+ try{
+  Date.now=()=>now;
+  const items=Array.from({length:11},(_,i)=>{
+   const row=item(String(i));
+   return {...row,toJSON(){
+    if(!group)queueMicrotask(()=>{groups.push(group);group=0;});
+    group++;now+=cost;
+    return row;
+   }};
+  });
+  await new DouyinFeedStore(f.storage).save(QUEUE_KEY,{items,cursor:null,hasMore:false,anchorAwemeId:'2',savedAtMillis:8,resolved:{}});
+  expect(groups.reduce((a,b)=>a+b,0)).toBe(items.length);
+  expect(Math.max(...groups)).toBe(cost===0?4:cost===1?2:1);
+ }finally{Date.now=originalNow;f.raw.close();}
+});
+
+for(const worker of [false,true])test(`a cold save compares known rows in order and rewrites only missing or changed records (worker=${worker})`,async()=>{
+ const f=fixture(worker);
+ try{
+  const items=Array.from({length:11},(_,i)=>item(String(i)));
+  const snapshot={items,cursor:null,hasMore:false,anchorAwemeId:'3',savedAtMillis:8,resolved:{'5':40}};
+  await new DouyinFeedStore(f.storage).save(QUEUE_KEY,snapshot);
+  await f.storage.remove(playbackItemKey('6'));
+  items[2]!.description='edited';
+  items[5]!.description='stale';
+  const read=f.storage.getMany.bind(f.storage),calls:string[][]=[];
+  f.storage.getMany=async keys=>{
+   if(keys[0]?.startsWith('douyin.playback-item.'))calls.push([...keys]);
+   return read(keys);
+  };
+  f.changes.length=0;
+  await new DouyinFeedStore(f.storage).save(QUEUE_KEY,{...snapshot,resolved:{'5':38},anchorAwemeId:'6'});
+  expect(calls.flat()).toEqual(items.map(row=>playbackItemKey(row.awemeId)));
+  expect(calls.map(c=>c.length)).toEqual(worker?[4,4,3]:Array(11).fill(1));
+  expect(f.changes.flat().map(c=>c.key).filter(k=>k.startsWith('douyin.playback-item.'))).toEqual(['2','6'].map(playbackItemKey));
+  const loaded=await new DouyinFeedStore(f.storage).read(QUEUE_KEY);
+  expect(loaded.items.map(row=>row.awemeId)).toEqual(items.map(row=>row.awemeId));
+  expect(loaded.items[2]?.description).toBe('edited');
+  expect(loaded.items[5]?.description).toBe('title 5');
+  expect(loaded.anchorAwemeId).toBe('6');
+ }finally{f.raw.close();}
+});
+
+for(const failure of ['short','rejected'])test(`a ${failure} prior-row read cannot overwrite newer playback or publish an anchor`,async()=>{
+ const f=fixture(true);
+ try{
+  const items=Array.from({length:8},(_,i)=>item(String(i)));
+  const snapshot={items,cursor:null,hasMore:false,anchorAwemeId:'1',savedAtMillis:9,resolved:{'7':25}};
+  await new DouyinFeedStore(f.storage).save(QUEUE_KEY,snapshot);
+  const read=f.storage.getMany.bind(f.storage);
+  f.storage.getMany=async keys=>{
+   const values=await read(keys);
+   if(keys[0]!==playbackItemKey('4')||keys.length===1)return values;
+   if(failure==='rejected')throw Error('SQL read failed');
+   return values.slice(0,-1);
+  };
+  const store=new DouyinFeedStore(f.storage);
+  items[7]!.description='old';
+  const stale={...snapshot,anchorAwemeId:'4',resolved:{}};
+  await expect(store.save(QUEUE_KEY,stale)).rejects.toThrow(failure==='short'?'Incomplete Douyin playback comparison':'SQL read failed');
+  f.storage.getMany=read;
+  expect(JSON.parse((await f.storage.get(snapshotRecordKey(QUEUE_KEY)))!).anchorAwemeId).toBe('1');
+  await store.save(QUEUE_KEY,stale);
+  const loaded=await store.read(QUEUE_KEY);
+  expect(loaded.anchorAwemeId).toBe('4');
+  expect(loaded.items[7]?.description).toBe('title 7');
+ }finally{f.raw.close();}
+});
+
 test('short playback rows share bounded SQL transactions; history lookup reads only the requested slot',async()=>{
  const f=fixture();try{
   const rows=Array.from({length:16},(_,i)=>item('row-'+i)),feed=new DouyinFeedStore(f.storage);
