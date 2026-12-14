@@ -217,6 +217,7 @@ function filterFragment(root:Element,exclude:(node:Element)=>boolean):Element {
 }
 export interface ContentSignal {
  readonly aborted:boolean;
+ readonly yieldTurn?:()=>{result:Promise<void>;cancel():void};
  addEventListener(type:'abort',listener:()=>void,options?:{once:boolean}):void;
  removeEventListener(type:'abort',listener:()=>void):void;
 }
@@ -227,7 +228,7 @@ async function nativeFragment(raw:string,signal?:ContentSignal):Promise<Element|
  const {requestHtmlFragment}=await import('@podjs/framework/html-slices');
  if(signal?.aborted)throw Error('HTML parse cancelled');
  let tree:Element|null=null;
- const task=requestHtmlFragment(raw,value=>tree=value);
+ const task=requestHtmlFragment(raw,value=>tree=value,signal?.yieldTurn?{yieldTurn:signal.yieldTurn}:undefined);
  const cancel=()=>task.cancel();signal?.addEventListener('abort',cancel,{once:true});
  try{await task.done;if(signal?.aborted)throw Error('HTML parse cancelled');return tree;}
  finally{signal?.removeEventListener('abort',cancel);}
@@ -245,6 +246,7 @@ export async function extractReadableHtmlAsync(raw:string,baseUrl:string,signal?
  * The framework bounds each work unit; only the visible row window is mounted. */
 async function parsePlainContentAsync(raw:string,signal?:ContentSignal):Promise<ContentBlock[]> {
  const {prepareTextLayout,yieldWorkTurn}=await import("@podjs/framework/text-layout");
+ if(signal?.aborted)throw Error("HTML parse cancelled");
  const blocks:ContentBlock[]=[];
  function* steps():Generator<void,ContentBlock[]> {
   for(const chunk of textWorkChunks(raw)) {
@@ -253,7 +255,7 @@ async function parsePlainContentAsync(raw:string,signal?:ContentSignal):Promise<
   }return blocks;
  }
  let result:ContentBlock[]|undefined,key=0;
- const task=prepareTextLayout(steps(),{key:()=>key++,entry:()=>undefined,publish:snapshot=>result=snapshot.layout},{yieldTurn:yieldWorkTurn});
+ const task=prepareTextLayout(steps(),{key:()=>key++,entry:()=>undefined,publish:snapshot=>result=snapshot.layout},{yieldTurn:signal?.yieldTurn??yieldWorkTurn});
  const cancel=()=>task.cancel();signal?.addEventListener('abort',cancel,{once:true});
  try{await task.done;if(signal?.aborted)throw Error('HTML parse cancelled');return result??[];}
  finally{signal?.removeEventListener('abort',cancel);}

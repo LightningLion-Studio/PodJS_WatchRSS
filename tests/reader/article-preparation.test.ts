@@ -2,7 +2,7 @@ import {expect,test} from 'bun:test';
 import {fixture} from '../sync/ble-v2-fixture';
 import {ArticlePreparation} from '../../src/reader/article-preparation';
 import {mapArticle,readReaderMetadata} from '../../src/reader/metadata';
-import {parseContent,type ContentBlock} from '../../src/reader/content';
+import {parseContent,parseContentAsync,type ContentBlock} from '../../src/reader/content';
 import {appendArticleMedia} from '../../src/reader/media';
 import type {SqlDatabase} from '../../src/core/types';
 import escaped from '../fixtures/ifanr-13790-sanitized.json';
@@ -184,4 +184,53 @@ test('a saved position can reuse parsed content without warming the top of the d
   }
   expect(shapes).toBe(0);prep.clear();
  }finally{f.sql.close();}
+});
+
+test('speculative preparation yields to input and an open article can claim the pending idle turn',async()=>{
+ const f=await feed();
+ try{
+  for(const action of ['take','cancel'] as const){
+   let waits=0,cancelled=0,finished=0,useful=0;
+   const hold=()=>{
+    if(++waits<3)return idle();
+    let reject!:(e:Error)=>void;
+    return {result:new Promise<void>((_,no)=>{reject=no;}),cancel(){cancelled++;reject(Error('turn cancelled'));}};
+   };
+   const prep=new ArticlePreparation(f.db,()=>true,hold,async(raw,signal)=>{
+    const turn=signal?.yieldTurn?.();
+    if(turn){
+     signal?.addEventListener('abort',turn.cancel);
+     try{await turn.result;}finally{finished++;}
+    }
+    useful++;
+    return parseContent(raw);
+   });
+   const stop=prep.prepare(channel,[item(1)]);
+   await turn();
+   expect([waits,finished,useful]).toEqual([3,0,0]);
+   const value=action==='take'?prep.take('90','1',body(1)):undefined;
+   stop();
+   if(value)expect(await value).toEqual(parseContent(body(1)));
+   await turn();
+   expect([cancelled,finished,useful]).toEqual([1,1,action==='take'?1:0]);
+   expect(prep.take('90','1',body(1))).toBeUndefined();
+  }
+ }finally{f.sql.close();}
+});
+
+test('plain text uses idle turns, including cancellation across the async parser import',async()=>{
+ for(const cancel of [false,true]){
+  let waits=0;
+  const signal={aborted:false,addEventListener(){},removeEventListener(){},yieldTurn:()=>{waits++;return idle();}};
+  const raw='第一段\n\nSecond line. '.repeat(600);
+  const parsed=parseContentAsync(raw,signal);
+  if(cancel){
+   signal.aborted=true;
+   await expect(parsed).rejects.toThrow('cancelled');
+   expect(waits).toBe(0);
+  }else{
+   expect(await parsed).toEqual(await parseContentAsync(raw));
+   expect(waits).toBeGreaterThan(0);
+  }
+ }
 });

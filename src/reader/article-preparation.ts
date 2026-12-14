@@ -1,4 +1,4 @@
-import {yieldIdleFrame} from '@podjs/framework/text-layout';
+import {yieldIdleFrame,yieldWorkTurn} from '@podjs/framework/text-layout';
 import type {SqlDatabase} from '../core/types';
 import {isImportedContentUrl} from '../core/imported-content';
 import type {Channel,Article} from '../ui/service';
@@ -8,8 +8,23 @@ import {parseContentAsync,type ContentBlock,type ContentSignal} from './content'
 // Some PodJS hosts have no DOM AbortController. There is only one scheduled
 // parser task at a time per signal, and no browser object crosses the bridge.
 class ParseSignal implements ContentSignal {
+ constructor(private idle:typeof yieldIdleFrame){}
  aborted=false;
+ private claimed=false;
+ private wake?:()=>void;
  private listener?:()=>void;
+ // Once the reader takes ownership, it need not wait for the next idle
+ // frame. Only the pending slice is woken, later slices use normal turns.
+ yieldTurn=()=>{
+  if(this.claimed)return yieldWorkTurn();
+  const wait=this.idle();
+  const result=new Promise<void>((resolve,reject)=>{
+   this.wake=()=>{resolve();wait.cancel();};
+   void wait.result.then(resolve,reject);
+  });
+  return {result:result.finally(()=>{this.wake=undefined;}),cancel:()=>wait.cancel()};
+ };
+ promote(){this.claimed=true;this.wake?.();}
  addEventListener(_type:'abort',listener:()=>void){this.listener=listener;}
  removeEventListener(_type:'abort',listener:()=>void){if(this.listener===listener)this.listener=undefined;}
  cancel(){this.aborted=true;this.listener?.();this.listener=undefined;}
@@ -78,7 +93,7 @@ export class ArticlePreparation {
     }
     continue;
    }
-   const signal=new ParseSignal();
+   const signal=new ParseSignal(this.idle);
    const blocks=this.parse(raw,signal).catch(()=>undefined);
    session.entries.set(key,{raw,signal,blocks});
    const result=await blocks;
@@ -101,6 +116,7 @@ export class ArticlePreparation {
    return;
   }
   if(reused){entry.signal.cancel();entry.layout?.(false);return;}
+  entry.signal.promote();
   entry.layout?.(true);
   return entry.blocks;
  }
