@@ -8,12 +8,8 @@ plugin({name:"scroll-recycle-solid",setup(builder){builder.onLoad({filter:/\/Hom
 type Element={props:any};
 mock.module("@pocketjs/framework/renderer",()=>({createComponent,mergeProps,memo:createMemo,effect:createRenderEffect}));
 mock.module("@pocketjs/framework/components",()=>({Text:(props:any)=>({props}),View:(props:any):Element=>{const children=createMemo(()=>props.children);return {props:{get children(){return children();},get style(){return props.style;}}};}}));
-mock.module("@pocketjs/framework/gesture",()=>({createGesture:()=>{}}));
-mock.module("@pocketjs/framework/kinetics",()=>({bindDpadScroll:()=>{},createScroller:()=>{throw new Error("unexpected internal scroller");}}));
-mock.module("@pocketjs/framework/lifecycle",()=>({onFrame:()=>{}}));
-mock.module("@pocketjs/framework/input",()=>({pressNode:()=>{},hitNode:()=>{}}));
-mock.module("@pocketjs/framework/devtools",()=>({frameProfileStart:()=>0,frameProfileRecord:()=>{}}));
 
+mock.module("@podjs/framework/watch",()=>({getDisplayMetrics:()=>({logicalWidth:233,logicalHeight:233,physicalWidth:466,physicalHeight:466,density:2,shape:"round",safeInsets:{top:0,right:0,bottom:0,left:0}})}));
 let scroll:any,measurements=0;
 mock.module("@pocketjs/framework/host",()=>({getOps:()=>({measureText:(text:string)=>{measurements++;return Array.from(text).length*10;}})}));
 mock.module("../src/ui/ScrollEntries.tsx",()=>({ScrollEntries:(props:any)=>{scroll=props;return null;}}));

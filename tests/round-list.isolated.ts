@@ -26,16 +26,21 @@ test('default controller below a notice places every real row within the physica
  const first=nodes(tree)[2];expect(rectInsideCircle({x:18,y:80+first.props.style.insetT,width:197,height:48},{cx:116.5,cy:116.5,radius:116.5},2)).toBe(true);
  expect(max).toBeCloseTo(canvas.props.style.height-153,8);dispose();expect(frames.size).toBe(0);
 });
-test('rectangular, fixed, explicit opt-out and document-owned controllers keep their previous geometry',()=>{
+test('rectangular, fixed, explicit opt-out and document-owned lists apply only their display padding',()=>{
  for(const options of [{shape:'rect'},{shape:'round',round:null},{shape:'round',fixed:true},{shape:'round',controller:createScrollerWith(createSignal,{max:()=>100})}]){
   shape=options.shape;let dispose!:()=>void;const tree=createRoot(d=>{dispose=d;return ScrollEntries({height:233,entries:[{height:48,render:()=>null}],...options});});
-  expect(nodes(tree)[2].props.style.insetT).toBe(18);expect(nodes(tree)[1].props.style.height).toBe(84);dispose();
+  const inset=shape==='rect'?10:18;
+  expect(nodes(tree)[2].props.style.insetT).toBe(inset);
+  expect(nodes(tree)[1].props.style.height).toBe(48+inset*2);dispose();
  }
 });
 test('explicit centered menu viewport supersedes the bottom-aligned default',()=>{
  shape='round';let dispose!:()=>void;
- const tree=createRoot(d=>{dispose=d;return ScrollEntries({height:80,padding:12,round:{width:233,height:233,viewport:{x:18,y:76.5,width:197}},entries:[{height:48,render:()=>null}]});});
- expect(nodes(tree)[2].props.style.insetT).toBe(12);dispose();
+ // Horizontal padding does not override the display's vertical padding.
+ for(const verticalPadding of [undefined,12]){
+  const tree=createRoot(d=>{dispose=d;return ScrollEntries({height:80,padding:12,verticalPadding,round:{width:233,height:233,viewport:{x:18,y:76.5,width:197}},entries:[{height:48,render:()=>null}]});});
+  expect(nodes(tree)[2].props.style.insetT).toBe(verticalPadding??18);dispose();
+ }
 });
 test('source/V3 dimensions: buttons fit; scope background cannot fit but measured text can',()=>{
  for(const padding of [18,22,24])for(const height of [48,52,70,84])expect(roundRowRange({height},{width:233,height:233},233,padding)).toBeDefined();

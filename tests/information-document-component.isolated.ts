@@ -451,7 +451,8 @@ test("a cancelled old title paragraph failure cannot report after the newer gene
   await releaseLayouts(request => !isTitleRequest(request));
   const old = [...requests].reverse().find(request => isTitleRequest(request) && !request.cancelled && !request.settled)!;
   expect(old).toBeDefined();
-  expect(old.options.widthPx).toBe(380);
+  // InformationDocument keeps 14 logical pixels on each side at 2x density.
+  expect(old.options.widthPx).toBe((233 - 28) * 2);
   setWidth(180);
   expect(old.cancelled).toBe(true);
   await releaseLayouts(request => request !== old);
