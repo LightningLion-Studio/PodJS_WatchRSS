@@ -13,6 +13,7 @@ export interface MediaTransportPorts {
   project?(path:string,size:number,projection:NonNullable<HttpRequest['fileProjection']>,lifetime?:HttpRequest['lifetime']):Promise<NonNullable<HttpResponse['fileProjection']>['value']>;
   remove(path:string):Promise<unknown>;
   base64(bytes:Uint8Array):string;
+  decodeInline?(encoded:string):Uint8Array;
 }
 
 function byteBridgeBusy(error:unknown):boolean {
@@ -25,7 +26,11 @@ function projectionUnavailable(error:unknown):boolean {
   return value?.code==='unsupported'||value?.code==='invalid_argument'&&value.message==='unsupported_method:file.projectJson';
 }
 
-/** GET/POST responses stream to private files with a bounded 8 MiB JSON read. */
+// 32 KiB of base64 at most. File projections and background downloads keep
+// their existing scheduling, ownership and chunking.
+const INLINE_BYTES=24*1024;
+
+/** Small foreground replies can bypass private file publication and readback. */
 export function createMediaTransport(ports:MediaTransportPorts):HttpTransport {
   let sequence=0;
   return {async request(request:HttpRequest):Promise<HttpResponse>{
@@ -34,10 +39,23 @@ export function createMediaTransport(ports:MediaTransportPorts):HttpTransport {
     appLogger.d('Network',`${request.method} media request`);
     const lifetime=request.lifetime??request.background;
     const path=`media-json/request-${Date.now()}-${++sequence}.json`;
-    return withOwnedPrivateFile(path,path=>ports.remove(path),async path=>{
+    const decode=!request.background&&!request.fileProjection?ports.decodeInline:undefined;
+    let ownsFile=true;
+    return withOwnedPrivateFile(path,path=>ownsFile?ports.remove(path):Promise.resolve(),async path=>{
       if(lifetime&&!lifetime.isCurrent())throw Error("cancelled");
       const response=await ports.download({url:request.url,path,method:request.method,bodyBase64:request.body?ports.base64(request.body):undefined,headers:request.headers,maxBytes:videoResponseBudget(request.url,videoOptEnabled('traffic')),
-        ...(request.background?{background:true}:{}),timeoutMs:request.timeoutMs??30000,...(request.readTimeoutMs===undefined?{}:{readTimeoutMs:request.readTimeoutMs}),...(request.acceptHttpErrors===undefined?{}:{acceptHttpErrors:request.acceptHttpErrors})},lifetime);
+        ...(decode?{inlineMaxBytes:INLINE_BYTES}:{}),...(request.background?{background:true}:{}),timeoutMs:request.timeoutMs??30000,...(request.readTimeoutMs===undefined?{}:{readTimeoutMs:request.readTimeoutMs}),...(request.acceptHttpErrors===undefined?{}:{acceptHttpErrors:request.acceptHttpErrors})},lifetime);
+      if(decode&&response.inlineBase64!==undefined){
+        ownsFile=false;
+        if(lifetime&&!lifetime.isCurrent())throw Error('cancelled');
+        const {size,inlineBase64}=response;
+        if(response.path!==path||!Number.isSafeInteger(size)||size<0||size>INLINE_BYTES||
+           typeof inlineBase64!=='string'||inlineBase64.length!==4*Math.ceil(size/3))throw Error('服务器响应下载不完整');
+        const body=decode(inlineBase64);
+        if(body.length!==size)throw Error('服务器响应下载不完整');
+        appLogger.i('Network',`media response status=${response.status} bytes=${size}`);
+        return {status:response.status,headers:response.headers,body};
+      }
       if(request.fileProjection&&ports.project){
         if(lifetime&&!lifetime.isCurrent())throw Error('cancelled');
         try {

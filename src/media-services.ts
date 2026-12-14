@@ -54,6 +54,7 @@ export const mediaTransport=createMediaTransport({
  readPortable:async(path,offset)=>base64ToBytes((await fileChunks.read(path,offset,16*1024)).dataBase64),
  remove:path=>fileChunks.remove(path),
  base64:bytesToBase64,
+ decodeInline:base64ToBytes,
 });
 const secure={get:async(key:string)=>(await secureStorage.get(key,7))??null,set:(key:string,value:string)=>secureStorage.set(key,value,7),delete:(key:string,benchmark?:{seq:number;attempt?:number})=>secureStorage.delete(key,benchmark,7)};
 function platformTransport(transport: () => HttpTransport): HttpTransport {

@@ -91,3 +91,57 @@ test('request logs retain status and error category without raw signing, token, 
   expect(log).toContain('category=http status=403');expect(log).toContain('category=timeout');expect(log).toContain('category=signing');
   expect(log).not.toMatch(/PRIVATE|a_bogus|msToken|sessionid|Cookie:/);
 });
+
+function shortBodyFixture() {
+  const calls:string[]=[];
+  const requests:Record<string,unknown>[]=[];
+  let current=true;
+  let reply:Partial<DownloadResult>={inlineBase64:"AP8B"};
+  const transport=createMediaTransport({
+    download:async args=>{
+      requests.push(args);calls.push("download");
+      return {status:503,headers:{"x-sample":"present"},url:"https://example.invalid",size:3,path:String(args.path),...reply};
+    },
+    read:async()=>{calls.push("read");return Uint8Array.of(0,255,1);},
+    remove:async()=>{calls.push("delete");},
+    base64:bytes=>Buffer.from(bytes).toString("base64"),
+    decodeInline:value=>{calls.push("decode");return Uint8Array.from(Buffer.from(value,"base64"));},
+  });
+  const get={url:'https://example.invalid/sample',method:'GET',headers:{},acceptHttpErrors:true};
+  return {calls,requests,transport,get,lifetime:{isCurrent:()=>current,onCancel:()=>()=>{}},
+    reply:(value:Partial<DownloadResult>)=>{reply=value;},cancel:()=>{current=false;}};
+}
+test('an inline response returns the original status, headers and bytes without a second service call',async()=>{
+  const f=shortBodyFixture();
+  const response=await f.transport.request({...f.get,method:'POST',body:Uint8Array.of(1)});
+  expect(f.requests[0]).toMatchObject({inlineMaxBytes:24576,bodyBase64:'AQ=='});
+  expect(response).toEqual({status:503,headers:{'x-sample':'present'},body:Uint8Array.of(0,255,1)});
+  expect(f.calls).toEqual(['download','decode']);
+  f.reply({size:0,inlineBase64:''});
+  expect((await f.transport.request(f.get)).body.length).toBe(0);
+  expect(f.calls).toEqual(['download','decode','download','decode']);
+});
+test('an old host or spill keeps the private file path, including cleanup',async()=>{
+  const f=shortBodyFixture();f.reply({});
+  for(const options of [{},{background:f.lifetime},{fileProjection:{selection:{}}}]){
+    f.calls.length=0;
+    const result=await f.transport.request({...f.get,...options});
+    expect(result.body).toEqual(Uint8Array.of(0,255,1));
+    expect(f.calls).toEqual(['download','read','delete']);
+  }
+  expect(f.requests[0]).toHaveProperty('inlineMaxBytes');
+  for(const request of f.requests.slice(1))expect(request).not.toHaveProperty('inlineMaxBytes');
+});
+test('late or incomplete inline data is never published and cannot trigger a replay',async()=>{
+  const f=shortBodyFixture();
+  const reading=f.transport.request({...f.get,lifetime:f.lifetime});
+  f.cancel();
+  await expect(reading).rejects.toThrow("cancelled");
+  expect(f.calls).toEqual(['download']);
+  for(const reply of [{size:24*1024+1,inlineBase64:'AA=='},{size:2,inlineBase64:'AA=='},{path:'other',inlineBase64:'AP8B'}]){
+    f.calls.length=0;f.reply(reply);
+    await expect(f.transport.request(f.get)).rejects.toThrow("服务器响应下载不完整");
+    expect(f.calls.filter(c=>c==='download')).toHaveLength(1);
+    expect(f.calls).not.toContain('read');
+  }
+});
