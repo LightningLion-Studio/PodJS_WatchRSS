@@ -97,7 +97,8 @@ test('back closes the switcher first; closing keeps the loaded pages without rel
   const requests: string[] = [];
   const f = mount({ favoriteFolders: async () => folders3, favoriteResources: async ({ mediaId, page: pn }: any) => { requests.push(`${mediaId}:${pn}`); return page([pn === 1 ? '默认一' : '默认二'], pn === 1); } });
   await flush();
-  const list = scroll; list.onSettledRange(0, list.entries.length - 1); await flush();
+  const list = scroll, firstCard = list.entries[1]; list.onSettledRange(0, list.entries.length - 1); await flush();
+  expect(list.entries[1]).toBe(firstCard); expect(list.reuseEntries).toBe(true);
   expect(f.back()).toBe(false);
   byLabel(f.root, /^切换收藏夹/)!.props.onPress(); await flush();
   expect(text(f.root)).toContain('选择收藏夹'); expect(list.inputActive()).toBe(false); expect(scroll).not.toBe(list);

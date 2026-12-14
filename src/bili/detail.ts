@@ -28,7 +28,7 @@ export class BiliDetailController {
   private disposed = false;
   private userSelected = false;
   private preload?: BiliDetailPreload;
-  constructor(private client: Client, private store: BrowseStore, private target: DetailTarget, private local: (target: DetailTarget) => Promise<BiliVideoDetail | undefined>, private changed: (state: DetailState) => void = () => {}) {
+  constructor(private client: Client, private store: BrowseStore, private target: DetailTarget, private local: (target: DetailTarget) => Promise<BiliVideoDetail | undefined>, private changed: (state: DetailState) => void = () => {}, private network?: Pick<import('../network/recovery.ts').NetworkWork,'run'>) {
     if (client.resolvePlayback) this.preload = new BiliDetailPreload({ resolvePlayback: input => client.resolvePlayback!(input) });
   }
   private publish(patch: Partial<DetailState>) { if (!this.disposed) { this.state = { ...this.state, ...patch }; this.changed(this.state); } }
@@ -39,18 +39,28 @@ export class BiliDetailController {
   async load() {
     if (this.state.busy || this.disposed) return;
     const generation = ++this.generation, current = () => !this.disposed && generation === this.generation;
-    this.publish({ loading: true, error: undefined });
     const localInteraction = this.records().find(r => sameVideo(r, this.target)) ?? {};
-    this.publish({ interaction: localInteraction });
+    this.publish({ loading: true, error: undefined, interaction: localInteraction });
     try {
-      const local = await this.local(this.target).catch(() => undefined);
+      // A slow saved-article lookup must not hold up an online detail. A
+      // failure must still see the local result before recovery can prompt.
+      const localReady = this.local(this.target).catch(() => undefined).then(local => {
+        if (current() && local && !this.state.detail) this.publish({ detail: local, offline: true });
+      });
+      const read = async () => {
+        if (!current()) return;
+        try { return await this.client.detail({ aid: this.target.aid, bvid: this.target.bvid }); }
+        catch (error) { await localReady; throw error; }
+      };
+      // Defer dispatch past synchronous route disposal and reactive setup.
+      await Promise.resolve();
       if (!current()) return;
-      if (local && !this.state.detail) this.publish({ detail: local, offline: true });
-      const detail = await this.client.detail({ aid: this.target.aid, bvid: this.target.bvid });
-      if (!current()) return;
+      const detail = await (this.network ? this.network.run(read, () => !!this.state.detail) : read());
+      if (!current() || !detail) return;
       this.publish({ detail, offline: false, selected: this.userSelected ? Math.min(this.state.selected, Math.max(0, detail.pages.length - 1)) : initialPage(detail, this.target.cid, latestCid(this.store, detail.item)) });
       this.schedulePreload();
       const session = await this.client.getSession();
+      if (!current()) return;
       const loggedIn = !!session?.cookies.SESSDATA;
       const remote = loggedIn ? await this.client.relation({ aid: detail.item.aid, bvid: detail.item.bvid }).catch(() => undefined) : undefined;
       if (!current()) return;

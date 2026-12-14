@@ -45,6 +45,41 @@ test('duplicate mutation and disposed response cannot update UI',async()=>{
  const first=f.controller.act('favorite');await Promise.resolve();await f.controller.act('favorite');expect(f.controller.state.busy).toBe(true);
  f.controller.dispose();finish();await first;expect(f.controller.state.interaction.favorite).toBe(false);
 });
+test('fast detail is usable while SQLite is still pending and a late local row cannot replace it',async()=>{
+ const f=fixture();let resolve!:(value:BiliVideoDetail)=>void,calls=0;
+ const disk=new Promise<BiliVideoDetail>(done=>{resolve=done;});
+ const c=new BiliDetailController({...f.client,detail:async()=>{calls++;return detail;}},f.store,{aid:7},()=>disk);
+ const loading=c.load();await new Promise<void>(done=>queueMicrotask(done));
+ expect(calls).toBe(1);
+ await loading;
+ expect(c.state.detail).toBe(detail);expect(c.state.offline).toBe(false);
+ resolve({...detail,desc:'old'});await disk;await Promise.resolve();
+ expect(c.state.detail).toBe(detail);expect(c.state.offline).toBe(false);
+});
+
+test('an early network error waits for usable local content before recovery',async()=>{
+ const f=fixture();let resolve!:(value:BiliVideoDetail)=>void;
+ const disk=new Promise<BiliVideoDetail>(done=>{resolve=done;});
+ const events:string[]=[];
+ const c=new BiliDetailController({...f.client,detail:async()=>{events.push('network');throw Error('offline');}},
+  f.store,{aid:7},()=>disk,()=>{},{
+   async run(work,usable){try{return await work();}catch(error){events.push(usable?.()?'local':'prompt');throw error;}}
+  });
+ const loading=c.load();await Promise.resolve();await Promise.resolve();await Promise.resolve();
+ expect(events).toEqual(['network']);expect(c.state.loading).toBe(true);
+ resolve(detail);await loading;
+ expect(events).toEqual(['network','local']);expect(c.state.detail).toBe(detail);
+ expect(c.state.offline).toBe(true);expect(c.state.loading).toBe(false);
+});
+
+test('leaving with a pending session lookup does not issue a stale relation request',async()=>{
+ const f=fixture();let complete!:()=>void,relation=0;
+ const session=new Promise<{cookies:{SESSDATA:string};updatedAt:number}>(done=>{complete=()=>done({cookies:{SESSDATA:'fixture'},updatedAt:1});});
+ let ready!:()=>void;const waiting=new Promise<void>(done=>{ready=done;});
+ const c=new BiliDetailController({...f.client,getSession:()=>{ready();return session;},relation:async()=>{relation++;return {};}},f.store,{aid:7},async()=>undefined);
+ const loading=c.load();await waiting;c.dispose();complete();await loading;expect(relation).toBe(0);
+});
+
 test('offline detail is published before network resolves and preserves saved metadata/cid',async()=>{
  const f=fixture();let reject!:(reason:Error)=>void;
  const local=localBiliDetail({title:'保存的标题',link:'https://www.bilibili.com/video/BV7?cid=20',description:'UP主：作者',content:'简介',imageUrl:'https://cover'},{bvid:'BV7'})!;

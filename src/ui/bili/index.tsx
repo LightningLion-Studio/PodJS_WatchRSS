@@ -17,7 +17,7 @@ import { kv } from "@podjs/framework/watch";
 import type { BiliClient, BiliFavoriteFolder, BiliHistoryItem, BiliItem, BiliPlayUrl, BiliSearchResult, BiliSession, QrLoginRequest, QrPollResult } from "../../bili/index.ts";
 import type { ContentBlock } from "../../reader/content.ts";
 import { layoutUiText } from "../../reader/line-break.ts";
-import { measuredLines } from "../../reader/measured-text.ts";
+import { measuredLines, tryAtlasLines } from "@podjs/framework/text-lines";
 import { getOps } from "@pocketjs/framework/host";
 import { ScrollEntries, type ScrollEntry } from "../ScrollEntries.tsx";
 import { headerAlignment, headerOffsetX } from "../responsive-layout.ts";
@@ -76,6 +76,8 @@ const formatCount = (value: unknown) => { const n = num(value); return n >= 1e8 
 // Real glyph measurement and native-like UI line breaking (was a fixed-advance estimate).
 const FONT_SLOT: Record<number, number> = { 8: 29, 9: 19, 11: 20, 12: 0, 13: 21, 14: 1, 16: 2, 17: 22, 21: 23, 23: 30 };
 const measureFor = (size: number) => (text: string) => getOps().measureText(text, FONT_SLOT[size] ?? 1);
+const cardLines = (text: string, width: number, size: number, limit: number) =>
+  tryAtlasLines(text, width, FONT_SLOT[size] ?? 1, limit) ?? measuredLines(text, width, measureFor(size), limit);
 const lines = (text: string, width: number, size = 13) => layoutUiText(text, { width, measure: measureFor(size) });
 
 interface AsyncData<T> { value: Accessor<T | undefined>; loading: Accessor<boolean>; error: Accessor<unknown>; refetch: () => void }
@@ -181,7 +183,7 @@ function FeedScreen(props: BiliScreenProps) {
   // Native loads more once the last visible item is within 3 of the end.
   const settled = (_first: number, last: number) => { const state = feed.state(); if (last >= entries().length - 4 && state.canLoadMore && !state.loading && state.items.length) feed.more(); };
   return <>
-    <ScrollEntries inputActive={() => props.active !== false} onRefresh={feed.refetch} height={props.height} entries={entries()} gap={8} onSettledRange={settled} onScrollStateChange={value => { setScrolling(value); if (value) setOpenSwipeId(null); }} ref={value => props.ref?.({ scroller: value.scroller, onRootBack: () => false })} />
+    <ScrollEntries reuseEntries inputActive={() => props.active !== false} onRefresh={feed.refetch} height={props.height} entries={entries()} gap={8} onSettledRange={settled} onScrollStateChange={value => { setScrolling(value); if (value) setOpenSwipeId(null); }} ref={value => props.ref?.({ scroller: value.scroller, onRootBack: () => false })} />
     <BiliSideMenu ref={handle => { sideMenu = handle; }} width={props.width ?? 233} height={props.height} active={() => props.active !== false && !openSwipeId()} items={() => {
       const loggedIn = authenticated(session.value()), go = (route: BiliRoute) => () => props.onNavigate(route);
       return [{ label: "频道信息", enabled: true, onPress: go({ name: "channel-info" }) },
@@ -236,8 +238,8 @@ function feedSummary(item: BiliItem): string {
 
 function listVideoCard(item: BiliItem, summaryText: string | undefined, width: number) {
   const cardWidth = width - 36, padding = 8, textWidth = cardWidth - padding * 2;
-  const title = measuredLines(item.title || "哔哩哔哩视频", textWidth, measureFor(14), 2);
-  const summary = measuredLines(summaryText ?? feedSummary(item), textWidth, measureFor(9), 2);
+  const title = cardLines(item.title || "哔哩哔哩视频", textWidth, 14, 2);
+  const summary = cardLines(summaryText ?? feedSummary(item), textWidth, 9, 2);
   const textHeight = title.length * 18 + 2 + summary.length * 9.9;
   const height = Math.max(100, textHeight + padding * 2), top = height - padding - textHeight;
   const content = () => <>
@@ -286,12 +288,27 @@ function BiliListPage(props: BiliScreenProps & { title: string; header?: ScrollE
     { height: 40, render: () => null },
   ]);
   const settled = (_first: number, last: number) => { if (last >= entries().length - 4 && props.canLoadMore && !props.loading && props.items.length) props.onMore?.(); };
-  return <ScrollEntries inputActive={props.inputActive} onRefresh={props.onRefresh} height={props.height} entries={entries()} gap={8} onSettledRange={settled} ref={value => props.ref?.({ scroller: value.scroller, onRootBack: () => false })} />;
+  return <ScrollEntries reuseEntries inputActive={() => props.active !== false && (props.inputActive?.() ?? true)} onRefresh={props.onRefresh} height={props.height} entries={entries()} gap={8} onSettledRange={settled} ref={value => props.ref?.({ scroller: value.scroller, onRootBack: () => false })} />;
+}
+
+// BrowsePager appends immutable results. Cache by the row itself so a refresh
+// with the same video ID can still replace its title, cover and click target.
+function listCards<T extends object>(props: BiliScreenProps, source: () => T[], build: (item: T, width: number) => ScrollEntry) {
+  const items = createMemo(source);
+  const layout = createMemo(() => {
+    const width = props.width ?? 233, rows = new WeakMap<T, ScrollEntry>();
+    return (item: T) => {
+      let row = rows.get(item);
+      if (!row) { row = build(item, width); rows.set(item, row); }
+      return row;
+    };
+  });
+  return createMemo(() => items().map(layout()));
 }
 
 function HistoryScreen(props: BiliScreenProps) {
   const page = pagedData<BiliHistoryItem>(() => props.client, changed => historyPager(props.client, changed));
-  const items = createMemo(() => page.state().items.map(item => historyEntry(item, props.width ?? 233, props)));
+  const items = listCards(props, () => page.state().items, (item, width) => historyEntry(item, width, props));
   return <BiliListPage {...props} title="历史记录" items={items()} loading={page.state().loading} error={page.state().error} canLoadMore={page.state().canLoadMore} onRefresh={page.refetch} onMore={page.more} />;
 }
 function historyEntry(item: BiliHistoryItem, width: number, props: BiliScreenProps) { const video: BiliItem = { aid: item.history?.oid, bvid: item.history?.bvid, cid: item.history?.cid, title: item.title, cover: item.cover, duration: item.duration, owner: { name: item.authorName } }; return listVideoEntry(video, listSummary(item.authorName, item.duration), width, () => props.onNavigate({ name: "detail", aid: video.aid, bvid: video.bvid, cid: video.cid })); }
@@ -308,7 +325,7 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
 /** Favorites title row: current folder name (one line, ellipsized) and count; a ▼ marks it as the folder switcher. */
 function favoriteHeaderEntry(title: string, caption: string, width: number, onPress?: () => void): ScrollEntry {
   const contentWidth = width - 36, arrowGap = 4, arrowWidth = onPress ? measureFor(13)("▼") : 0;
-  const name = measuredLines(title, contentWidth - (onPress ? arrowGap + arrowWidth : 0), measureFor(21), 1)[0] ?? "";
+  const name = cardLines(title, contentWidth - (onPress ? arrowGap + arrowWidth : 0), 21, 1)[0] ?? "";
   const left = headerOffsetX(contentWidth, measureFor(21)(name) + (onPress ? arrowGap + arrowWidth : 0));
   const align = headerAlignment();
   return { height: 48, render: () => <View onPress={onPress} focusable={!!onPress} accessibilityRole={onPress ? "button" : "header"} accessibilityLabel={onPress ? `切换收藏夹，当前：${title}` : title} class={onPress ? "absolute inset-0 active:scale-96" : "absolute inset-0"}>
@@ -323,7 +340,7 @@ const favoriteCountText = (folder: BiliFavoriteFolder | undefined) => { const co
 /** One folder in the switcher: 14sp title (one line), 9sp count; the current folder has the accent outline. */
 function favoriteFolderRow(folder: BiliFavoriteFolder, current: boolean, width: number, onPress: () => void): ScrollEntry {
   const title = favoriteFolderTitle(folder), textWidth = width - 36 - 24;
-  const name = measuredLines(title, textWidth, measureFor(14), 1)[0] ?? "";
+  const name = cardLines(title, textWidth, 14, 1)[0] ?? "";
   const caption = [favoriteCountText(folder), current ? "当前" : ""].filter(Boolean).join(" · ") || "收藏夹";
   return { height: 52, render: () => <View onPress={onPress} focusable accessibilityRole="button" accessibilityLabel={`${title}${favoriteCountText(folder) ? `，${favoriteCountText(folder)}` : ""}${current ? "，当前收藏夹" : ""}`}
     class={current ? "absolute inset-0 rounded-[16] bg-[#23272a] border-[#fb7299] border-[1] active:scale-96" : "absolute inset-0 rounded-[16] bg-[#1c1f21] active:scale-96"}>
@@ -396,7 +413,7 @@ function FavoritesScreen(props: BiliScreenProps) {
 
 function FavoriteFolderScreen(props: BiliScreenProps & { route: Extract<BiliRoute, { name: "favorite-folder" }>; header?: ScrollEntry; empty?: { title: string; subtitle: string }; inputActive?: () => boolean; onRefreshFolders?: () => void }) {
   const page = pagedData<BiliItem>(() => props.route.mediaId, changed => favoritePager(props.client, props.route.mediaId, changed));
-  const items = createMemo(() => page.state().items.map(item => listVideoEntry(item, listSummary(item.owner?.name, item.duration), props.width ?? 233, () => props.onNavigate({ name: "detail", aid: item.aid, bvid: item.bvid, cid: item.cid }))));
+  const items = listCards(props, () => page.state().items, (item, width) => listVideoEntry(item, listSummary(item.owner?.name, item.duration), width, () => props.onNavigate({ name: "detail", aid: item.aid, bvid: item.bvid, cid: item.cid })));
   const refresh = () => { props.onRefreshFolders?.(); page.refetch(); };
   return <BiliListPage {...props} title={props.route.title || "收藏夹"} header={props.header} empty={props.empty} inputActive={props.inputActive} items={items()} loading={page.state().loading} error={page.state().error} canLoadMore={page.state().canLoadMore} onRefresh={refresh} onMore={page.more} />;
 }
@@ -414,7 +431,7 @@ function statusText(value: QrPollResult) { if (value.status === "scanned") retur
 
 /** Native SearchInputBar: 56dp outlined field (30dp radius, 1dp #2C3135), 17sp text, trailing search icon. */
 function searchBarEntry(keyword: string, width: number, onPress: () => void): ScrollEntry {
-  const text = keyword ? measuredLines(keyword, width - 36 - 56, measureFor(17), 1).join("") : "搜索";
+  const text = keyword ? cardLines(keyword, width - 36 - 56, 17, 1).join("") : "搜索";
   return { height: 56, render: () => <View onPress={onPress} focusable accessibilityRole="button" accessibilityLabel={keyword ? `搜索关键词：${keyword}` : "输入关键词开始搜索"} class="absolute inset-0 rounded-[30] active:scale-96" style={{ borderWidth: 1, borderColor: "#2c3135" }}>
     <Text class={keyword ? "absolute left-[16] right-[40] top-[17.5] text-[17px] leading-[21] text-[#f5f5f5]" : "absolute left-[16] right-[40] top-[17.5] text-[17px] leading-[21] text-[#b6b6b6b3]"}>{text}</Text>
     <Image src="../assets/icons/search.svg" class="absolute right-[14] top-[16] w-[24] h-[24]" />
@@ -465,6 +482,9 @@ function searchSummary(item: Extract<BiliSearchResult, { kind: "video" }>) {
 /** Native BiliSearchResultScreen: same header/bar, BiliFeedCard results, 32dp spinner while loading, auto load-more. */
 function ResultsScreen(props: BiliScreenProps & { route: Extract<BiliRoute, { name: "results" }> }) {
   const results = pagedData<Extract<BiliSearchResult, { kind: "video" }>>(() => props.route.query, changed => searchPager(props.client, props.route.query, changed));
+  const cards = listCards(props, () => results.state().items, (item, width) =>
+    listVideoEntry({ aid: item.aid, bvid: item.bvid, title: (item.title || "").replace(/<[^>]+>/g, ""), cover: item.pic },
+      searchSummary(item), width, () => props.onNavigate({ name: "detail", aid: item.aid, bvid: item.bvid })));
   async function revise() { const query = await props.input?.("搜索哔哩哔哩", props.route.query); if (query != null) { try { const target = new BiliSearchHistory(kv).submit(query); if (target) props.onNavigate(target); } catch (error) { fail(props, error); } } }
   const spinner: ScrollEntry = { height: 64, render: () => <View class="absolute inset-0 items-center justify-center"><WatchProgressIndicator size={32} active={() => props.active ?? true} accessibilityLabel="加载中" /></View> };
   const hint = (text: string): ScrollEntry => ({ height: 14, render: () => <Text class="absolute left-[0] right-[0] top-[0] text-xs leading-[14] text-center text-[#b6b6b6]">{text}</Text> });
@@ -475,12 +495,12 @@ function ResultsScreen(props: BiliScreenProps & { route: Extract<BiliRoute, { na
     return [searchTitleEntry, searchBarEntry(props.route.query, width, () => void revise()),
       ...(!props.route.query.trim() ? [hint("输入关键词开始搜索")]
         : !items.length ? (state.loading ? [spinner] : error ? [failure] : [hint("没有找到相关结果")])
-        : [...items.map(item => listVideoEntry({ aid: item.aid, bvid: item.bvid, title: (item.title || "").replace(/<[^>]+>/g, ""), cover: item.pic }, searchSummary(item), width, () => props.onNavigate({ name: "detail", aid: item.aid, bvid: item.bvid }))),
+        : [...cards(),
            ...(state.loading ? [spinner] : error ? [failure] : [])]),
       { height: 26, render: () => null }];
   });
   const settled = (_first: number, last: number) => { const state = results.state(); if (last >= entries().length - 4 && state.canLoadMore && !state.loading && !state.error && state.items.length) results.more(); };
-  return <ScrollEntries onRefresh={results.refetch} height={props.height} entries={entries()} gap={6} onSettledRange={settled} ref={value => props.ref?.({ scroller: value.scroller, onRootBack: () => false })} />;
+  return <ScrollEntries reuseEntries inputActive={() => props.active !== false} onRefresh={results.refetch} height={props.height} entries={entries()} gap={6} onSettledRange={settled} ref={value => props.ref?.({ scroller: value.scroller, onRootBack: () => false })} />;
 }
 
 // Native BiliDetailScreen.kt (original-content mode): reader background, 18dp side padding,
@@ -518,7 +538,7 @@ function DetailScreen(props: BiliScreenProps & { route: Extract<BiliRoute, { nam
   let controller: BiliDetailController;
   createEffect(() => {
     const target = { aid: num(props.route.aid) || undefined, bvid: props.route.bvid, cid: untrack(selectedCid) || undefined };
-    controller = new BiliDetailController(networkReadClient(props.client,network,['detail'],()=>!!state().detail), kv, target, props.loadLocalDetail ?? (async () => undefined), setState);
+    controller = new BiliDetailController(props.client, kv, target, props.loadLocalDetail ?? (async () => undefined), setState, network);
     const own = controller; setState(own.state); void own.load(); onCleanup(() => own.dispose());
   });
   useCachedNetworkContent(()=>!!state().detail);
@@ -598,7 +618,7 @@ function DetailScreen(props: BiliScreenProps & { route: Extract<BiliRoute, { nam
     const pageEntries = pages.map((page, index): ScrollEntry => {
       const selected = () => state().selected === index, duration = detailDuration(page.duration);
       const textWidth = inner - (duration ? getOps().measureText(duration, FONT_SLOT[9]) + 6 : 0);
-      const label = page.part?.trim() || `第${page.page ?? 1}集`, wrapped = measuredLines(label, textWidth, measureFor(17), 2);
+      const label = page.part?.trim() || `第${page.page ?? 1}集`, wrapped = cardLines(label, textWidth, 17, 2);
       const height = 14.5 + wrapped.length * 17;
       return { height, render: () => <View onPress={busy() ? undefined : () => {controller.select(index);const cid=controller.selectedCid();if(cid)saveSelectedCid(cid);}} focusable accessibilityRole="button" accessibilityLabel={`${label}${duration ? `，${duration}` : ""}`}
         class={selected() ? "absolute inset-0 rounded-[16] border-[#ff6026] border-[1]" : "absolute inset-0 rounded-[16]"} style={{ bgColor: selected() ? pal.surfaceVariant : pal.surface }}>
@@ -638,7 +658,7 @@ function DetailScreen(props: BiliScreenProps & { route: Extract<BiliRoute, { nam
   });
   return <View class="absolute inset-0 bg-[#000000]">
     <ReaderBackground background={preset().background} snapshot={backgrounds()} width={props.width ?? 233} height={props.height} active={props.active ?? true} />
-    <ScrollEntries onRefresh={() => void controller.load()} height={props.height} entries={entries()} gap={6} verticalPadding={0} ref={value => props.ref?.({ scroller: value.scroller, onRootBack: () => false })} />
+    <ScrollEntries reuseEntries inputActive={() => props.active !== false} onRefresh={() => void controller.load()} height={props.height} entries={entries()} gap={6} verticalPadding={0} ref={value => props.ref?.({ scroller: value.scroller, onRootBack: () => false })} />
   </View>;
 }
 
@@ -650,7 +670,7 @@ function RssDetailScreen(props: BiliScreenProps & { route: Extract<BiliRoute, { 
   let controller: BiliDetailController;
   createEffect(() => {
     const target = { aid: num(props.route.aid) || undefined, bvid: props.route.bvid, cid: num(props.route.cid) || undefined };
-    controller = new BiliDetailController(networkReadClient(props.client,network,['detail'],()=>!!state().detail), kv, target, props.loadLocalDetail ?? (async () => undefined), setState);
+    controller = new BiliDetailController(props.client, kv, target, props.loadLocalDetail ?? (async () => undefined), setState, network);
     const own = controller; setState(own.state); void own.load(); onCleanup(() => own.dispose());
   });
   useCachedNetworkContent(()=>!!state().detail);

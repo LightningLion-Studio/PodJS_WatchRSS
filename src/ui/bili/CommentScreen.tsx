@@ -120,7 +120,7 @@ export function CommentScreen(props: BiliScreenProps & { route: Extract<BiliRout
       <Text class="absolute left-[56] right-[4] top-[19] text-[21px] leading-[26] text-[#f5f5f5]">{props.route.name === 'replies' ? '回复详情' : '评论'}</Text>
     </View>
     <View class="absolute left-[0] right-[0] top-[64] bottom-[0]">
-      <ScrollEntries reuseEntries height={Math.max(1, props.height - 64)} entries={entries()} padding={18} verticalPadding={0} gap={8} ref={value => { listScroller = value.scroller; props.ref?.(value); }} onRefresh={() => void controller.refresh()} onSettledRange={(_, last) => { const s = state(); if (!s.loading && !s.error && s.canLoadMore && last >= entries().length - 2) void controller.loadMore(); }} />
+      <ScrollEntries reuseEntries inputActive={() => props.active !== false} height={Math.max(1, props.height - 64)} entries={entries()} padding={18} verticalPadding={0} gap={8} ref={value => { listScroller = value.scroller; props.ref?.(value); }} onRefresh={() => void controller.refresh()} onSettledRange={(_, last) => { const s = state(); if (!s.loading && !s.error && s.canLoadMore && last >= entries().length - 2) void controller.loadMore(); }} />
     </View>
   </View>;
 }
