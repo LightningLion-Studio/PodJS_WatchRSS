@@ -142,13 +142,21 @@ test('schema upgrades in order, repairs matching-version helpers without data mi
     }};
     await initializeSchema(matching,{seedBuiltinChannels:true,now:()=>{throw Error('must not prepare migrations');}});
     expect(transactions).toBe(1);
-    expect(queries).toEqual([
+    expect(queries.map(({sql,params})=>({sql:sql.replace(/\s+/g,' '),params}))).toEqual([
       {sql:'PRAGMA user_version',params:[]},
       {sql:"SELECT name FROM sqlite_master WHERE type='table' AND name='sync_books'",params:[]},
-      ...['sync_book_display_titles_reset','sync_book_local_chapter_delete','sync_book_local_whole_delete'].map(name=>({
-        sql:"SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",params:[name],
-      })),
+      {
+        sql:"SELECT name,CASE WHEN length(CAST(sql AS BLOB))<=8192 THEN sql END AS sql FROM sqlite_master WHERE type='trigger' AND name IN (?,?,?)",
+        params:['sync_book_display_titles_reset','sync_book_local_chapter_delete','sync_book_local_whole_delete'],
+      },
     ]);
+    const trigger="SELECT sql FROM sqlite_master WHERE type='trigger' AND name='sync_book_display_titles_reset'";
+    const installed=raw.query(trigger).get();
+    raw.run('DROP TRIGGER sync_book_display_titles_reset');
+    raw.run('CREATE TRIGGER sync_book_display_titles_reset AFTER UPDATE OF projection ON sync_book_display BEGIN SELECT 1; END');
+    expect(raw.query(trigger).get()).not.toEqual(installed);
+    await initializeSchema(db,{now:()=>{throw Error('repair must not run migrations');}});
+    expect(raw.query(trigger).get()).toEqual(installed);
     expect(raw.query('SELECT total_changes() AS n').get()).toEqual(before);
   }finally{raw.close();}
 });
