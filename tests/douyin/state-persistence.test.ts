@@ -197,6 +197,82 @@ for(const worker of [false,true])test('cold queue restore reads metadata once an
  }finally{douyinCodecRuntimePolicy.confirmHevcSize(hw,false);f.raw.close();}
 });
 
+for(const mode of ['portable','serial-worker','sql'])test(`restore keeps ordered four-row chunks with at most one read ahead (${mode})`,async()=>{
+ const f=fixture(mode!=='portable');
+ // A yielding storage adapter need not support concurrent queries.
+ if(mode==='serial-worker')Object.defineProperty(f.storage,'concurrentBatchReads',{value:undefined});
+ try{
+  const items=Array.from({length:13},(_,i)=>item(String(i)));
+  await new DouyinFeedStore(f.storage).save(QUEUE_KEY,{items,cursor:'more',hasMore:true,anchorAwemeId:'7',savedAtMillis:7,resolved:{}});
+  const read=f.storage.getMany.bind(f.storage),starts:string[]=[],ends:string[]=[];
+  let busy=0,peak=0;
+  f.storage.getMany=async keys=>{
+   if(!keys[0]?.startsWith('douyin.playback-item.'))return read(keys);
+   const id=keys[0]!.split('.').at(-1)!;
+   starts.push(id);peak=Math.max(peak,++busy);
+   await new Promise<void>(done=>setTimeout(done,id==='0'?15:1));
+   const rows=await read(keys);ends.push(id);busy--;
+   return rows;
+  };
+  const loaded=await new DouyinFeedStore(f.storage).read(QUEUE_KEY);
+  expect(starts).toEqual(['0','4','8','12']);
+  expect(peak).toBe(mode==='sql'?2:1);
+  expect(ends[0]).toBe(mode==='sql'?'4':'0');
+  expect(loaded.items.map(row=>row.awemeId)).toEqual(items.map(row=>row.awemeId));
+  expect(loaded.anchorAwemeId).toBe('7');
+ }finally{f.raw.close();}
+});
+
+test('an early failure from a later playback chunk cannot mask the first error or poison the next read',async()=>{
+ const f=fixture(true);
+ try{
+  const items=Array.from({length:12},(_,i)=>item(String(i)));
+  const store=new DouyinFeedStore(f.storage);
+  await store.save(QUEUE_KEY,{items,cursor:null,hasMore:false,anchorAwemeId:'1',savedAtMillis:9,resolved:{}});
+  const read=f.storage.getMany.bind(f.storage);
+  let failFirst=true;
+  f.storage.getMany=async keys=>{
+   if(keys[0]===playbackItemKey('4'))throw Error('later chunk');
+   if(keys[0]===playbackItemKey('0')&&failFirst){
+    await new Promise<void>(done=>setTimeout(done,10));throw Error('first chunk');
+   }
+   return read(keys);
+  };
+  await expect(store.read(QUEUE_KEY)).rejects.toThrow('first chunk');
+  failFirst=false;
+  await expect(store.read(QUEUE_KEY)).rejects.toThrow('later chunk');
+  f.storage.getMany=read;
+  expect((await store.read(QUEUE_KEY)).items.map(row=>row.awemeId)).toEqual(items.map(row=>row.awemeId));
+ }finally{f.raw.close();}
+});
+
+test('restore drains a speculative SELECT after failure and avoids read-ahead under memory pressure',async()=>{
+ const {dispatchMemoryPressure,memoryPressureLevel}=await import('@podjs/framework/memory');
+ const level=memoryPressureLevel(),f=fixture(true);
+ try{
+  const rows=Array.from({length:12},(_,i)=>item(String(i))),store=new DouyinFeedStore(f.storage);
+  await store.save(QUEUE_KEY,{items:rows,cursor:null,hasMore:true,anchorAwemeId:'1',savedAtMillis:9,resolved:{}});
+  const read=f.storage.getMany.bind(f.storage);
+  let corrupt=true,busy=0,peak=0;
+  f.storage.getMany=async keys=>{
+   if(!keys[0]?.startsWith('douyin.playback-item.'))return read(keys);
+   peak=Math.max(peak,++busy);
+   try{
+    if(corrupt&&keys[0]===playbackItemKey('0'))return keys.map(()=>null);
+    await new Promise<void>(done=>setTimeout(done,5));
+    return await read(keys);
+   }finally{busy--;}
+  };
+  await expect(store.read(QUEUE_KEY)).rejects.toThrow('Missing Douyin playback item');
+  expect(busy).toBe(0);
+  corrupt=false;peak=0;
+  dispatchMemoryPressure({t:'memory.pressure',level:1});
+  const restored=await store.read(QUEUE_KEY);
+  expect(restored.items.map(row=>row.awemeId)).toEqual(rows.map(row=>row.awemeId));
+  expect(peak).toBe(1);
+ }finally{dispatchMemoryPressure({t:'memory.pressure',level});f.raw.close();}
+});
+
 test('a playback anchor change reads ownership once and leaves unchanged item and ownership rows untouched',async()=>{
  const f=fixture();try{
   const store=new DouyinFeedStore(f.storage);

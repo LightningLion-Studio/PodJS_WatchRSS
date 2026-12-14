@@ -2,6 +2,7 @@ import {PlaybackCache,playbackPayloadBytes} from './cache-budget.ts';
 import {applyPreferredDouyinPlayback,douyinCodecRuntimePolicy,prefersLowMemoryDouyinRendition} from './playback-selector.ts';
 import {admitDouyinItem,withoutDouyinSource} from './playback-ingress.ts';
 import {projectJsonAsync} from "@podjs/framework/json";
+import {memoryPressureLevel} from '@podjs/framework/memory';
 import {yieldWorkTurn} from "@podjs/framework/text-layout";
 import {traceServiceWork} from "@podjs/framework/service-trace";
 import {appLogger} from '../logs/app-logger.ts';
@@ -176,40 +177,62 @@ export class DouyinFeedStore {
     const candidates:DouyinItem[]=[],items:DouyinItem[]=[],seen=new Set<string>(),discarded=new Set<string>();
     const policy=selectionPolicy();
     let changed=false,reselect=false;
-    for(let i=0;i<metadata.ids.length;i+=4){
-      const ids=metadata.ids.slice(i,i+4),rows=await readDouyinState(this.storage,ids.map(playbackItemKey));
-      if(rows.length!==ids.length)throw Error('Missing Douyin playback item');
-      if(selectionPolicy()!==policy)reselect=true;
-      for(let j=0;j<rows.length;j++){
-        if(rows[j]==null)throw Error('Missing Douyin playback item');
-        const stored=JSON.parse(rows[j]!),item=stored.item;
-        if(item?.awemeId!==ids[j])throw Error('Invalid Douyin playback item');
-        // Always parse a fresh DTO. Queue, feed and recent often share the
-        // same rows, but a second reader must not inherit in-place edits.
-        const resolvedAtMillis=Number(stored.resolvedAtMillis)||0;
-        const prior=this.persisted.get(item.awemeId);
-        const same=prior&&prior.resolvedAtMillis===resolvedAtMillis&&matchesItemFields(item,prior.fields);
-        const memo:StoredFields=same?prior:{fields:itemFields(item),resolvedAtMillis};
-        if(!same)this.persisted.set(item.awemeId,memo);
-        const revision=this.revision(item.awemeId,!same);
-        // Only an unchanged row admitted and selected by a previous read
-        // has this marker. Saving a DTO alone never grants it.
-        const approved=!reselect&&memo.selectedPolicy===policy;
-        const admitted=approved?item:admitDouyinItem(item);
-        if(admitted!==item)changed=true;
-        if(!admitted){discarded.add(item.awemeId);continue;}
-        candidates.push(admitted);
-        if(reselect)continue;
-        const selected=normalizeItem(approved?item:applyPreferredDouyinPlayback(admitted),seen);
-        if(selected===item){
-          memo.selectedPolicy=policy;
-          this.durableItems.set(item,{fields:memo.fields,resolvedAtMillis,revision,policy});
+    // Only the worker-backed SELECT can run one batch ahead. Observe both
+    // outcomes immediately, but consume them strictly in snapshot order.
+    const readChunk=(start:number)=>{
+      const ids=metadata.ids.slice(start,start+4);
+      let settled=false;
+      const result=readDouyinState(this.storage,ids.map(playbackItemKey)).then(
+        rows=>{settled=true;return {rows};},error=>{settled=true;return {error};});
+      return {ids,result,settled:()=>settled};
+    };
+    const readAhead=this.storage.batchReadsYield&&this.storage.concurrentBatchReads;
+    let pending:ReturnType<typeof readChunk>|undefined;
+    try{
+      for(let i=0;i<metadata.ids.length;i+=4){
+        const chunk=pending??readChunk(i),ids=chunk.ids;
+        // A completed speculative query no longer supplies a work turn.
+        if(chunk.settled())await yieldWorkTurn().result;
+        pending=readAhead&&i+4<metadata.ids.length&&!memoryPressureLevel()?readChunk(i+4):undefined;
+        const result=await chunk.result;
+        if('error' in result)throw result.error;
+        const rows=result.rows;
+        if(rows.length!==ids.length)throw Error('Missing Douyin playback item');
+        if(selectionPolicy()!==policy)reselect=true;
+        for(let j=0;j<rows.length;j++){
+          if(rows[j]==null)throw Error('Missing Douyin playback item');
+          const stored=JSON.parse(rows[j]!),item=stored.item;
+          if(item?.awemeId!==ids[j])throw Error('Invalid Douyin playback item');
+          // Always parse a fresh DTO. Queue, feed and recent often share the
+          // same rows, but a second reader must not inherit in-place edits.
+          const resolvedAtMillis=Number(stored.resolvedAtMillis)||0;
+          const prior=this.persisted.get(item.awemeId);
+          const same=prior&&prior.resolvedAtMillis===resolvedAtMillis&&matchesItemFields(item,prior.fields);
+          const memo:StoredFields=same?prior:{fields:itemFields(item),resolvedAtMillis};
+          if(!same)this.persisted.set(item.awemeId,memo);
+          const revision=this.revision(item.awemeId,!same);
+          // Only an unchanged row admitted and selected by a previous read
+          // has this marker. Saving a DTO alone never grants it.
+          const approved=!reselect&&memo.selectedPolicy===policy;
+          const admitted=approved?item:admitDouyinItem(item);
+          if(admitted!==item)changed=true;
+          if(!admitted){discarded.add(item.awemeId);continue;}
+          candidates.push(admitted);
+          if(reselect)continue;
+          const selected=normalizeItem(approved?item:applyPreferredDouyinPlayback(admitted),seen);
+          if(selected===item){
+            memo.selectedPolicy=policy;
+            this.durableItems.set(item,{fields:memo.fields,resolvedAtMillis,revision,policy});
+          }
+          if(selected)items.push(selected);
         }
-        if(selected)items.push(selected);
+        // Keep the final yield and all portable adapter yields.
+        if(i+4>=metadata.ids.length||!this.storage.batchReadsYield)await yieldWorkTurn().result;
       }
-      // A worker query for the next four rows already returns control to
-      // the host. Keep the final yield and all portable adapter yields.
-      if(i+4>=metadata.ids.length||!this.storage.batchReadsYield)await yieldWorkTurn().result;
+    }finally{
+      // A malformed earlier row can abort validation. Keep the store's
+      // serialized lane until the one outstanding read has settled.
+      if(pending)await pending.result;
     }
     // Decoder discovery or a memory warning can change selection while I/O
     // is pending. The published snapshot must follow one consistent policy.

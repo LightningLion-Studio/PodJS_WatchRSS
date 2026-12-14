@@ -6,6 +6,8 @@ export interface DouyinStateStorage extends DouyinHistoryStorage {
   apply?(changes:readonly DouyinStateChange[]):Promise<void>;
   /** True only when each nonempty getMany crosses a host work turn. */
   readonly batchReadsYield?:boolean;
+  /** Allow a second independent getMany while the first is pending. */
+  readonly concurrentBatchReads?:boolean;
   getMany?(keys:readonly string[]):Promise<(string|null)[]>;
 }
 export async function applyDouyinState(storage:DouyinStateStorage,changes:readonly DouyinStateChange[]):Promise<void>{
@@ -22,6 +24,7 @@ const LEGACY=new Set(['douyin.history.v1','douyin.watched.v1','douyin.feed.v1','
 export class DouyinSqlStateStorage implements DouyinStateStorage {
   private ready?:Promise<SqlDatabase>;
   readonly batchReadsYield:boolean;
+  readonly concurrentBatchReads=true;
   constructor(private readonly database:()=>Promise<SqlDatabase>,private readonly legacy:DouyinHistoryStorage,options?:{batchReadsYield:boolean}){
     this.batchReadsYield=options?.batchReadsYield===true;
   }
