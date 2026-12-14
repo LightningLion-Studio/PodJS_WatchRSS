@@ -194,7 +194,7 @@ bun build scripts/bench/feed-layout.ts --target=browser --format=iife --outfile=
   "$AFTER_FRAMEWORK/dist/projects/com.lightningstudio.watchrss.podjs/android-watch/main.pak"
 ```
 
-The fixture checks exact wrapping or an explicit fallback over 32,000 inputs,
+The fixture checks exact wrapping or an explicit fallback over 48,000 inputs,
 then compares every card in a fixed set of 24. Direct width calls exclude
 requests handled by the native line helper. Both paths must produce identical
 card geometry.

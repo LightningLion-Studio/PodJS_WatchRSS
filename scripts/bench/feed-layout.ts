@@ -15,12 +15,16 @@ const alphabets=[
   '天地玄黄宇宙洪荒甲乙丙丁中文内容一二三四五六七八九零，。？！：；、（）“”‘’【】《》…—·',
   Array.from({length:95},(_,i)=>String.fromCharCode(i+32)).join(''),
   'a b   bc/ ()[({}} .”’：；？中文？）！%)（》。@/~#.“]','ABC/X. 「」',
+  '日「カタカナ」ゎヲひらがなっ・ー々〻中日本語かなカタカナ 한국어 東京 㐀䶿',
+  '＃ＡＢ１２。＂＄％（１）〔〕ＴＯＰａｂｃ･￥￠｟｠ー」「『』《》,漢字ＡBＣＤ',
+  'あぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶ ＃ 々［甲］「乙」〘丙〙«A»…',
+  '夜空１９＃ＣＪＫ가나다힣 한글ABC/12가｝，。…‥ぁ【.】ｚ',
   '   甲乙丙丁abcdefg 甲乙丙 12345 .,- xyz.....','()/%%?&//_／','()[]{} 123 :==>_ /?abc',
 ];
 const widths=[1,5,6,12,13.4,30,35.2,57,90.7,107,123,153,190,201.7,256,355,512,630];
-const slots=[0,1,19,23];
+const slots=[0,1,19,22,23];
 let matched=0,portable=0;
-for(let i=0;i<32000;i++){
+for(let i=0;i<48000;i++){
   const n=pick(112),alphabet=alphabets[pick(alphabets.length)]!;
   let text='';
   for(let j=0;j<n;j++)text+=alphabet[pick(alphabet.length)];
@@ -34,7 +38,7 @@ for(let i=0;i<32000;i++){
   }
   matched++;
 }
-if(matched<18000)throw Error('missing atlas support or insufficient differential coverage');
+if(matched<32000)throw Error('missing atlas support or insufficient differential coverage');
 __benchPrint(JSON.stringify({matched,portable}));
 
 const articles=Array.from({length:24},(_,i)=>({
