@@ -3,7 +3,7 @@ import {Database} from 'bun:sqlite';
 import type {SqlDatabase} from '../../src/core/types.ts';
 import {DouyinSqlStateStorage,type DouyinStateChange} from '../../src/douyin/state-storage.ts';
 import {DouyinHistoryStore,HISTORY_INDEX_KEY,historyRowKey,compactDouyinHistory} from '../../src/douyin/history-store.ts';
-import {DouyinFeedStore,FEED_KEY,RECENT_KEY,QUEUE_KEY,PLAYBACK_ITEMS_KEY,snapshotRecordKey,normalizeItems,normalizeItemsInTurns} from '../../src/douyin/feed-store.ts';
+import {DouyinFeedStore,FEED_KEY,RECENT_KEY,QUEUE_KEY,PLAYBACK_ITEMS_KEY,snapshotRecordKey,playbackItemKey,normalizeItems,normalizeItemsInTurns} from '../../src/douyin/feed-store.ts';
 import {douyinCodecRuntimePolicy} from '../../src/douyin/playback-selector.ts';
 import {DouyinClient} from '../../src/douyin/client.ts';
 import type {DouyinItem} from '../../src/douyin/types.ts';
@@ -222,5 +222,56 @@ test('a playback anchor change reads ownership once and leaves unchanged item an
   f.failNext();
   await expect(store.save(QUEUE_KEY,{...snapshot,anchorAwemeId:'3'})).rejects.toThrow();
   expect((await fresh.read(QUEUE_KEY)).anchorAwemeId).toBe('1');
+ }finally{f.raw.close();}
+});
+
+test('warm restores validate same-timestamp edits and cannot share nested state with earlier readers',async()=>{
+ const f=fixture();try{
+  const store=new DouyinFeedStore(f.storage),source=item('one');
+  const snapshot={items:[source],cursor:null,hasMore:false,anchorAwemeId:'one',savedAtMillis:13,resolved:{one:10}};
+  await store.save(QUEUE_KEY,snapshot);
+  const original=await store.read(QUEUE_KEY);
+  const restored=await store.read(QUEUE_KEY);
+  original.items[0]!.variants[0]!.width=2000;
+  expect(restored.items[0]!.variants[0]!.width).toBe(960);
+  const key=playbackItemKey('one');
+  const stored=JSON.parse((await f.storage.get(key))!);
+  stored.item.variants[0].height=1080;
+  await f.storage.set(key,JSON.stringify(stored));
+  expect(await store.read(QUEUE_KEY)).toMatchObject({items:[],anchorAwemeId:null,resolved:{}});
+  expect(await f.storage.get(key)).toBeNull();
+  // A writer may have accepted a preferred URL before checking incoming
+  // variants. It must not grant an unvalidated row a read memo.
+  await store.save(QUEUE_KEY,{...snapshot,items:[stored.item]});
+  expect((await store.read(QUEUE_KEY)).items).toEqual([]);
+ }finally{f.raw.close();}
+});
+
+test('queue comparison preserves primitive types, structure and key changes in extension fields',async()=>{
+ const f=fixture();try{
+  const store=new DouyinFeedStore(f.storage),source={...item('one'),extra:null as unknown};
+  const snapshot={items:[source],cursor:null,hasMore:false,anchorAwemeId:'one',savedAtMillis:13,resolved:{one:10}};
+  for(const extra of [null,0,'0',false,'false','object',{},[],[1],{'0':1},['array',1,'1'],[['1']],{v:1},{x:1}]){
+   source.extra=extra;
+   await store.save(QUEUE_KEY,snapshot);
+   const raw=JSON.parse((await f.storage.get(playbackItemKey('one')))!);
+   expect(raw.item.extra).toEqual(extra);
+  }
+ }finally{f.raw.close();}
+});
+
+test('bootstrap keeps the recent order and anchor while sharing fresher playback records',async()=>{
+ const f=fixture();try{
+  const store=new DouyinFeedStore(f.storage);
+  const snapshot={items:[item('1'),item('2'),item('3')],cursor:'after',hasMore:true,anchorAwemeId:'2',savedAtMillis:13,resolved:{'1':10,'2':10,'3':10}};
+  await store.save(RECENT_KEY,snapshot);
+  await store.save(FEED_KEY,{...snapshot,items:[item('4'),{...item('3'),description:'fresh'},item('1'),item('2')],resolved:{'3':19}});
+  for(let pass=0;pass<2;pass++){
+   const boot=await store.bootstrap();
+   expect(boot.items.map(x=>x.awemeId)).toEqual(['2','3','4']);
+   expect(boot.items[1]!.description).toBe('fresh');
+   expect(boot.resolved['3']).toBe(19);
+   expect(boot.anchorAwemeId).toBe('2');
+  }
  }finally{f.raw.close();}
 });

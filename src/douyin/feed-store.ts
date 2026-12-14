@@ -72,29 +72,50 @@ function filterSnapshot(snapshot:RecentFeed,limit:number){
 type SnapshotRecord=Omit<RecentFeed,'items'>&{ids:string[]};
 // Capture all DTO scalars and variant scalars without traversing large strings.
 // This also detects callers editing a DTO in place between saves.
+// Container tags cannot collide with primitive fields from an extension.
+// Strict equality already distinguishes scalar types, including null.
+const ARRAY_FIELD=Symbol(),OBJECT_FIELD=Symbol();
 function itemFields(item:DouyinItem):unknown[]{
   const fields:unknown[]=[];
   const visit=(value:unknown)=>{
-    if(Array.isArray(value)){fields.push('array',value.length);for(const entry of value)visit(entry);}
-    else if(value!==null&&typeof value==='object'){const keys=Object.keys(value);fields.push('object',keys.length);for(const key of keys){fields.push(key);visit((value as Record<string,unknown>)[key]);}}
-    else fields.push(typeof value,value);
+    if(value===null||typeof value!=='object'){fields.push(value);return;}
+    if(Array.isArray(value)){
+      fields.push(ARRAY_FIELD,value.length);
+      for(let i=0;i<value.length;i++)visit(value[i]);
+    }else{
+      const keys=Object.keys(value);
+      fields.push(OBJECT_FIELD,keys.length);
+      for(let i=0;i<keys.length;i++){
+        const key=keys[i]!;
+        fields.push(key);visit((value as Record<string,unknown>)[key]);
+      }
+    }
   };
   visit(item);return fields;
 }
-function sameFields(a:unknown[],b:unknown[]):boolean{return a.length===b.length&&a.every((value,i)=>value===b[i]);}
+function sameFields(a:unknown[],b:unknown[]):boolean{
+  if(a.length!==b.length)return false;
+  for(let i=0;i<a.length;i++)if(a[i]!==b[i])return false;
+  return true;
+}
 // Compare the live DTO to a committed record without allocating another
 // flattened copy. Keep array order, own keys and types, including nested URLs.
 function matchesItemFields(item:DouyinItem,fields:unknown[]){
   let at=0;
   const visit=(value:unknown):boolean=>{
+    if(value===null||typeof value!=='object')return fields[at++]===value;
     if(Array.isArray(value)){
-      if(fields[at++]!=='array'||fields[at++]!==value.length)return false;
-      for(const member of value)if(!visit(member))return false;
-    }else if(value!==null&&typeof value==='object'){
+      if(fields[at++]!==ARRAY_FIELD||fields[at++]!==value.length)return false;
+      for(let i=0;i<value.length;i++)if(!visit(value[i]))return false;
+    }else{
+      if(fields[at++]!==OBJECT_FIELD)return false;
       const keys=Object.keys(value);
-      if(fields[at++]!=='object'||fields[at++]!==keys.length)return false;
-      for(const key of keys)if(fields[at++]!==key||!visit((value as Record<string,unknown>)[key]))return false;
-    }else return fields[at++]===typeof value&&fields[at++]===value;
+      if(fields[at++]!==keys.length)return false;
+      for(let i=0;i<keys.length;i++){
+        const key=keys[i]!;
+        if(fields[at++]!==key||!visit((value as Record<string,unknown>)[key]))return false;
+      }
+    }
     return true;
   };
   return visit(item)&&at===fields.length;
@@ -109,12 +130,13 @@ function preferredItem(item:DouyinItem,policy=selectionPolicy()):DouyinItem{
   preferredItems.set(item,{fields:itemFields(item),item:selected,policy});
   return selected;
 }
+type StoredFields={resolvedAtMillis:number;fields:unknown[];selectedPolicy?:number};
 export class DouyinFeedStore {
   private writes:Promise<unknown>=Promise.resolve();
   private obsoleteCleaned=false;
   // Scalar comparison records share the DTO's immutable strings. Retaining
   // both encoded JSON and parsed variants duplicated every signed address.
-  private readonly persisted=new PlaybackCache<string,{resolvedAtMillis:number;fields:unknown[]}>(4*1024*1024,200,(value,key)=>2*key.length+playbackPayloadBytes(value.fields));
+  private readonly persisted=new PlaybackCache<string,StoredFields>(4*1024*1024,200,(value,key)=>2*key.length+playbackPayloadBytes(value.fields));
   // Weak keys do not retain old pagers. A live unchanged DTO can outlast the
   // byte memo without forcing every bounded-queue save to parse it again.
   private readonly durableItems=new WeakMap<DouyinItem,{fields:unknown[];resolvedAtMillis:number;revision:object;policy?:number}>();
@@ -162,16 +184,27 @@ export class DouyinFeedStore {
         if(rows[j]==null)throw Error('Missing Douyin playback item');
         const stored=JSON.parse(rows[j]!),item=stored.item;
         if(item?.awemeId!==ids[j])throw Error('Invalid Douyin playback item');
-        const memo={fields:itemFields(item),resolvedAtMillis:Number(stored.resolvedAtMillis)||0};
-        this.persisted.set(item.awemeId,memo);
-        const revision=this.revision(item.awemeId,true);
-        const admitted=admitDouyinItem(item);
+        // Always parse a fresh DTO. Queue, feed and recent often share the
+        // same rows, but a second reader must not inherit in-place edits.
+        const resolvedAtMillis=Number(stored.resolvedAtMillis)||0;
+        const prior=this.persisted.get(item.awemeId);
+        const same=prior&&prior.resolvedAtMillis===resolvedAtMillis&&matchesItemFields(item,prior.fields);
+        const memo:StoredFields=same?prior:{fields:itemFields(item),resolvedAtMillis};
+        if(!same)this.persisted.set(item.awemeId,memo);
+        const revision=this.revision(item.awemeId,!same);
+        // Only an unchanged row admitted and selected by a previous read
+        // has this marker. Saving a DTO alone never grants it.
+        const approved=!reselect&&memo.selectedPolicy===policy;
+        const admitted=approved?item:admitDouyinItem(item);
         if(admitted!==item)changed=true;
         if(!admitted){discarded.add(item.awemeId);continue;}
         candidates.push(admitted);
         if(reselect)continue;
-        const selected=normalizeItem(applyPreferredDouyinPlayback(admitted),seen);
-        if(selected===item)this.durableItems.set(item,{...memo,revision,policy});
+        const selected=normalizeItem(approved?item:applyPreferredDouyinPlayback(admitted),seen);
+        if(selected===item){
+          memo.selectedPolicy=policy;
+          this.durableItems.set(item,{fields:memo.fields,resolvedAtMillis,revision,policy});
+        }
         if(selected)items.push(selected);
       }
       // A worker query for the next four rows already returns control to
@@ -203,10 +236,14 @@ export class DouyinFeedStore {
   });}
   async bootstrap(): Promise<RecentFeed> {
     await this.writes.catch(()=>{});
+    const policy=selectionPolicy();
     const [feed, recent] = await Promise.all([this.read(FEED_KEY), this.read(RECENT_KEY)]);
     return traceServiceWork("douyin.store.bootstrapResult",()=>{const resolved:Record<string,number>={}, freshest=new Map<string,DouyinItem>();
     for(const snapshot of [recent,feed])for(const item of snapshot.items){const timestamp=Number(snapshot.resolved[item.awemeId])||0;if(!freshest.has(item.awemeId)||timestamp>resolved[item.awemeId]){freshest.set(item.awemeId,item);resolved[item.awemeId]=timestamp;}}
-    const ordered=normalizeItems([...recent.items,...feed.items]).map(item=>freshest.get(item.awemeId)!);
+    // Both reads already normalized their items. Replacing a Map value
+    // keeps the first insertion position, even when the feed row is newer.
+    const ordered=policy===selectionPolicy()?[...freshest.values()]:
+      normalizeItems([...recent.items,...feed.items]).map(item=>freshest.get(item.awemeId)!);
     const anchor=Math.max(0,ordered.findIndex(item=>item.awemeId===recent.anchorAwemeId));
     const items=ordered.slice(anchor,anchor+40);
     appLogger.d("DouyinFeedVM",`read bootstrap pinned=0 feed=${feed.items.length} recent=${recent.items.length} merged=${ordered.length} restored=${items.length} anchor=${logPlatformId(recent.anchorAwemeId)}`);
