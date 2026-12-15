@@ -30,7 +30,7 @@ export function SpeechPlaybackScreen(props: {
   const [list, setList] = createSignal<VariableListHandle>();
   const hasScrollRange = () => {
     const scroller = list()?.scroller;
-    return !!scroller && (scroller.intent() > 0 || !scroller.isAtEnd(0));
+    return !!scroller && (!scroller.isAtEnd(0) || scroller.intent() > 0);
   };
   const [workForeground,setWorkForeground]=createSignal(lifecycle()==='active');
   createEffect(()=>{if(props.active&&workForeground()&&!pending()&&!props.state.error){const release=playbackWork.hold();onCleanup(release);}});
@@ -38,10 +38,18 @@ export function SpeechPlaybackScreen(props: {
   const volumeController=new CrownVolumeController(mediaVolume,{after:(ms,callback)=>{const timer=delay(ms);void timer.result.then(callback,()=>{});return()=>timer.cancel();}},setVolume,
     ()=>{void hostOperation("ui.toast",{message:"音量调节防干扰触发，先停下以继续调整音量"}).result.catch(()=>{});},
     error=>logConsole.warn("朗读音量调节失败",error));
-  const removeRaw=onRawScrollInput(event=>{if(props.active&&props.volumeEnabled&&!hasScrollRange()&&lifecycle()==="active")volumeController.adjust(event.vertical,event.uptimeMs,props.volumeGuard);});
+  // A raw listener switches the whole host back to per-detent delivery.
+  // Keep lists on the frame path while this page scrolls or is hidden.
+  createEffect(() => {
+    if (!props.active || !workForeground() || !props.volumeEnabled || hasScrollRange()) return;
+    onCleanup(onRawScrollInput(event => {
+      if (props.active && props.volumeEnabled && !hasScrollRange() && lifecycle() === "active")
+        volumeController.adjust(event.vertical, event.uptimeMs, props.volumeGuard);
+    }));
+  });
   const removeLifecycle=onLifecycleChange(state=>{setWorkForeground(state==='active');if(state!=="active")volumeController.reset();});
   createEffect(()=>{props.active;props.volumeEnabled;props.volumeGuard;volumeController.reset();});
-  onCleanup(()=>{removeRaw();removeLifecycle();volumeController.reset();});
+  onCleanup(()=>{removeLifecycle();volumeController.reset();});
   const volumeText=()=>`：${volume().percent}%`;
   const volumeWidth=()=>38+getOps().measureText(volumeText(),3);
   const align = headerAlignment();

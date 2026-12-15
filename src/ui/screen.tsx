@@ -1,3 +1,4 @@
+import { scrollByCrown } from "./crown-scroll.ts";
 import {prepareReaderFirstBatch} from '../reader/platform-layout';
 import {prepareFirstText} from '../reader/first-text';
 import {createSystemTextCache,prefetchSystemTextLines} from '@podjs/framework/text';
@@ -92,7 +93,7 @@ import {
 import { Text, View } from "@pocketjs/framework/components";
 import {
   RelativeAxis,
-  RelativeAxisUnits,
+  bindFrameCrownScroll,
   lifecycle,
   onLifecycleCheckpoint,
   hasCapability,
@@ -163,7 +164,6 @@ const bg = "#050507",
   muted = "#9a9aa5",
   accent = "#45d6a7",
   blue = "#3157a4";
-const rowHeight = 48;
 
 export default function WatchRSS(props: {
   createDebugBluetooth?:()=>DebugBluetoothSession;
@@ -1687,21 +1687,20 @@ export default function WatchRSS(props: {
     motion.release(0, Date.now(), false, true);
     return true;
   });
+  onCleanup(bindFrameCrownScroll());
   const removeAxis = onAxisDelta(RelativeAxis.Primary, (millidegrees: number) => {
     if (warningShown()) return;
     if (disclosurePending()) {
       const list = effectivePage() === "home" ? homeDisclosureList : effectiveCurrent().disclosureList;
-      list?.scroller.scrollBy((millidegrees * rowHeight) / (12 * RelativeAxisUnits.PerDegree), {durMs:120});
+      scrollByCrown(list?.scroller, millidegrees);
       return;
     }
     if (effectivePage() === "home" && homeNoticeVisible()) return;
-    if (motion.phase === "idle" && !effectiveCurrent().player?.onCrown(millidegrees)) {
-      if (effectiveCurrent().page === "reader") effectiveCurrent().reader?.manualScroll();
-      effectiveCurrent().list?.scroller.scrollBy(
-        (millidegrees * rowHeight) / (12 * RelativeAxisUnits.PerDegree),
-        { durMs: 120 },
-      );
-    }
+    if (motion.phase !== "idle") return;
+    const entry = effectiveCurrent();
+    if (entry.player?.onCrown(millidegrees)) return;
+    if (entry.page === "reader") entry.reader?.manualScroll();
+    scrollByCrown(entry.list?.scroller, millidegrees);
   });
   onCleanup(() => {
     void speechPlayback.stop();

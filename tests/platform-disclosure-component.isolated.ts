@@ -10,6 +10,7 @@ import {createRequire} from 'node:module';
 const require=createRequire(import.meta.url),{transformSync}=require('@babel/core');
 plugin({name:'platform-disclosure-solid',setup(b){b.onLoad({filter:/\.tsx$/},async a=>({contents:transformSync(await Bun.file(a.path).text(),{filename:a.path,babelrc:false,configFile:false,presets:[[require('babel-preset-solid'),{generate:'universal',moduleName:'@pocketjs/framework/renderer'}],[require('@babel/preset-typescript'),{isTSX:true,allExtensions:true}]]}).code,loader:'js'}));}});
 let clockMs=0,next=1;Date.now=()=>clockMs;
+const frameModes:boolean[]=[];
 const kv=new Map<string,string>(),events:any[]=[],timers=new Map<number,number>();
 
 const props=new Map<number,Map<number,number>>(),texts=new Map<number,string>();
@@ -20,7 +21,7 @@ ops.setProp=(id:number,key:number,value:number)=>{let p=props.get(id);if(!p)prop
 ops.setText=ops.replaceText=(id:number,text:string)=>texts.set(id,text);
 ops.loadPakImage=()=>next++;ops.uploadTexture=()=>next++;ops.freeTexture=()=>{};ops.measureText=(s:string)=>s.length*8;
 ops.wrapText=()=>[];ops.getLayout=()=>({x:0,y:0,w:233,h:193});ops.getProp=(id:number,key:number)=>props.get(id)?.get(key)??0;
-(globalThis as any).pod={capabilities:()=>JSON.stringify(['data.kv','data.secure','net.discovery','runtime.timer','text.layout']),displayMetrics:()=>JSON.stringify({logicalWidth:233,logicalHeight:233,physicalWidth:466,physicalHeight:466,density:2,shape:'round',safeInsets:{top:0,right:0,bottom:0,left:0}}),kvGet:(k:string)=>kv.get(k),kvSet:(k:string,v:string)=>{kv.set(k,v);return 0;},kvDelete:(k:string)=>{kv.delete(k);return 0;},kvKeys:()=>JSON.stringify([...kv.keys()]),takeEvents:()=>JSON.stringify(events.splice(0)),emit:(line:string)=>{const r=JSON.parse(line);if(r.t!=='service.request')return;let value:any=null;const {method,id,args}=r;
+(globalThis as any).pod={capabilities:()=>JSON.stringify(['input.rotary','data.kv','data.secure','net.discovery','runtime.timer','text.layout']),displayMetrics:()=>JSON.stringify({logicalWidth:233,logicalHeight:233,physicalWidth:466,physicalHeight:466,density:2,shape:'round',safeInsets:{top:0,right:0,bottom:0,left:0}}),kvGet:(k:string)=>kv.get(k),kvSet:(k:string,v:string)=>{kv.set(k,v);return 0;},kvDelete:(k:string)=>{kv.delete(k);return 0;},kvKeys:()=>JSON.stringify([...kv.keys()]),takeEvents:()=>JSON.stringify(events.splice(0)),emit:(line:string)=>{const r=JSON.parse(line);if(r.t==='input.frameCrown')frameModes.push(r.axisOnly);if(r.t!=='service.request')return;let value:any=null;const {method,id,args}=r;
  if(method==='runtime.delay'){timers.set(id,clockMs+args.milliseconds);return;}
  if(method==='application.activityState.write'||method==='app.activityState.write'){}
  else if(method==='media.video.stop'){}
@@ -90,7 +91,7 @@ async function mount(announcementServices?:any,entries:any[]=[{page:'home'}],app
  activityStateHub.seed(captureActivityNavigation({saved:{},retained:{}},entries));
  stop=render(()=>{setStyleResolver(()=>0);return WatchRSS({services:appServices,announcements:announcementServices});},{ops});await settle();
 }
-afterEach(()=>{stop?.();stop=undefined;kv.clear();lists.length=0;media.length=0;events.length=0;timers.clear();texts.clear();props.clear();});
+afterEach(()=>{stop?.();frameModes.length=0;stop=undefined;kv.clear();lists.length=0;media.length=0;events.length=0;timers.clear();texts.clear();props.clear();});
 
 for(const kind of ['announcement','push'] as const)test(`Home gives ${kind} priority over first-use disclosure`,async()=>{
  // Source policy disables version announcements; inject only the remote result
@@ -122,7 +123,14 @@ test('Home disables input, swallows Back and persists only explicit confirmation
 test('Home crown scroll reaches disclosure instead of the inactive Home list',async()=>{
  await mount();const home=homeList(),dialog=dialogList()!;
  events.push({t:'axis',axis:0,delta:1200});await tick();
- expect(dialog.scrolls.length).toBe(1);expect(home.scrolls).toEqual([]);
+ expect(dialog.scrolls).toEqual([4.8]);expect(home.scrolls).toEqual([]);
+ expect(frameModes).toEqual([true]);
+ confirm('我已了解');
+ for(const delta of [15000,-7500,3000]) events.push({t:'axis',axis:0,delta});
+ await tick();
+ expect(home.scrolls).toEqual([60,-30,12]);
+ stop!();stop=undefined;
+ expect(frameModes).toEqual([true,false]);
 });
 
 for(const platform of ['bili','douyin'] as const)test(`${platform}: initial then platform, confirmation persists across fresh instances and child returns`,async()=>{

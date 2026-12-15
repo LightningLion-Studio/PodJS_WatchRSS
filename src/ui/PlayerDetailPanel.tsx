@@ -1,3 +1,4 @@
+import { scrollByCrown } from "./crown-scroll.ts";
 import { batch, createMemo, createSignal, For, createEffect, onCleanup, untrack, Show, type Accessor, type JSX } from "solid-js";
 import { Image, Text, View, type NodeMirror } from "@pocketjs/framework/components";
 import { createGesture, type GestureContact, type GestureOptions } from "@pocketjs/framework/gesture";
@@ -14,8 +15,6 @@ import { ABOUT, aboutLineIterator, CANVAS, columnLayout, CONTROL, controlCentreO
 
 const PER_DEGREE = 1_000; // RelativeAxisUnits.PerDegree
 const SLIDE_MS = 220;
-/** Crown scroll distance per degree, in canvas units. */
-const CROWN_PX = 4;
 const PAN_SLOP = 8;
 const EMPTY_INFO: InfoLayout = { title: [], description: [], descriptionMore: false };
 const detailSummaries = new WeakMap<DetailSlide, { meta: DetailMeta; layout: InfoLayout }>();
@@ -191,7 +190,7 @@ export function PlayerDetailPanel(props: PlayerDetailProps) {
       if (steps) { speedCrown -= steps * 12; const current = props.speed(); if (current !== undefined) props.onSpeed(stepSpeed(current, steps)); }
       return;
     }
-    scroller.scrollBy(degrees * CROWN_PX, { durMs: 120 });
+    scrollByCrown(scroller, delta);
   } });
 
   let root: NodeMirror | undefined;

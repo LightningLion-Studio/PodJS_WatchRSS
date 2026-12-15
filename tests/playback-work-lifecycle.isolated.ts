@@ -9,8 +9,9 @@ mock.module('@pocketjs/framework/components',()=>Object.fromEntries(['View','Tex
 mock.module('@pocketjs/framework/gesture',()=>({createGesture:()=>({dispose(){}})}));
 mock.module('@pocketjs/framework/host',()=>({getOps:()=>({measureText:()=>20})}));
 mock.module('../src/ui/ScrollEntries.tsx',()=>({ScrollEntries:()=>null}));
+let rawSubscriptions=0;
 let phase='active';const listeners=new Set<(s:string)=>void>();
-mock.module('@podjs/framework/watch',()=>({lifecycle:()=>phase,onLifecycleChange:(f:any)=>{listeners.add(f);return()=>listeners.delete(f);},onRawScrollInput:()=>()=>{},getDisplayMetrics:()=>({shape:'rect'})}));
+mock.module('@podjs/framework/watch',()=>({lifecycle:()=>phase,onLifecycleChange:(f:any)=>{listeners.add(f);return()=>listeners.delete(f);},onRawScrollInput:()=>{rawSubscriptions++;return()=>{rawSubscriptions--;};},getDisplayMetrics:()=>({shape:'rect'})}));
 mock.module('@podjs/framework/services',()=>({mediaVolume:{},delay:()=>({result:new Promise(()=>{}),cancel(){}}),hostOperation:()=>({result:Promise.resolve(),cancel(){}})}));
 mock.module('../src/reader/speech-playback',()=>({speechPlaybackStatus:()=>''}));
 const {SpeechPlaybackScreen}=await import('../src/ui/SpeechPlaybackScreen');
@@ -21,7 +22,7 @@ test('speech route releases on hide, background, playback error and disposal, th
  try{
   createRoot(stop=>{dispose=stop;const [active,changeActive]=createSignal(true),[state,changeState]=createSignal<any>({playing:true,rate:1});setActive=changeActive;setState=changeState;
    SpeechPlaybackScreen({width:233,height:233,get active(){return active();},get state(){return state();},volumeEnabled:false,volumeGuard:false,onToggle(){},onPrevious(){},onNext(){},onStop(){},onAutoAdvance(){},onRate(){},currentArticleActionText:'返回文章',onOpenCurrentArticle(){}});
-  });await flush();expect(playbackWork.active).toBe(true);
+  });await flush();expect(playbackWork.active).toBe(true);expect(rawSubscriptions).toBe(0);
   setActive(false);await flush();expect(playbackWork.active).toBe(false);setActive(true);await flush();expect(playbackWork.active).toBe(true);
   phase='background';for(const f of listeners)f(phase);await flush();expect(playbackWork.active).toBe(false);
   phase='active';for(const f of listeners)f(phase);await flush();expect(playbackWork.active).toBe(true);

@@ -1,3 +1,4 @@
+import {scrollByCrown} from "./crown-scroll.ts";
 import { createEffectiveRouteStack } from "./effective-route-stack.ts";
 import { createBluetoothWarningNavigation } from "./bluetooth-warning-navigation.ts";
 import { BluetoothWarningPage } from "./NetworkUnavailableOverlay.tsx";
@@ -19,7 +20,7 @@ import {createGesture} from '@pocketjs/framework/gesture';
 import {useMinuteClock} from './minute-clock.ts';
 import {onFrame} from '@pocketjs/framework/lifecycle';
 import type {Scroller} from '@pocketjs/framework/kinetics';
-import {getDisplayMetrics,kv,onAxisDelta,onSystemBack,onLifecycleChange,lifecycle,RelativeAxis,RelativeAxisUnits,setNavigationState} from '@podjs/framework/watch';
+import {getDisplayMetrics,kv,onAxisDelta,onSystemBack,onLifecycleChange,lifecycle,RelativeAxis,bindFrameCrownScroll,setNavigationState} from '@podjs/framework/watch';
 import {application,type ActivityState} from '@podjs/framework/services';
 import {captureIntro,restoreIntro,captureCustomization,restoreCustomization,type CustomizationDraft} from '../onboarding/restoration.ts';
 import {captureLegalNavigation,hydrateLegalNavigation,prepareLegalNavigation,type LegalNavigation,type StartupLegalPage} from '../onboarding/legal-restoration.ts';
@@ -179,12 +180,13 @@ function OnboardingHost(props:{onExit?:()=>void;session:OnboardingSession;contro
   if(effectiveCurrentLegal()){if(motion.phase==='idle'){motion.begin(0);motion.release(0,Date.now(),false,true);}return true;}
   return props.controller.back();
  }));
+ onCleanup(bindFrameCrownScroll());
  onCleanup(onAxisDelta(RelativeAxis.Primary,delta=>{
   if(warningShown())return;
   if(!active()||error()||motion.phase!=='idle'||props.session.intro.offlineWarning)return;
   const top=effectiveCurrentLegal();
   const scroller=top?top.scroller:(destination()==='intro'?introHandle?.scroller():privacyScroller);
-  scroller?.scrollBy(delta*48/(12*RelativeAxisUnits.PerDegree),{durMs:120});
+  scrollByCrown(scroller,delta);
  }));
  createGesture({region:{rect:()=>effectiveCurrentLegal()&&active()&&motion.phase!=='settling'?{x:0,y:0,w:width,h:height}:null},axis:'x',panSlop:8,
   onPanStart:c=>{effectiveCurrentLegal()?.scroller?.stop();motion.begin(c.dx);setOffset(motion.offset);},
