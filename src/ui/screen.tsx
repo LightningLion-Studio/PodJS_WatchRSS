@@ -1699,8 +1699,7 @@ export default function WatchRSS(props: {
     if (motion.phase !== "idle") return;
     const entry = effectiveCurrent();
     if (entry.player?.onCrown(millidegrees)) return;
-    if (entry.page === "reader") entry.reader?.manualScroll();
-    scrollByCrown(entry.list?.scroller, millidegrees);
+    scrollByCrown(entry.list?.scroller, millidegrees, entry.page === "reader" ? entry.reader : undefined);
   });
   onCleanup(() => {
     void speechPlayback.stop();

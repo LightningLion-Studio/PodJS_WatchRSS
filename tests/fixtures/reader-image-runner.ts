@@ -86,6 +86,7 @@ if(progressMode){
 type Progress=import('../../src/reader/types').ReadingProgress;
 const saved:Progress[]=[];
 const start={offset:0,progress:.85,updatedAt:100,textAnchor:{character:Math.round(longText.length*.85),fraction:0}};
+let progressTransactions=0;
 const sqlProgress=scrollSaveMode?await (async()=>{
  const {Database}=await import('bun:sqlite');
  const {SqlReadingProgressStore}=await import('../../src/reader/sql-progress.ts');
@@ -101,7 +102,7 @@ const sqlProgress=scrollSaveMode?await (async()=>{
   query:async(q,params=[])=>sql.query(q).all(...params as any[]) as Record<string,unknown>[],
   execute:async(q,params=[])=>{sql.query(q).run(...params as any[]);},
   transaction:async statements=>{sql.transaction(()=>statements.forEach(s=>sql.query(s.sql).run(...(s.params??[]) as any[])))();},
-  transactionChanges:async statements=>sql.transaction(()=>statements.map(s=>sql.query(s.sql).run(...(s.params??[]) as any[]).changes))(),
+  transactionChanges:async statements=>{progressTransactions++;return sql.transaction(()=>statements.map(s=>sql.query(s.sql).run(...(s.params??[]) as any[]).changes))();},
  },new ReadingProgressStore({get:async()=>null,set:async()=>{}}));
  return store;
 })():undefined;
@@ -134,21 +135,33 @@ const {releaseRetainedRemoteImages,remoteImageResourceCounts}=await import("../.
 if(scrollSaveMode){
  assert(handle.ready(),'continuous reader did not restore');
  const before=handle.scroller.offset(),target=before-170;
- handle.manualScroll();
- scrollByCrown(handle.scroller,-45500);
+ const turn=(delta:number)=>scrollByCrown(handle.scroller,delta,handle);
+ const pump=async()=>{clockMs+=17;frame(0,undefined);for(let n=0;n<30;n++)await Promise.resolve();};
+ progressTransactions=0;
+ turn(-45500);
  assert(handle.scroller.offset()===before-182,'crown missed the first reader frame');
- clockMs+=17;frame(0,undefined);
- handle.manualScroll();
- scrollByCrown(handle.scroller,3000);
+ await pump();
+ assert(progressTransactions===0,'first crown frame wrote progress '+progressTransactions+' times');
+ for(let i=0;i<40;i++){turn(i%2?3000:-3000);await pump();await pump();}
+ assert(progressTransactions===0,'ongoing crown burst wrote progress '+progressTransactions+' times');
+ turn(3000);
  const offset=handle.scroller.offset();
  assert(offset===target,'crown reversal did not update the reader immediately');
  for(let i=0;i<90;i++){clockMs+=17;frame(0,undefined);for(let n=0;n<12;n++)await Promise.resolve();}
+ assert(progressTransactions===1,'expected a single trailing progress transaction, got '+progressTransactions);
  assert(handle.scroller.offset()===offset,'reader rolled back after the crown stopped');
  assert(offset!==before&&offset>0,'continuous reader did not move');
  await handle.flushProgress();
  const reopened=await sqlProgress!.loadVersioned(1);
  assert(reopened.offset===offset&&reopened.textAnchor&&reopened.textAnchor.character<start.textAnchor.character,
   'versioned reopen lost the continuous source anchor: '+JSON.stringify(reopened));
+ turn(-6000);
+ await handle.flushProgress();
+ assert((await sqlProgress!.loadVersioned(1)).offset===offset-24,'explicit flush lost an in-flight turn');
+ turn(3000);
+ setReaderActive(false);
+ for(let i=0;i<3;i++)await pump();
+ assert((await sqlProgress!.loadVersioned(1)).offset===offset-12,'deactivation lost an in-flight turn');
  assert(!errors.length,'continuous reader reported errors: '+errors.join(','));
  stop();releaseRetainedRemoteImages();
  process.exit(0);
