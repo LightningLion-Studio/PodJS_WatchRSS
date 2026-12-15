@@ -66,7 +66,8 @@ const movementMode=process.env.MOVEMENT_CHECKPOINT==='1';
 const rejectedMovement=process.env.MOVEMENT_REJECTED==='1';
 const rollbackMode=process.env.ROLLBACK_CHECKPOINT==='1';
 const rejectedRollback=process.env.ROLLBACK_REJECTED==='1';
-const scrollSaveMode=process.env.SCROLL_PROGRESS_SAVE==='1';
+const scrollSaveMode=!!process.env.SCROLL_PROGRESS_SAVE;
+const legacyScroll=process.env.SCROLL_PROGRESS_SAVE==='legacy';
 const progressMode=process.env.PROGRESSIVE_MODE==='1'||movementMode||scrollSaveMode;
 const articleId=scrollSaveMode?'1':movementMode||rollbackMode?'sync3:fixture:1':'image-repro';
 let retryWrite:(()=>void)|undefined;
@@ -101,7 +102,7 @@ const sqlProgress=scrollSaveMode?await (async()=>{
  const store=new SqlReadingProgressStore({
   query:async(q,params=[])=>sql.query(q).all(...params as any[]) as Record<string,unknown>[],
   execute:async(q,params=[])=>{sql.query(q).run(...params as any[]);},
-  transaction:async statements=>{sql.transaction(()=>statements.forEach(s=>sql.query(s.sql).run(...(s.params??[]) as any[])))();},
+  transaction:async statements=>{progressTransactions++;sql.transaction(()=>statements.forEach(s=>sql.query(s.sql).run(...(s.params??[]) as any[])))();},
   transactionChanges:async statements=>{progressTransactions++;return sql.transaction(()=>statements.map(s=>sql.query(s.sql).run(...(s.params??[]) as any[]).changes))();},
  },new ReadingProgressStore({get:async()=>null,set:async()=>{}}));
  return store;
@@ -112,7 +113,7 @@ if(rollbackMode)kv.set(checkpointKey,JSON.stringify({version:1,mode:'anchor',val
 }}));
 const assert=(ok:unknown,message:string)=>{if(!ok)throw new Error(message);};
 let handle:any;const errors:string[]=[];
-const stop=render(()=>{setStyleResolver(()=>0);return ReaderBody({get pageMode(){return pageMode();},progressivePagination:progressMode||rollbackMode,articleId,text:progressMode?longText:"测试正文",blocks,width:233,height:193,get fontSize(){return readerFontSize();},lineHeight:24,offlineMedia,get active(){return readerActive();},get keepAwake(){return keepAwake();},autoStart:false,speed:1,
+const stop=render(()=>{setStyleResolver(()=>0);return ReaderBody({get pageMode(){return pageMode();},progressivePagination:!legacyScroll&&(progressMode||rollbackMode),articleId,text:progressMode?longText:"测试正文",blocks,width:233,height:193,get fontSize(){return readerFontSize();},lineHeight:24,offlineMedia,get active(){return readerActive();},get keepAwake(){return keepAwake();},autoStart:false,speed:1,
 syncV3ReadingProgress:movementMode||rollbackMode?{
  load:async()=>rollbackMode?{offset:0,progress:.125,updatedAt:100}:start,
  saveSnapshot:async()=>{throw Error('checkpoint must use confirmed writes');},
@@ -162,6 +163,12 @@ if(scrollSaveMode){
  setReaderActive(false);
  for(let i=0;i<3;i++)await pump();
  assert((await sqlProgress!.loadVersioned(1)).offset===offset-12,'deactivation lost an in-flight turn');
+ setReaderActive(true);
+ await pump();
+ turn(3000);
+ events.push({t:'lifecycle',state:'background'});
+ await pump();
+ assert((await sqlProgress!.loadVersioned(1)).offset===offset,'backgrounding lost an in-flight turn');
  assert(!errors.length,'continuous reader reported errors: '+errors.join(','));
  stop();releaseRetainedRemoteImages();
  process.exit(0);
