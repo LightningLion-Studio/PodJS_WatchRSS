@@ -1,4 +1,5 @@
 import {createHash} from "node:crypto";
+import {scrollByCrown} from "../../src/ui/crown-scroll.ts";
 
 // Actual renderer/ReaderBody/adapter with deterministic service and HostOps ports.
 (globalThis as any).__simHz=60;
@@ -133,8 +134,16 @@ const {releaseRetainedRemoteImages,remoteImageResourceCounts}=await import("../.
 if(scrollSaveMode){
  assert(handle.ready(),'continuous reader did not restore');
  const before=handle.scroller.offset(),target=before-170;
- handle.scroller.scrollTo(target,{immediate:true});
+ handle.manualScroll();
+ scrollByCrown(handle.scroller,-45500);
+ assert(handle.scroller.offset()===before-182,'crown missed the first reader frame');
+ clockMs+=17;frame(0,undefined);
+ handle.manualScroll();
+ scrollByCrown(handle.scroller,3000);
  const offset=handle.scroller.offset();
+ assert(offset===target,'crown reversal did not update the reader immediately');
+ for(let i=0;i<90;i++){clockMs+=17;frame(0,undefined);for(let n=0;n<12;n++)await Promise.resolve();}
+ assert(handle.scroller.offset()===offset,'reader rolled back after the crown stopped');
  assert(offset!==before&&offset>0,'continuous reader did not move');
  await handle.flushProgress();
  const reopened=await sqlProgress!.loadVersioned(1);
