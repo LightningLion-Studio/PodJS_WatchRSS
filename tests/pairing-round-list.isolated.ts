@@ -69,6 +69,21 @@ const scenes=[
  {name:'done-account-only',state:{kind:'done',cloudReady:false}},
 ];
 function nodes(v:any):any[]{if(typeof v==='function')return nodes(v());if(Array.isArray(v))return v.flatMap(nodes);if(!v?.props)return[];return[v,...nodes(v.props.children)];}
+const {scrollByCrown}=await import('../src/ui/crown-scroll.ts');
+test('a crown turn changes the production list translation before the next frame callback',()=>{
+ scene={kind:'scan',transport:'internet',qr:'fixture-qr',expiresAt:Date.now()+300000};let stop!:()=>void,handle:any;
+ const tree=createRoot(dispose=>{stop=dispose;return MiniProgramPairingPanel({width:233,height:233,active:()=>true,onClose:()=>{},ref:(v:any)=>{handle=v;}});});
+ try{
+  const translation=()=>nodes(tree).find(n=>n.props.style?.translateY!==undefined)?.props.style.translateY;
+  expect(Math.abs(translation())).toBe(0);
+  scrollByCrown(handle.scroller,3000);
+  expect(translation()).toBe(-12);
+  scrollByCrown(handle.scroller,-1500);
+  expect(translation()).toBe(-6);
+  for(const frame of frameCallbacks)frame();
+  expect(translation()).toBe(-6);
+ }finally{stop();timerQueue.length=0;frameCallbacks.clear();}
+});
 test('a countdown tick updates its text without rebuilding the QR texture or shifting the scrolled page',async()=>{
  let time=1000000;const clock=spyOn(Date,'now').mockImplementation(()=>time);uploads=0;frees=0;timerRuns=0;timerCancels=0;timerQueue.length=0;
  scene={kind:'scan',transport:'internet',qr:'fixture-qr',expiresAt:time+300000};let stop!:()=>void,handle:any;
