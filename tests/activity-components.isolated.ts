@@ -142,12 +142,12 @@ mock.module('@pocketjs/framework/host',()=>({getOps:()=>({measureText:(t:string)
 mock.module('../src/ui/RemoteImage.tsx',()=>({RemoteImage:element('RemoteImage')}));
 mock.module('../src/onboarding/network-host.ts',()=>({observeHostInternet:(listener:any)=>{listener(internet);return ()=>{};}}));
 mock.module('../src/logs/app-logger.ts',()=>({createLogConsole:()=>({warn(){},error(){}}),appLogger:{d(){},i(){},w(){},e(){}}}));
-let inlineCalls=0;
+let inlineCalls=0,inlineFixture:((...args:any[])=>any)|undefined;
 mock.module('@podjs/framework/services',()=>({
  mediaVolume: { state: async () => musicState(), setIndex: async (index: number) => {
   startVolumeWrites.push(index); startVolumeIndex = index; return musicState();
  } },
- onNetworkChange:()=>()=>{},onVideoAudioChanged:()=>()=>{},onVideoStateChanged:(fn:any)=>{jankStateChanged=fn;return()=>{if(jankStateChanged===fn)jankStateChanged=()=>{};};},onVideoFirstFrame:()=>()=>{},textInput:{openInline:async()=>{inlineCalls++;throw Error('fixture inline unavailable');}},textLayout:{},video:{
+ onNetworkChange:()=>()=>{},onVideoAudioChanged:()=>()=>{},onVideoStateChanged:(fn:any)=>{jankStateChanged=fn;return()=>{if(jankStateChanged===fn)jankStateChanged=()=>{};};},onVideoFirstFrame:()=>()=>{},textInput:{openInline:async(...args:any[])=>{inlineCalls++;if(inlineFixture)return inlineFixture(...args);throw Error('fixture inline unavailable');}},textLayout:{},video:{
  captureFrame:async(options:any)=>{frameCaptures.push(options);return {available:true,kind:"actual_frame",path:"video-frames/test.jpg"};},captureBackdrop:async()=>{},prepare:(options:any)=>{prepareLoops.push(options.loop);return {result:Promise.resolve(videoState()),cancel(){}};},setLoop:async(loop:boolean)=>{loopCalls.push(loop);return videoState();},
  retire:async()=>({...videoState(),state:'paused'}),play:async()=>videoState(),pause:async()=>({...videoState(),state:'paused'}),stop:async()=>{},state:async()=>videoState(),seek:async()=>videoState(),
  setBounds:async()=>{},setTransform:async(value:any)=>{transforms.push(value);},setVolume:async(value:number)=>{volumes.push(value);return {...videoState(),volume:value};},
@@ -328,4 +328,48 @@ test('player captures an actual rendered Douyin frame with entry source and nati
 test('a restored actual-frame placeholder never prepares an unvalidated saved video URL',async()=>{
  const before=prepareLoops.length;let handle:any,retries=0;const source={title:'a',platform:'douyin' as const,awemeId:'a',url:'https://expired.invalid/video',previewOnly:true,immersive:true,previewFrame:{entryId:'a',frame:{available:true as const,kind:'actual_frame' as const,path:'video-frames/fixture.jpg',width:10,height:10,positionMs:0,capturedAt:1,capturedGeneration:3}}};
  const f=mount({page:'video'},()=>createComponent(VideoPlayerScreen,{source,width:233,height:233,active:true,offset:0,round:true,ref:value=>handle=value,onRetry:()=>{retries++;}}));await turn();expect(prepareLoops.length).toBe(before);expect(handle.previewKind()).toBe('actual_frame');f.dispose();expect(retries).toBe(0);
+});
+
+// Encoded with the Android 163 NoteEditorStorage.richBlock implementation.
+const richFixture='<div data-watchrss-editor-block-v2="H4sIAAAAAAAA_2VQu07EMBD8l61TJJf48uiRoKZEVzj2OrEu51gb5yBE6U-iuYbvoOKTOPEZOAkI0HW7M6PZmR3BcuIVcVtDMYKodSMJDRQP_5ZdAKTFInGDRShAouJ942AKoHNDgzPVWS60qfzoUdE2LXlhtAUv0c-4wiUX-4ra3sgf7hF1VTso0jD0vMMnP8PH-XQ5nS_vL59vrzDt_hzhja58pDAAqQmF0-261d824zS7rCF_u3lsr5ebSw8vd4fmlnf1XEVFIY_zHJWMxEZkTGabmJVpkgmVpSFjeZirRCapSrIoyQUrY4zjbZSzhKWoUu92ROqWIJu5uFF6fgK0JJFQ3hmJxieLswAsYYd0xJuDdcP92slRjwH05ko-TV8e10QRnwEAAA" style="white-space:pre-wrap"><p><strong>合成测试</strong></p></div>';
+const {NoteInlineEditor}=await import('../src/ui/NoteInlineEditor.tsx');
+test('inline note input, rejected edits, undo and redo never expose the phone snapshot',async()=>{
+ const initial={...memo(),markdown:richFixture+'\n普通行'};
+ const calls:any[]=[],resets:string[]=[],writes:string[]=[],errors:string[]=[];
+ let editor!:{close:()=>void};
+ inlineFixture=(value,_bounds,change,_submit,opts)=>{
+  calls.push({value,change,opts});
+  return {close:async()=>{},setValue:async(v:string)=>{resets.push(v);}};
+ };
+ try{
+  const f=mount({page:'note-detail',noteId:initial.noteId},()=>createComponent(NoteInlineEditor,{
+   width:233,height:233,initial,initialSelection:initial.markdown.indexOf('普通行'),ref:e=>editor=e,
+   repository:{save:async({markdown}:{markdown:string})=>{writes.push(markdown);return {...initial,markdown};}} as never,
+   fallbackInput:async()=>{throw Error('unexpected fallback');},onSaved:()=>{},onClose:()=>{},onError:m=>errors.push(m)
+  }));
+  await turn();
+  const {value,change,opts}=calls[1];
+  expect(value).toContain('合成测试');expect(value).not.toContain('H4sI');expect(opts.selectionStart).toBe(value.indexOf('普通行'));
+  change(value.replace('合成测试','损坏'));expect(errors).toHaveLength(1);expect(resets).toEqual([value]);
+  change(value+'追加');
+  for(const label of ['撤销','重做'])nodes(f.root).find(n=>n.props.accessibilityLabel===label)!.props.onPress();
+  expect(resets).toEqual([value,value,value+'追加']);
+  editor.close();await turn();expect(writes).toEqual([initial.markdown+'追加']);
+ }finally{inlineFixture=undefined;}
+});
+test('modal recovery uses projected content and cannot apply a raw legacy input',async()=>{
+ const initial={...memo(),markdown:richFixture+'\n普通行'};
+ const entry:ActivityRoute={page:'note-detail',noteId:initial.noteId};
+ const oldKey='watchrss:'+routeMemory(entry).id+':note:body';
+ const writes:string[]=[],errors:string[]=[],calls:any[]=[];
+ mount(entry,()=>createComponent(NoteInlineEditor,{
+  width:233,height:233,initial,repository:{save:async({markdown}:{markdown:string})=>{writes.push(markdown);return {...initial,markdown};}} as never,
+  inputRecovery:{pending:async key=>key===oldKey||key===oldKey.replace(':body',':protected:hash:body'),dismiss:async()=>{}},
+  fallbackInput:async(_title,value,opts)=>{calls.push({value,opts});return calls.length===1?initial.markdown:value+'追加';},
+  onSaved:()=>{},onClose:()=>{},onError:m=>errors.push(m)
+ }));
+ await turn();
+ expect(calls).toHaveLength(2);
+ for(const call of calls){expect(call.value).not.toContain('H4sI');expect(call.opts.restorationKey).not.toBe(oldKey);}
+ expect(errors).toHaveLength(1);expect(writes).toEqual([initial.markdown+'追加']);
 });

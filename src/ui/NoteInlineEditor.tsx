@@ -1,3 +1,4 @@
+import {noteInputKey,protectedMessage} from "../notes/editor-blocks";
 import {modalInputKey} from "./modal-input.ts";
 import type {ModalInput,ModalInputRecovery} from "./service.ts";
 import { createEffect, createSignal, onCleanup, onMount } from "solid-js";
@@ -20,7 +21,15 @@ export function NoteInlineEditor(props:{width:number;height:number;repository:Me
   const history=new RawTextHistory(draft.markdown);
   const [historyState,setHistoryState]=createSignal({undo:false,redo:false});
   const syncHistoryState=()=>setHistoryState({undo:history.canUndo,redo:history.canRedo});
-  const changeMarkdown=(value:string)=>{history.record(value);draft.setMarkdown(value);syncHistoryState();};
+  const changeMarkdown=(value:string)=>{
+    if(!draft.setMarkdown(value)){
+      void bodyInput?.setValue(draft.markdown).catch(error=>props.onError(String(error)));
+      props.onError(protectedMessage);
+      return false;
+    }
+    history.record(draft.markdown);syncHistoryState();
+    return true;
+  };
   const changeHistory=(direction:"undo"|"redo")=>{
     if(direction==="undo"&&!history.canUndo||direction==="redo"&&!history.canRedo)return;
     const value=direction==="undo"?history.undo():history.redo();
@@ -46,7 +55,8 @@ export function NoteInlineEditor(props:{width:number;height:number;repository:Me
     finally{deadline?.cancel();}
   };
   props.ref?.({close:()=>void close()});
-  const inputKey=modalInputKey("note");
+  const baseKey=modalInputKey("note");
+  const inputKey=baseKey&&noteInputKey(baseKey,props.initial);
   const modalOptions=(part:string)=>inputKey&&props.inputRecovery?{restorationKey:`${inputKey}:${part}`}:undefined;
   const live=()=>!disposed&&props.active!==false;
   const fallback=async(skipTitle=false)=>{
@@ -57,9 +67,11 @@ export function NoteInlineEditor(props:{width:number;height:number;repository:Me
       if(title!==null){draft.setTitle(title);try{await draft.flush();}catch(saveError){if(live())props.onError(String(saveError));return;}}
     }
     if(!live())return;
-    const markdown=await props.fallbackInput("备忘录正文",draft.markdown,modalOptions('body'));
-    if(!live())return;
-    if(markdown!==null)changeMarkdown(markdown);
+    while(live()){
+      const markdown=await props.fallbackInput(draft.protectedBody?"备忘录正文（富文本只读）":"备忘录正文",draft.markdown,modalOptions('body'));
+      if(!live())return;
+      if(markdown===null||changeMarkdown(markdown))break;
+    }
     await close();
   };
   onMount(async()=>{
@@ -90,7 +102,7 @@ export function NoteInlineEditor(props:{width:number;height:number;repository:Me
           includeFontPadding:false,
           multiline:true,
           keepExisting:true,
-          selectionStart:props.initial?props.initialSelection:0,
+          selectionStart:!props.initial?0:props.initialSelection===undefined?undefined:draft.editorOffset(props.initialSelection),
           horizontalPaddingDp:0,
           verticalPaddingDp:0,
           autoFocus:false,
@@ -100,7 +112,7 @@ export function NoteInlineEditor(props:{width:number;height:number;repository:Me
             viewportHeight,
             focusOnOpenWithoutKeyboard:true,
             focusFromTitleToast:"转动表冠调整光标，再次点击开始输入。",
-            entryToast:"滚动滚轮调整光标位置，再次点击打开输入法",
+            entryToast:draft.protectedBody?protectedMessage:"滚动滚轮调整光标位置，再次点击打开输入法",
           },
         },
       );

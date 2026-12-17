@@ -8,6 +8,7 @@ import {subscribeNotesChanged} from '../notes/changes.ts';
 import {traceServiceWork} from '@podjs/framework/service-trace';
 import {prepareTextLayout} from '@podjs/framework/text-layout';
 import {prepareNotePreviewSteps,noteBlockSourceOffsets,type NotePreviewBlock} from '../notes/preview.ts';
+import {noteInputKey} from "../notes/editor-blocks";
 import {modalInputKey} from './modal-input.ts';
 import {restoredSignal,booleanState} from './route-activity.tsx';
 import {createLogConsole} from '../logs/app-logger.ts';
@@ -374,7 +375,8 @@ export function NoteDetailScreen(props: NoteDetailScreenProps) {
   createEffect(()=>{
     if(!loaded()||progress()||editing()||props.active===false||!note()||!inputKey||!props.inputRecovery||modalRecoveryChecked)return;
     modalRecoveryChecked=true;const recoveryId=props.noteId;
-    void Promise.all(['title','body'].map(part=>props.inputRecovery!.pending(`${inputKey}:${part}`))).then(pending=>{
+    const key=noteInputKey(inputKey,note());
+    void Promise.all(['title','body'].map(part=>props.inputRecovery!.pending(`${key}:${part}`))).then(pending=>{
       if(!disposed&&props.noteId===recoveryId&&props.active!==false&&!editing()&&!progress()&&note()&&pending.some(Boolean)){setEditorSeed(note());setEditing(true);}
     }).catch(()=>{});
   });

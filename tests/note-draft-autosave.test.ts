@@ -69,3 +69,25 @@ test("clearing a draft during its first save keeps the newly written note",async
   expect(await closing).toBe(initial);
   expect(writes).toBe(1);
 });
+
+test("mixed CRLF, repeated blocks and literal read-only labels survive autosave exactly",async()=>{
+ const row='<div data-watchrss-editor-block-v2="H4sIAAAA">内容&#10;第二行</div>';
+ const raw=['【只读 1】普通行',row,row,'结尾'].join('\r\n');
+ const writes:string[]=[];
+ const draft=new NoteDraftAutosave({save:async value=>{
+   writes.push(value.markdown);return saved(value.title!,value.markdown);
+ }},saved('标题',raw));
+ const visible=draft.markdown;
+ expect(visible).not.toContain('\r');
+ expect(visible).toContain('内容 ↵ 第二行');
+ expect(draft.editorOffset(raw.indexOf('结尾'))).toBe(visible.indexOf('结尾'));
+ const rows=visible.split('\n');
+ expect(draft.setMarkdown([rows[0],rows[2],rows[1],rows[3]].join('\n'))).toBe(false);
+ expect(draft.setMarkdown(visible.replace(rows[1]!,rows[1]+'加字'))).toBe(false);
+ expect(draft.setMarkdown(visible.replace(rows[1]!,'加字'+rows[1]))).toBe(false);
+ draft.setTitle('改名');
+ await draft.flush();
+ expect(draft.setMarkdown(visible+'追加')).toBe(true);
+ await draft.flush();
+ expect(writes).toEqual([raw,raw+'追加']);
+});

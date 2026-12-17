@@ -237,3 +237,70 @@ test("bounded summaries preserve the legacy preview byte for byte, including NUL
  expect(summaries).toHaveLength(bodies.length);
  for(const {noteId,plainText} of summaries)expect(plainText).toBe(expected.get(noteId)!);
 });
+
+describe("phone editor snapshots",()=>{
+  const rich=(html:string,id:string)=>`<div data-watchrss-editor-block-v2="H4sIAAAAAAAA_${id}" style="white-space:pre-wrap">${html}</div>`;
+  test("mixed drafts show readable protected blocks, preserve duplicate lines and map the caret",async()=>{
+    const {repo}=repository();await repo.initialize();
+    const first=rich('<p><strong>相同</strong>&amp;正文<img src="assets/original"/></p>',"a");
+    const second=rich('<b>相同&amp;正文</b><img src="assets/original"/>',"b");
+    const body=['前文',first,'普通行',second,'尾部'].join('\n');
+    const initial=await repo.save({title:'标题',markdown:body});
+    const draft=new NoteDraftAutosave(repo,initial);
+    const visible=draft.markdown;
+    expect(visible).not.toContain("data-watchrss-editor");
+    expect(visible).not.toContain("H4sI");
+    expect(visible).toContain("相同&正文");
+    expect(draft.editorOffset(body.indexOf('尾部'))).toBe(visible.indexOf('尾部'));
+    expect(draft.editorOffset(body.indexOf('正文'))).toBe(visible.indexOf('正文'));
+    expect(await draft.flush()).toEqual(initial);
+    draft.setTitle("新标题");
+    expect((await draft.flush())!.markdown).toBe(body);
+    for(const changed of [visible.replace('相同','改坏'),visible.replace('前文\n','前文'),visible.replace('\n普通行','普通行'),body,visible+'\n'+visible]){
+      expect(draft.setMarkdown(changed)).toBe(false);
+      expect(draft.markdown).toBe(visible);
+    }
+    expect(draft.setMarkdown(visible.replace('普通行','添加\n一行'))).toBe(true);
+    expect((await draft.flush())!.markdown).toBe(body.replace('普通行','添加\n一行'));
+    draft.setMarkdown(visible);
+    expect((await draft.flush())!.markdown).toBe(body);
+  });
+  test("legacy multiline snapshots and incomplete unknown blocks cannot leak into drafts",async()=>{
+    const {repo}=repository();await repo.initialize();
+    for(const markdown of ['<div data-watchrss-editor-v1="H4sIAAA"><p>旧文</p>\n<p>第二行</p></div>', '<div data-watchrss-editor-block-v7="H4sIAAA', '<div data-watchrss-editor-block-v2="H4sIAAA\nH4sIAAA']){
+      const initial=await repo.save({title:'标题',markdown});
+      const draft=new NoteDraftAutosave(repo,initial);
+      expect(draft.markdown).not.toContain('H4sI');
+      expect(draft.setMarkdown('替换')).toBe(false);
+      draft.setTitle('只改标题');
+      expect((await draft.flush())!.markdown).toBe(markdown);
+    }
+  });
+  test("concurrent phone edits never get overwritten by title or body autosave",async()=>{
+    const {repo}=repository();await repo.initialize();
+    const initial=await repo.save({title:'旧标题',markdown:rich('正文','old')});
+    const draft=new NoteDraftAutosave(repo,initial);
+    draft.setTitle('本机标题');
+    const peer=await repo.save({noteId:initial.noteId,markdown:rich('正文','new')});
+    await expect(draft.flush()).rejects.toThrow('已更新');
+    expect(await repo.get(initial.noteId)).toEqual(peer);
+  });
+});
+
+test("a remote edit arriving between draft read and write wins atomically",async()=>{
+  const {repo,db}=repository();await repo.initialize();
+  const initial=await repo.save({title:"原题",markdown:"普通文字"});
+  const draft=new NoteDraftAutosave(repo,initial);
+  draft.setMarkdown('未提交的修改');
+  const execute=db.execute.bind(db);
+  const peer='<div data-watchrss-editor-block-v2="H4sIAAAA">云端新版</div>';
+  db.execute=async(sql,params)=>{
+    if(sql.startsWith("UPDATE memo_notes SET title=")){
+      await execute("UPDATE memo_notes SET markdown=? WHERE note_id=?",[peer,initial.noteId]);
+    }
+    await execute(sql,params);
+  };
+  await expect(draft.flush()).rejects.toThrow('已更新');
+  expect(draft.markdown).toBe('未提交的修改');
+  expect((await repo.get(initial.noteId))!.markdown).toBe(peer);
+});

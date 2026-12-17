@@ -238,17 +238,29 @@ export class MemoRepository {
     return value&&!value.deleted?value:null;
   }
   async listFolders(): Promise<MemoFolder[]> { return (await this.db.query(`SELECT * FROM memo_folders WHERE deleted=0 ORDER BY sort_order,name`)).map(folder); }
-  async save(input: {noteId?:string;title?:string;markdown:string}): Promise<MemoNote> {
+  async save(input: {noteId?:string;title?:string;markdown:string;expected?:MemoNote}): Promise<MemoNote> {
     // Like native dao.get, saving must include tombstones: an open draft restores
     // the same record with its metadata and sync baseline intact.
     const old=input.noteId ? await this.readForMerge(input.noteId) : null;
-    const markdown=normalizeMarkdown(input.markdown);
+    const markdown=input.expected?input.markdown:normalizeMarkdown(input.markdown);
     if (input.noteId && !old) throw new Error("笔记不存在");
     if (old) await this.requireOpenable(old.noteId);
     if (!old && !markdown.trim() && !input.title?.trim()) throw new Error("新建备忘录不能为空");
     const now=nextTime(this.clock(),old), hash=sha256(markdown), noteId=old?.noteId ?? this.idFactory();
     const rawTitle=input.title??old?.title??'';
     const title=trimNoteText(rawTitle)?rawTitle:memoTitle(markdown);
+    if(input.expected){
+      // Keep concurrent pin, folder and sync baseline changes. Never replace
+      // a body or title that changed after the editor opened, even mid-save.
+      const prior=input.expected;
+      if(prior.noteId!==noteId)throw Error("笔记已更新，请重新打开");
+      await this.db.execute(`UPDATE memo_notes SET title=?,markdown=?,plain_text=?,content_hash=?,updated_at=?,modified_by=?
+        WHERE note_id=? AND deleted=0 AND title=? AND content_hash=? AND markdown=? AND updated_at=?`,
+        [title,markdown,memoPlainText(markdown),hash,now,this.deviceId,noteId,prior.title,prior.contentHash,prior.markdown,old!.updatedAt]);
+      const current=await this.get(noteId);
+      if(!current||current.title!==title||current.markdown!==markdown)throw Error("笔记已更新，请重新打开");
+      return current;
+    }
     await this.db.execute(`INSERT OR REPLACE INTO memo_notes(note_id,folder_id,title,markdown,plain_text,content_hash,base_content_hash,base_markdown,pinned,created_at,updated_at,modified_by,deleted,deleted_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,0)`,[noteId,old?.folderId??null,title,markdown,memoPlainText(markdown),hash,old?.deleted?old.contentHash:old?.baseContentHash??hash,old?.deleted?old.markdown:old?.baseMarkdown??markdown,old?.pinned?1:0,old?.createdAt??now,now,this.deviceId]);
     return (await this.get(noteId))!;
   }
