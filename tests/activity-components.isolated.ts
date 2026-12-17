@@ -373,3 +373,23 @@ test('modal recovery uses projected content and cannot apply a raw legacy input'
  for(const call of calls){expect(call.value).not.toContain('H4sI');expect(call.opts.restorationKey).not.toBe(oldKey);}
  expect(errors).toHaveLength(1);expect(writes).toEqual([initial.markdown+'追加']);
 });
+
+import {gunzipSync} from 'node:zlib';
+test('Android 163 rich block opens in editable Markdown and saves Markdown after typing',async()=>{
+ const host=globalThis as any,old=host.__podByteCodecs;
+ host.__podByteCodecs={gunzipBytes:(bytes:Uint8Array)=>new Uint8Array(gunzipSync(bytes))};
+ const initial={...memo(),markdown:richFixture+'\n普通行'};
+ const calls:any[]=[],writes:string[]=[];
+ let editor!:{close:()=>void};
+ inlineFixture=(value,_bounds,change)=>{calls.push({value,change});return {close:async()=>{},setValue:async()=>{}};};
+ try{
+  mount({page:'note-detail',noteId:initial.noteId},()=>createComponent(NoteInlineEditor,{
+   width:233,height:233,initial,ref:e=>editor=e,
+   repository:{save:async({markdown}:{markdown:string})=>{writes.push(markdown);return {...initial,markdown};}} as never,
+   fallbackInput:async()=>{throw Error('unexpected fallback');},onSaved:()=>{},onClose:()=>{},onError:m=>{throw Error(m);}
+  }));
+  await turn();expect(calls[1].value).toBe('**合成测试**\n普通行');
+  calls[1].change('**改动**\n普通行');editor.close();await turn();
+  expect(writes).toEqual(['**改动**\n普通行']);
+ }finally{inlineFixture=undefined;host.__podByteCodecs=old;}
+});

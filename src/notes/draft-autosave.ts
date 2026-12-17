@@ -42,7 +42,7 @@ export class NoteDraftAutosave {
  get state(){return this.displayState(this.autosave.state);}
  set state(value:NoteDraftSaveState){this.autosave.state=value;}
  setTitle(value:string){this.autosave.setValue({...this.autosave.value,title:value});}
- get protectedBody(){return !!this.blocks;}
+ get protectedBody(){return !!this.blocks?.protectedBody;}
  editorOffset(index:number){return this.blocks?.editorOffset(index)??index;}
  setMarkdown(value:string){
   const markdown=value.replace(/\r\n?/g,'\n');

@@ -180,10 +180,21 @@ function* markdownBlockSteps(markup:string,max:number,append:(block:NotePreviewB
 export function* prepareNotePreviewSteps(markup:string,max=1200,onPrefix?:(blocks:NotePreviewBlock[])=>void):Generator<void,NotePreviewBlock[]>{
  if(max<=0)throw new Error('Invalid note chunk size');
  const result:NotePreviewBlock[]=[];let published=false;
- yield* parseBlockSteps(markup,max,block=>{
+ const emit=(block:NotePreviewBlock)=>{
   result.push(block);
   if(onPrefix&&!published&&result.length>=2){published=true;onPrefix(result.slice());}
- });
+ };
+ // A phone snapshot is HTML, but adjacent watch edits are Markdown.
+ // Keep each representation in its own parser, including Markdown images.
+ if(markup.includes('<div data-watchrss-editor-block-')){
+  let start=0;
+  for(const line of markup.matchAll(/^<div data-watchrss-editor-block-[^\r\n]*$/gm)){
+   if(start<line.index)yield* parseBlockSteps(markup.slice(start,line.index),max,emit);
+   yield* parseHtmlSteps(line[0],max,emit);
+   start=line.index+line[0].length;
+  }
+  if(start<markup.length)yield* parseBlockSteps(markup.slice(start),max,emit);
+ }else yield* parseBlockSteps(markup,max,emit);
  return result;
 }
 export function prepareNotePreview(markup:string,max=1200):NotePreviewBlock[]{const steps=prepareNotePreviewSteps(markup,max);for(;;){const next=steps.next();if(next.done)return next.value;}}

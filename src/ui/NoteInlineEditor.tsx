@@ -68,7 +68,7 @@ export function NoteInlineEditor(props:{width:number;height:number;repository:Me
     }
     if(!live())return;
     while(live()){
-      const markdown=await props.fallbackInput(draft.protectedBody?"备忘录正文（富文本只读）":"备忘录正文",draft.markdown,modalOptions('body'));
+      const markdown=await props.fallbackInput(draft.protectedBody?"备忘录正文（部分只读）":"备忘录正文",draft.markdown,modalOptions('body'));
       if(!live())return;
       if(markdown===null||changeMarkdown(markdown))break;
     }
