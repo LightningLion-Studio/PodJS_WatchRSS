@@ -84,7 +84,7 @@ function PlayerTimeline(props: {positionMs: number; durationMs: number}) {
   </>;
 }
 
-export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; source: PlaybackSource; width: number; height: number; /** Screen y of the player area; height is the area below it. */ top?: number; active: boolean; coveredByDouyinControls?: boolean; pauseOnDetail?: boolean; offset: number; offsetVector?: {x:number;y:number}; round: boolean; onBluetoothAllowed?:(value:boolean)=>void; onPlaybackActiveChanged?:(source:string|undefined,active:boolean)=>void; onFirstFrame?:()=>void; onError?: (message: string) => void; onProgress?: (positionMs: number, durationMs: number) => void; onDouyinExit?: (source: PlaybackSource, positionMs: number, playing: boolean) => void; onCheckpoint?: (kind: "ready" | "pause_or_exit" | "error" | "ended", positionMs: number, durationMs: number) => void; onNext?: () => void | Promise<void>; onPrevious?: () => void | Promise<void>; onAdjacentPoster?:(direction:"next"|"previous")=>string|undefined; onRejectAdjacent?:(source:DouyinPreparedSource,mirrorIndex?:number)=>void; onAdjacentKey?:(direction:"next"|"previous",distance?:1|2|3|4|5)=>string|undefined; onPrepareAdjacent?:(direction:"next"|"previous",distance?:1|2|3|4|5)=>Promise<DouyinPreparedSource|undefined>; onBoundaryRelease?:(direction:"next"|"previous")=>void; canSelectTarget?:(direction:"next"|"previous")=>boolean; onSelectTarget?:(direction:"next"|"previous",distance:1|2,prepared?:DouyinPreparedSource)=>void; onPromoteAdjacent?:(prepared:DouyinPreparedSource)=>Promise<boolean>; onActions?:()=>void; onReload?:(positionMs:number,current:()=>boolean,mode?:DouyinReloadMode,requireFreshAddress?:boolean,reuseSavedSource?:boolean,nativeSourceExpired?:boolean)=>void|Promise<void>; onRetry?:(positionMs:number)=>void|Promise<void>; onPlaybackFailure?:(positionMs:number,error?:unknown,stage?:"pause")=>void|Promise<void>; onPanStateChange?: (offset: number, range: number) => void; ref?: (handle: VideoPlayerHandle) => void }) {
+export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; source: PlaybackSource; width: number; height: number; /** Screen y of the player area; height is the area below it. */ top?: number; active: boolean; coveredByDouyinControls?: boolean; pauseOnDetail?: boolean; offset: number; offsetVector?: {x:number;y:number}; round: boolean; onBluetoothAllowed?:(value:boolean)=>void; onPlaybackActiveChanged?:(source:string|undefined,active:boolean)=>void; onFirstFrame?:()=>void; onError?: (message: string) => void; onScanOnPhone?: (awemeId:string)=>void; onRefreshLatestLink?:(positionMs:number)=>void|Promise<void>; onProgress?: (positionMs: number, durationMs: number) => void; onDouyinExit?: (source: PlaybackSource, positionMs: number, playing: boolean) => void; onCheckpoint?: (kind: "ready" | "pause_or_exit" | "error" | "ended", positionMs: number, durationMs: number) => void; onNext?: () => void | Promise<void>; onPrevious?: () => void | Promise<void>; onAdjacentPoster?:(direction:"next"|"previous")=>string|undefined; onRejectAdjacent?:(source:DouyinPreparedSource,mirrorIndex?:number)=>void; onAdjacentKey?:(direction:"next"|"previous",distance?:1|2|3|4|5)=>string|undefined; onPrepareAdjacent?:(direction:"next"|"previous",distance?:1|2|3|4|5)=>Promise<DouyinPreparedSource|undefined>; onBoundaryRelease?:(direction:"next"|"previous")=>void; canSelectTarget?:(direction:"next"|"previous")=>boolean; onSelectTarget?:(direction:"next"|"previous",distance:1|2,prepared?:DouyinPreparedSource)=>void; onPromoteAdjacent?:(prepared:DouyinPreparedSource)=>Promise<boolean>; onActions?:()=>void; onReload?:(positionMs:number,current:()=>boolean,mode?:DouyinReloadMode,requireFreshAddress?:boolean,reuseSavedSource?:boolean,nativeSourceExpired?:boolean)=>void|Promise<void>; onRetry?:(positionMs:number)=>void|Promise<void>; onPlaybackFailure?:(positionMs:number,error?:unknown,stage?:"pause")=>void|Promise<void>; onPanStateChange?: (offset: number, range: number) => void; ref?: (handle: VideoPlayerHandle) => void }) {
   const network=useNetworkRecovery();
   const renderDiagnostics=videoOptEnabled('metrics');
   const [networkWaiting,setNetworkWaiting]=createSignal(false);
@@ -132,6 +132,7 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   // Retain the saved preference for activity snapshot compatibility; it no longer gates playback.
   const [allowBluetooth] = restoredSignal('saved','player-bluetooth',false,booleanState,immersiveDouyin);
   const [networkFailure, setNetworkFailure] = createSignal(false);
+  const [refreshingLatestLink,setRefreshingLatestLink]=createSignal(false),[latestLinkError,setLatestLinkError]=createSignal(false);
   const [sessionsDisabled,setSessionsDisabled]=createSignal(false),[dragProgress,setDragProgress]=createSignal(0),[dragPoster,setDragPoster]=createSignal<{url:string;filePath?:string;direction:DouyinPagerDirection}|null>(null),[dragAxis,setDragAxis]=createSignal<DouyinPagerDirection|undefined>(),[handoff,setHandoff]=createSignal(false),[firstFrame,setFirstFrame]=createSignal(false),[nativeDrag,setNativeDrag]=createSignal(false),[spinnerDue,setSpinnerDue]=createSignal(false);
   let benchmarkSeq=0,benchmarkGeneration=1,lastBenchmarkHeartbeat=0;
   let pendingBenchmark:VideoBenchmarkAction|undefined,pendingBenchmarkSource:PlaybackSource|undefined;
@@ -765,6 +766,13 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     retrying = true;
     const source=props.source,own=generation;setError("");
     try { await props.onRetry?.(checkpointPosition);if(!disposed&&props.active&&source===props.source&&own===generation)prepare(true); } catch (value) { if (!disposed) failed(value); } finally { retrying = false; }
+  };
+  const refreshLatestLink = async () => {
+    if(refreshingLatestLink()||!props.onRefreshLatestLink)return;
+    setRefreshingLatestLink(true);setLatestLinkError(false);
+    try{await props.onRefreshLatestLink(checkpointPosition);}
+    catch(value){setLatestLinkError(true);appLogger.e('VideoPlayer',`latest link refresh failed: ${String(value)}`);}
+    finally{setRefreshingLatestLink(false);}
   };
   // Android emits inactive and background for the same suspension.
   let resumeAfterLifecycle=false,lifecycleSuspended=false;
@@ -1737,7 +1745,8 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
   const errorWidth=()=>Math.max(170,props.width-62);
   const errorLines=createMemo(()=>measuredLines(props.onReload?error():'播放失败',errorWidth()-16,text=>getOps().measureText(text,0),3));
   const errorTextHeight=()=>Math.max(1,errorLines().length)*14;
-  const errorHeight=()=>errorTextHeight()+14+32;
+  const refreshableError=()=>Boolean(props.onRefreshLatestLink&&props.source.platform==='douyin'&&props.source.awemeId);
+  const errorHeight=()=>errorTextHeight()+14+32+(refreshableError()?40:0);
   const buffering = () => state()?.state === "buffering" || state()?.buffered === false || state()?.isBuffering === true;
   const prepared = () => ready() && !!state()?.durationMs;
   // The resume cover bridges a released decoder. Ordinary pager previews
@@ -1766,8 +1775,16 @@ export function VideoPlayerScreen(props: { initialPool?:DouyinVideoSessionPool; 
     <View class="absolute inset-0" style={{ rotate: displayRotation() }}>
       <Show when={!!props.onReload} fallback={<Show when={spinnerVisible()}><View class="absolute w-[40] h-[40] rounded-[20] bg-[#00000099]" style={{ insetL: (props.width - 40) / 2, insetT: (props.height - 40) / 2 }}><PlayerSpinner src="../assets/icons/player-loading.svg" left={6} top={6} size={28}/></View></Show>}><PlayerLoadingIndicator width={props.width} height={props.height} visible={props.active&&lifecycle()==='active'&&props.offset===0&&!detailShown()&&!error()&&!networkPrompt()&&(reconnecting()||(!resumingRoute()||!(previewPath()||coverPreview())||spinnerDue())&&(!ready()||buffering()||handoff()))} phase={reconnecting()?'reconnecting':props.source.previewOnly?'fetching':buffering()?'buffering':'preparing'}/></Show>
       <Show when={props.active && error() && !networkPrompt()}><View class="absolute rounded-[24] bg-[#000000cc]" style={{insetL:(props.width-errorWidth())/2,insetT:(props.height-errorHeight())/2,width:errorWidth(),height:errorHeight()}}>
-        <Text class="absolute text-xs text-[#b6b6b6] text-center" style={{insetL:8,insetT:0,width:errorWidth()-16,height:errorTextHeight(),lineHeight:14}}>{errorLines().join('\n')}</Text>
-        <View class="absolute rounded-[16] bg-[#2a2a2a] items-center justify-center active:scale-96" style={{insetL:(errorWidth()-72)/2,insetT:errorTextHeight()+14,width:72,height:32}} onPress={() => void retry()} focusable><Text class="text-xs text-white">重试</Text></View>
+        <Text class="absolute text-xs text-[#b6b6b6] text-center" style={{insetL:8,insetT:0,width:errorWidth()-16,height:errorTextHeight(),lineHeight:14}}>{latestLinkError()?'获取链接失败':errorLines().join('\n')}</Text>
+        <Show when={refreshableError()} fallback={
+          <View class="absolute rounded-[16] bg-[#2a2a2a] items-center justify-center active:scale-96" style={{insetL:(errorWidth()-72)/2,insetT:errorTextHeight()+14,width:72,height:32}} onPress={() => void retry()} focusable><Text class="text-xs text-white">重试</Text></View>
+        }>
+          <View class="absolute rounded-[16] bg-[#2a2a2a] items-center justify-center active:scale-96" style={{insetL:8,insetT:errorTextHeight()+14,width:72,height:32}} onPress={() => void retry()} focusable accessibilityRole="button" accessibilityLabel="重试"><Text class="text-xs text-white">重试</Text></View>
+          <Show when={props.onScanOnPhone}>
+            <View class="absolute rounded-[16] bg-[#2a2a2a] items-center justify-center active:scale-96" style={{insetL:errorWidth()-94,insetT:errorTextHeight()+14,width:86,height:32}} onPress={() => props.onScanOnPhone?.(props.source.awemeId!)} focusable accessibilityRole="button" accessibilityLabel="生成手机扫码链接"><Text class="text-xs text-white">手机扫码</Text></View>
+          </Show>
+          <View class="absolute rounded-[16] bg-[#2a2a2a] items-center justify-center active:scale-96" style={{insetL:(errorWidth()-130)/2,insetT:errorTextHeight()+54,width:130,height:32}} onPress={() => void refreshLatestLink()} focusable accessibilityRole="button" accessibilityLabel="重新获取最新链接"><Text class="text-xs text-white">{refreshingLatestLink()?'正在获取…':'重新获取最新链接'}</Text></View>
+        </Show>
       </View></Show>
       <Show when={volumeVisible() && !props.round}><View class="absolute left-[72] right-[72] h-[50] rounded-[25] bg-[#111111dd] items-center justify-center" style={{ insetT: (props.height - 51) / 2 }}><Text class="text-[21px] leading-[26] text-white">{volumePercent()}%</Text></View></Show>
       <Show when={(props.round || !volumeVisible()) && loopHint()}>{hint => <View class="absolute left-[52] right-[52] h-[50] rounded-[25] bg-[#111111dd] items-center justify-center" style={{ insetT: (props.height - 51) / 2 }}><Text class="text-base leading-[20] text-white">{hint()}</Text></View>}</Show>
