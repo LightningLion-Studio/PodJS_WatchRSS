@@ -7,6 +7,7 @@ import {Text,View} from "@pocketjs/framework/components";
 import { createListHitSlop } from "@podjs/framework/list-hit-slop";
 import {ScrollEntries,type ScrollEntry} from "./ScrollEntries.tsx";
 import {centredBounds} from "./round-bounds.ts";
+import {MarqueeText} from "./MarqueeText.tsx";
 import {headerAlignment,isRoundDisplay} from "./responsive-layout.ts";
 import type {Scroller} from "@pocketjs/framework/kinetics";
 import type {AddChannelPreview,Channel} from "./service.ts";
@@ -23,6 +24,11 @@ export function AddRssScreen(props:{width:number;height:number;active:boolean;in
   const [restorePreview,setRestorePreview]=restoredSignal('retained','add-preview',false,booleanState);
   const [editing,setEditing]=createSignal(false);
   const [acquisition,setAcquisition]=createSignal<RssAcquisitionState|undefined>(rssAcquisitionState());
+  const displayError=()=>{
+    const value=error();
+    return /no address associated|unknownhost|unable to resolve|failed to connect|network is unreachable|connection timed out|connect timed out|temporary failure in name resolution/i.test(value)
+      ? "网络连接失败，请检查设备网络后重试" : value;
+  };
   onCleanup(subscribeRssAcquisition(setAcquisition));
   // Only a local add needs a word: the pool path is the default and says nothing new.
   const localNote=()=>{const value=acquisition();if(value?.purpose!=="add"||value.mode!=="local")return "";
@@ -101,7 +107,7 @@ export function AddRssScreen(props:{width:number;height:number;active:boolean;in
       </View>},
       ...(loading()?[{height:28,render:()=> <Text class="absolute inset-0 text-[13px] text-center text-[#b6b6b6]">解析中...</Text>}]:[]),
       ...(loading()&&localNote()?[{height:34,render:()=> <Text class="absolute inset-0 text-xs leading-[17] text-center text-[#b6b6b6]">{localNote()}</Text>}]:[]),
-      ...(error()?[{height:14,render:()=> <Text class="absolute inset-0 text-xs text-center text-[#e54d4d]">{error()}</Text>}]:[]),
+      ...(error()?[{height:14,render:()=> <MarqueeText text={displayError()} width={Math.max(1,props.width-36)} height={14} color="#e54d4d"/>}]:[]),
       ...(error()&&error()!=="请输入 RSS 地址"&&error()!=="URL 不合法"?[retryActions(),{height:0,render:()=> <View/>}]:[]),
       ...(url().length>0?[submitAction()]:[]),
       {height:20,render:()=> <View/>}];
@@ -114,7 +120,7 @@ export function AddRssScreen(props:{width:number;height:number;active:boolean;in
       {height:24,render:()=> <View class="absolute inset-0 items-center justify-center"><Text accessibilityRole="header" class="text-lg leading-[23] text-center text-[#f5f5f5]">{item.title}</Text></View>},
       {height:18,render:()=> <Text class="absolute inset-0 text-xs leading-[17] text-center text-[#b6b6b6]">{item.description||"暂无简介"}</Text>},
       ...(localNote()?[{height:localNote().includes("\n")?34:17,render:()=> <Text class="absolute inset-0 text-xs leading-[17] text-center text-[#ff6026]">{localNote()}</Text>}]:[]),
-      ...(error()?[{height:18,render:()=> <Text class="absolute inset-0 text-xs text-center text-[#e54d4d]">{error()}</Text>}]:[]),
+      ...(error()?[{height:18,render:()=> <MarqueeText text={displayError()} width={Math.max(1,props.width-36)} height={18} color="#e54d4d"/>}]:[]),
       {height:2,render:()=> <View/>},button(submitting()?"添加中":"确认添加",()=>void confirm(),submitting()),{height:0,render:()=> <View/>},button("修改地址",backToInput)];
     return [heading("添加 RSS")];
   });

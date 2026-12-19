@@ -382,7 +382,7 @@ test('NETOVERLAY re-resolved native source shares the one automatic network retr
  const root=createRoot(stop=>{stops.push(stop);const [source,setSource]=createSignal({platform:'rss' as const,url:'https://fixture.invalid/current',title:'fixture'});return createComponent(NetworkRecoveryContext.Provider,{value:scope,get children(){return createComponent(VideoPlayerScreen,{get source(){return source();},width:233,height:233,active:true,offset:0,round:true,onReload:async()=>{resolutions++;setSource({...source(),url:'https://fixture.invalid/refreshed'});}});}});});
  await flush();expect(scope.blocking).toBe(true);nextError={code:'network_error'};
  changed('available');await flush();expect(scope.blocking).toBe(false);expect(prepares).toHaveLength(2);expect(resolutions).toBe(1);expect(checks).toBe(1);
- expect(nodes(root).filter(n=>n.kind==='Text').map(n=>n.props.children).join('')).toContain('网络连接失败，请检查网络后重试');scope.dispose();
+ expect(nodes(root).filter(n=>n.kind==='Text').map(n=>n.props.children).join('')).toContain('网络连接失败，请检查设备网络后重试');scope.dispose();
 });
 
 test('NETOVERLAY direct Bluetooth media loading shows an advisory without blocking cached playback',async()=>{

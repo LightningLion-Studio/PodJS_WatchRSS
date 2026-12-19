@@ -28,7 +28,7 @@ export function playerFailureFields(error:unknown,stage:FailureStage):BenchmarkF
  return {failure_origin:'guest',failure_stage:stage,failure_code:playerFailureCode(error),exception_kind:name==='HostServiceError'?'host_service':name==='TypeError'||name==='RangeError'?'illegal_argument':error instanceof Error?'error':'unknown'};
 }
 export function formatPlayerFailure(code:FailureCode):string{
- if(code==='network_error'||code==='cdn_error')return '网络连接失败，请检查网络后重试';
+ if(code==='network_error'||code==='cdn_error')return '网络连接失败，请检查设备网络后重试';
  if(code==='decode_error'||code==='decoder_init'||code==='format_error')return '视频解码失败，请重试';
  if(code==='resource_exhausted')return '播放器资源不足，请重试';
  if(code==='surface_error')return '视频画面创建失败，请重试';

@@ -258,6 +258,16 @@ export function MediaRoutes(props: MediaRoutesProps) {
                   ? position => props.recoverRssDouyinVideo(props.entry, true,position)
                   : undefined
           }
+          onRefreshLatestLink={
+            props.entry.queue
+              ? position => props.recoverDouyinVideo(props.entry, true, position)
+              : undefined
+          }
+          onScanOnPhone={
+            props.entry.queue
+              ? awemeId => void props.openDouyin({name:"share", awemeId})
+              : undefined
+          }
           onActions={
             props.entry.queue
               ? () => props.douyinActions(props.entry)
