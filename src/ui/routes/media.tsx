@@ -78,6 +78,7 @@ interface MediaRoutesProps {
   rejectDouyinAdjacent:(entry:RouteEntry,id:string,uri?:string,remote?:string,mirrorIndex?:number)=>boolean;
   recoverDouyinVideo: (entry: RouteEntry, manual?: boolean, positionMs?:number, error?:unknown) => Promise<void>;
   recoverRssDouyinVideo: (entry: RouteEntry, manual?: boolean,positionMs?:number,error?:unknown) => Promise<void>;
+  refreshDouyinLatestLink: (entry: RouteEntry, positionMs?: number) => Promise<void>;
   douyinReady: (entry: RouteEntry) => void;
   douyinActions: (entry: RouteEntry) => void;
   changeDouyinVideo: (
@@ -260,7 +261,7 @@ export function MediaRoutes(props: MediaRoutesProps) {
           }
           onRefreshLatestLink={
             props.entry.queue
-              ? position => props.recoverDouyinVideo(props.entry, true, position)
+              ? position => props.refreshDouyinLatestLink(props.entry, position)
               : undefined
           }
           onScanOnPhone={

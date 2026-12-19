@@ -1803,6 +1803,7 @@ export default function WatchRSS(props: {
     biliOriginal,
     setBiliOriginal,
     recoverDouyinVideo,
+    refreshDouyinLatestLink,
     rejectDouyinAdjacent,
     douyinReady,
     douyinActions,
@@ -2097,6 +2098,7 @@ export default function WatchRSS(props: {
               popPage={popPage}
               setError={setError}
               recoverDouyinVideo={recoverDouyinVideo}
+              refreshDouyinLatestLink={refreshDouyinLatestLink}
               rejectDouyinAdjacent={rejectDouyinAdjacent}
               recoverRssDouyinVideo={recoverRssDouyinVideo}
               reloadVideo={reloadVideo}

@@ -810,3 +810,38 @@ test('RVDY1332-A2 production route registers feed recovery after detail 429 and 
   expect(requests).toHaveLength(3);
  }finally{sessionPort.prepare=prepare;}
 });
+
+function failurePanelMount(refresh:(position:number,publish:(value:any)=>void)=>void|Promise<void>){
+ initial='available';prepares=[];plays=0;ticks=[];current=state('idle');retries=0;nextError={code:'restricted'};
+ const source={platform:'douyin' as const,url:'https://fixture/old',title:'fixture',awemeId:'aweme-refresh'};
+ let publish!:(value:any)=>void;const scans:string[]=[],positions:number[]=[];
+ const root=createRoot(stop=>{stops.push(stop);const [value,set]=createSignal<any>(source);publish=set;return VideoPlayerScreen({get source(){return value();},width:233,height:233,active:true,offset:0,round:true,
+  onReload:async()=>{retries++;},onScanOnPhone:(id:string)=>scans.push(id),onRefreshLatestLink:async(position:number)=>{positions.push(position);await refresh(position,publish);}} as any);});
+ const button=(label:string)=>nodes(root).find(n=>n.kind==='View'&&n.props.onPress&&nodes(n.props.children).some(c=>c.kind==='Text'&&c.props.children===label));
+ return {source,scans,positions,button,press:(label:string)=>{const b=button(label);expect(b).toBeDefined();b!.props.onPress();},text:()=>nodes(root).filter(n=>n.kind==='Text').map(n=>n.props.children).join('\n')};
+}
+
+test('LATESTLINK refresh clears the failure and prepares the freshly resolved source at the saved position',async()=>{
+ const f=failurePanelMount((position,publish)=>publish({platform:'douyin',url:'https://fixture/fresh',title:'fixture',awemeId:'aweme-refresh',resumePositionMs:position}));
+ await flush();expect(f.text()).toContain('重新获取最新链接');expect(prepares).toHaveLength(1);
+ f.press('重新获取最新链接');await flush();
+ expect(f.positions).toEqual([0]);expect(prepares).toHaveLength(2);expect(prepares.at(-1)?.url).toBe('https://fixture/fresh');
+ expect(f.text()).not.toContain('重新获取最新链接');expect(f.text()).not.toContain('获取链接失败');expect(retries).toBe(0);
+});
+
+test('LATESTLINK an unchanged source is prepared again, like retry',async()=>{
+ const f=failurePanelMount(()=>{});await flush();
+ f.press('重新获取最新链接');await flush();
+ expect(prepares).toHaveLength(2);expect(prepares.at(-1)?.url).toBe('https://fixture/old');expect(f.text()).not.toContain('重新获取最新链接');
+});
+
+test('LATESTLINK failure says so after hiding the panel while resolving, and retry replaces it',async()=>{
+ let fail!:(reason:unknown)=>void;let calls=0;
+ const f=failurePanelMount(()=>{calls++;return new Promise<void>((_,reject)=>{fail=reject;});});await flush();
+ f.press('重新获取最新链接');await flush();
+ expect(f.button('重新获取最新链接')).toBeUndefined();
+ fail(new Error('TEMPORARILY_UNAVAILABLE'));await flush();
+ expect(calls).toBe(1);expect(f.text()).toContain('获取链接失败');expect(prepares).toHaveLength(1);
+ f.press('手机扫码');expect(f.scans).toEqual(['aweme-refresh']);
+ f.press('重试');await flush();expect(retries).toBeGreaterThan(0);expect(f.text()).not.toContain('获取链接失败');
+});

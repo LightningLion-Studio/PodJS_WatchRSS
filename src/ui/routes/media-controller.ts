@@ -1083,6 +1083,30 @@ export function createMediaRouteController(
     }
   };
 
+  /** User-requested re-resolution: always asks the server for a fresh address, independent of
+   * recovery flags. Throws when no link is obtained; a superseded request returns quietly. */
+  const refreshDouyinLatestLink=async(entry:RouteEntry,positionMs=0)=>{
+    const queue=entry.queue,id=queue?.itemAtOffset()?.awemeId;
+    if(!queue||!id||!entry.playback||dependencies.current()!==entry)return;
+    const run={id};recoveryRuns.set(entry,run);
+    const current=()=>dependencies.current()===entry&&entry.queue===queue&&recoveryRuns.get(entry)===run&&queue.itemAtOffset()?.awemeId===id;
+    try{
+      queue.resetAutomaticFailures();entry.douyinFailures?.delete(id);
+      const fresh=await (dependencies.network?.()??directNetworkWork).result(()=>douyinClient.resolvePlayback(id,{forceRefresh:true,feedItem:queue.itemAtOffset(),allowDetail:false}));
+      if(!current())return;
+      if(!fresh.ok)throw Object.assign(new Error(fresh.message),{code:fresh.code});
+      const stale=entry.playback?.url;
+      if(stale?.startsWith('podjs-media-cache:')||stale?.startsWith('managed-cache/'))await douyinPreload.invalidate(id);
+      const headers=await douyinClient.buildPlaybackHeaders(),url=await douyinPlaybackUrl(fresh.data,headers);
+      if(!current()||!entry.playback)return;
+      queue.refreshPrefetchItem(id,fresh.data);
+      entry.playback={...entry.playback,url,...playbackProfile(fresh.data,url),headers,previewOnly:false,preparationError:undefined,previewFrame:undefined,resumePositionMs:positionMs};
+      dependencies.setPlayingSource(entry.playback);dependencies.setError('');
+      await queue.persist();
+      if(current())dependencies.onActivityStateChange?.();
+    }finally{if(recoveryRuns.get(entry)===run)recoveryRuns.delete(entry);}
+  };
+
   const paintCheckpoints=new WeakMap<RouteEntry,number>();
   const [firstCardAction,setFirstCardAction]=createSignal<{entry:RouteEntry;seq:number}>();
   createEffect(()=>{
@@ -1366,6 +1390,7 @@ export function createMediaRouteController(
     biliOriginal,
     setBiliOriginal,
     recoverDouyinVideo,
+    refreshDouyinLatestLink,
     rejectDouyinAdjacent,
     douyinReady,
     douyinActions,

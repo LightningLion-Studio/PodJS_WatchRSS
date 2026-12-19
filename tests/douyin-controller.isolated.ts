@@ -60,7 +60,7 @@ function fixture(opt=false,initial?:any,options?:{teenMode?:boolean;historyStora
  channels:()=>[],setChannels:(()=>[]) as any,setOriginalModes:(()=>({})) as any,setStack,setPage:(page,data)=>setStack(rows=>[...rows,{page,...data}]),popPage:()=>{setStack(rows=>rows.slice(0,-1));return true;},services:{} as any});
  });
  return {controller,stack,source:()=>source,error,requests:()=>requests,render(){const entry=stack().at(-1)!;
- createRoot(stop=>{stops.push(stop);return MediaRoutes({entry,page:()=>entry.page,active:()=>true,playingSource:()=>source,backOffset:()=>0,width:233,height:233,round:true,douyinReady(){},changeDouyinVideo:controller.changeDouyinVideo,selectDouyinTarget:controller.selectDouyinTarget,coveredByDouyinControls:()=>douyinControlsCoverPlayer(stack(),entry,controller.douyinPauseOnDetail()),douyinPauseOnDetail:controller.douyinPauseOnDetail,setDouyinPauseOnDetail:controller.setDouyinPauseOnDetail} as any);});return playerProps;
+ createRoot(stop=>{stops.push(stop);return MediaRoutes({entry,page:()=>entry.page,active:()=>true,playingSource:()=>source,backOffset:()=>0,width:233,height:233,round:true,douyinReady(){},changeDouyinVideo:controller.changeDouyinVideo,refreshDouyinLatestLink:controller.refreshDouyinLatestLink,selectDouyinTarget:controller.selectDouyinTarget,coveredByDouyinControls:()=>douyinControlsCoverPlayer(stack(),entry,controller.douyinPauseOnDetail()),douyinPauseOnDetail:controller.douyinPauseOnDetail,setDouyinPauseOnDetail:controller.setDouyinPauseOnDetail} as any);});return playerProps;
  }};
 }
 test('DYFIRST explicit CDN expiry reaches same-video recovery before registering a source',async()=>{
@@ -1589,4 +1589,20 @@ test('teen mode redirects platform navigation and playback to home before any cl
  expect(await f.controller.restoreDouyinVideo('1',true)).toBe(false);
  expect(f.stack().map(entry=>entry.page)).toEqual(['home']);
  expect(f.requests()).toBe(0);
+});
+
+test('LATESTLINK the panel action force-resolves the current video even with recovery disabled',async()=>{
+ const f=fixture(),selected=item('latest'),other=item('other');
+ f.controller.douyinPlay({item:selected,playback:selected,playlist:[selected,other],hasMore:false});
+ await f.controller.douyinNavigate({name:'player',awemeId:selected.awemeId});
+ const calls:any[]=[];let fail=true;
+ client.resolvePlayback=async(id:string,options?:any)=>{calls.push({id,...options});return fail?{ok:false,code:'REQUEST_FAILED',message:'网络请求失败'}:{ok:true,data:{...selected,playUrl:'https://fresh/latest'}};};
+ const player=f.render();expect(player.onRefreshLatestLink).toBeFunction();
+ await expect(player.onRefreshLatestLink(1200)).rejects.toThrow('网络请求失败');
+ expect(f.error()).toBe('');expect(f.source()?.url).not.toBe('https://fresh/latest');
+ fail=false;await player.onRefreshLatestLink(3400);
+ expect(calls).toHaveLength(2);expect(calls.every(call=>call.id==='latest'&&call.forceRefresh===true)).toBe(true);
+ expect(f.source()).toMatchObject({awemeId:'latest',url:'https://fresh/latest',resumePositionMs:3400,previewOnly:false});
+ expect(f.stack().at(-1)?.queue?.snapshot().item?.awemeId).toBe('latest');
+ expect((await client.restorePlaybackQueue()).items[0]?.playUrl).toBe('https://fresh/latest');
 });

@@ -1,35 +1,31 @@
-import { createSignal } from 'solid-js';
-import { onFrame } from '@pocketjs/framework/lifecycle';
+import { createEffect, createMemo, createSignal, onCleanup } from 'solid-js';
+import { after } from '@pocketjs/framework/clock';
 import { getOps } from '@pocketjs/framework/host';
 import { Text, View } from '@pocketjs/framework/components';
+import { marqueeSegments } from './marquee-segments.ts';
+
+const INSET=4,LINE=14,EDGE_PAUSE_S=0.85,STEP_S=0.42;
 
 /** Single-line ticker. It renders only a measured window of the text, so long
- * platform messages remain within their row even if native clipping differs. */
+ * platform messages remain within their row even if native clipping differs.
+ * Text that fits is centred and schedules nothing. */
 export function MarqueeText(props:{text:string;width:number;height:number;color:string}) {
-  const measure=(value:string)=>getOps().measureText(value,0);
-  const viewport=Math.max(1,props.width-8);
-  const characters=Array.from(props.text);
-  const segments:{text:string;width:number}[]=[];
-  if(measure(props.text)>viewport){
-    for(let start=0;start<characters.length;start++){
-      let end=start+1;
-      while(end<=characters.length&&measure(characters.slice(start,end).join(''))<=viewport)end++;
-      const text=characters.slice(start,end-1).join('');
-      if(text)segments.push({text,width:measure(text)});
-    }
-  }
+  const viewport=()=>Math.max(1,props.width-2*INSET);
+  const segments=createMemo(()=>marqueeSegments(props.text,viewport(),value=>getOps().measureText(value,0)));
   const [segment,setSegment]=createSignal(0);
-  const started=Date.now();let previous=-1;
-  onFrame(()=>{
-    if(!segments.length)return;
-    const elapsed=Date.now()-started,pause=850,stepMs=420,cycle=pause*2+segments.length*stepMs;
-    const phase=elapsed%cycle;
-    const next=phase<pause?0:phase<pause+segments.length*stepMs?Math.floor((phase-pause)/stepMs):segments.length-1;
-    if(next!==previous){previous=next;setSegment(next);}
+  createEffect(()=>{
+    const count=segments().length;setSegment(0);
+    if(count<2)return;
+    let cancel=()=>{};
+    const hold=(index:number)=>{
+      const edge=index===0||index===count-1;
+      cancel=after(edge?EDGE_PAUSE_S:STEP_S,()=>{const next=index===count-1?0:index+1;setSegment(next);hold(next);});
+    };
+    hold(0);onCleanup(()=>cancel());
   });
-  const visible=()=>segments.length?segments[segment()]!.text:props.text;
-  const visibleWidth=()=>segments.length?segments[segment()]!.width:viewport;
+  const top=()=>Math.max(0,(props.height-LINE)/2);
+  const current=()=>{const list=segments();return list[Math.min(segment(),list.length-1)];};
   return <View class="absolute left-[0] right-[0] overflow-hidden" style={{height:props.height}}>
-    <Text class={segments.length?"absolute left-[0] top-[0] text-xs leading-[14] text-left":"absolute left-[0] top-[0] text-xs leading-[14] text-center"} style={{width:visibleWidth(),height:props.height,textColor:props.color}}>{visible()}</Text>
+    <Text class={current()?"absolute text-xs leading-[14] text-left":"absolute text-xs leading-[14] text-center"} style={{insetL:current()?INSET:0,insetT:top(),width:current()?.width??props.width,height:LINE,textColor:props.color}}>{current()?.text??props.text}</Text>
   </View>;
 }
